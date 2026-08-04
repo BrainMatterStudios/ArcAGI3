@@ -224,3 +224,16 @@ strict committed-byte provenance remained active during RED/GREEN testing.
 The permanent implementation commit and separately frozen artifact commit are
 listed at the top of this report. No Kaggle command or shared-state action was
 executed.
+
+Canonical verification on the committed report checkpoint passed in both
+derived and explicitly pinned artifact modes:
+
+```text
+canonical_artifact_commit=92d70d4c28d9d503a8e25408b3a448ef26c68646
+pair_id=patch-closure-4071e725b0edee35d5e400decb6993ac
+execution_order=candidate,base
+tracked_drift=0
+```
+
+The preparer, builder, classifier, and verifier parser help checks also exited
+zero.
