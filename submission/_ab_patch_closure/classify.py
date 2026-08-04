@@ -40,13 +40,6 @@ def _number(value: Any) -> int:
 
 
 def _rows_by_source(result: Mapping[str, Any]) -> dict[str, int]:
-    direct = result.get("rows_by_source")
-    if isinstance(direct, Mapping):
-        return {
-            str(source): _number(row.get("levels") if isinstance(row, Mapping) else row)
-            for source, row in direct.items()
-        }
-
     totals: dict[str, int] = {}
     rows = result.get("rows")
     if not isinstance(rows, list):

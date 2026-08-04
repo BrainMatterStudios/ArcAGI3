@@ -69,6 +69,15 @@ def test_go_on_two_new_target_unlocks_from_complete_clone_evidence(valid_pair):
     assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "GO"
 
 
+def test_contradictory_aggregate_cannot_override_complete_raw_rows(valid_pair):
+    valid_pair.candidate["rows_by_source"] = {
+        "dc22": {"levels": 1},
+        "m0r0": {"levels": 1},
+    }
+
+    assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "NO_GO"
+
+
 def test_shared_hud_pin_mutation_invalidates_an_otherwise_passing_pair(valid_pair):
     _set_levels(valid_pair.candidate, "dc22", 1)
     _set_levels(valid_pair.candidate, "m0r0", 1)
