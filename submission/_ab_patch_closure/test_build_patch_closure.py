@@ -8,6 +8,8 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from build_patch_closure import build_arm, notebook_contract
+from classify import classify_result
+from dry_run import dry_run_arm
 from patch_closure_config import BASE_ENV, CANDIDATE_ENV
 from patch_closure_diagnostics import (
     AnimationQueryObserver,
@@ -25,6 +27,15 @@ if str(TAAF_INFERENCE) not in sys.path:
     sys.path.insert(0, str(TAAF_INFERENCE))
 if str(DUCK_PATCHED) not in sys.path:
     sys.path.insert(0, str(DUCK_PATCHED))
+
+
+def test_dry_run_emits_classifiable_pair(tmp_path):
+    """A complete dry-run pair is a valid, neutral closure result."""
+    base = dry_run_arm("base", tmp_path / "base")
+    candidate = dry_run_arm("candidate", tmp_path / "candidate")
+
+    assert base["schema_version"] == candidate["schema_version"] == 1
+    assert classify_result(base, candidate)["state"] == "NO_GO"
 
 
 def test_built_notebooks_share_base_hash_and_differ_only_in_arm_env(tmp_path):
