@@ -20,17 +20,23 @@ Determinism-review implementation commit (superseded by payload review):
 Determinism-review prepared-artifact commit (superseded by payload review):
 `92d70d4c28d9d503a8e25408b3a448ef26c68646`
 
-Current implementation commit:
+Payload-review implementation commit (superseded by Fix B):
 `8d9534481e5ac7c0d448b0a4e215600135464741`
 
-Current canonical prepared-artifact commit:
+Payload-review prepared-artifact commit (superseded by Fix B):
 `78622ada0cc117e97c383e1bf29f7ba43ccb39ca`
+
+Current implementation commit:
+`03eb77116a4efe6e4a48095051503602768e6ada`
+
+Current canonical prepared-artifact commit:
+`c1111b587a0a3f56ccb1149ddd5f494516251c68`
 
 Final local preregistration:
 
-- pair ID: `patch-closure-2910045a8aaf038af6e6d67776ed33eb`
+- pair ID: `patch-closure-c7558433fd2fd552c5c3956ee8bf5f66`
 - randomized execution order: candidate (position 1), base (position 2)
-- bound implementation commit: `8d9534481e5ac7c0d448b0a4e215600135464741`
+- bound implementation commit: `03eb77116a4efe6e4a48095051503602768e6ada`
 - no Kaggle command or other shared-state action was executed
 
 ### RED evidence
@@ -313,3 +319,130 @@ Changing the verifier required a fresh pair because the verifier's committed
 hash is part of `shared_identity`. The implementation and regenerated pair
 were committed separately at the current commits listed above. No Kaggle
 command or other shared-state action was executed.
+
+## Whole-plan Fix B — classifier envelope and exact geometry
+
+Design commit: `c5bab119d15c3c049950379c9bae832f88d6ec29`
+
+Implementation-plan commit: `18e5d4e942ebc7b0ca117adb750f67ef6c3d831d`
+
+### RED evidence
+
+The infrastructure/envelope cycle initially produced:
+
+```text
+.venv/bin/python -m pytest -q \
+  submission/_ab_patch_closure/test_patch_closure_config.py \
+  -k 'infra or completed_marker'
+8 failed, 3 passed, 26 deselected
+```
+
+Zero-row setup, partial-row serve, and incomplete-scorecard benchmark failures
+were incorrectly `INVALID` because complete row and scorecard validation ran
+before infrastructure classification. `None`, integers, a float, and a string
+were also accepted as completion markers. Identity/config contamination
+controls remained `INVALID`.
+
+The exact geometry and strict-level cycle produced:
+
+```text
+.venv/bin/python -m pytest -q \
+  submission/_ab_patch_closure/test_patch_closure_config.py \
+  -k 'twelve_source or reordered_clone or wrong_source_mapping or json_integer_levels or require_levels_total or exceed_total'
+15 failed, 40 deselected
+```
+
+The prior repeated-12-source attack returned `GO`; reordered clone rows and a
+wrong cross-arm source mapping returned `NO_GO`; boolean, string, null, float,
+negative, missing, and overflow level evidence also returned `NO_GO` instead
+of `INVALID`. Existing duplicate/missing/extra row rejection was separately
+confirmed at `3 passed` before the implementation change.
+
+A mutation check then removed explicit benchmark-exception handling and proved
+its dedicated regression fails independently:
+
+```text
+1 failed
+E AssertionError: assert 'INVALID' == 'INFRA_FAILURE'
+```
+
+### GREEN evidence
+
+```text
+# Authenticated infrastructure slice
+11 passed, 26 deselected
+
+# Geometry and level slice, including duplicate/missing/extra rows
+18 passed, 37 deselected
+
+# Final complete classifier module
+59 passed
+
+.venv/bin/python -m pytest -q submission/_ab_patch_closure
+82 passed, 14 pre-existing warnings
+
+.venv/bin/python -m pytest -q \
+  submission/_ab_patch_closure submission/_duck_patched
+221 passed, 26 skipped, 15 pre-existing warnings
+```
+
+### Implemented classification order
+
+1. Both envelopes must authenticate against the local reviewed pair, exact arm
+   environment, geometry, identity, pair ID, and execution order. `completed`
+   must have exact boolean type. Contamination is always `INVALID`.
+2. For authenticated envelopes, a recorded error, non-success stage,
+   `completed=false`, or explicit benchmark exception is `INFRA_FAILURE` before
+   any row or scorecard completeness requirement.
+3. Only two completed, non-infrastructure results must supply all 28 terminal
+   rows and complete scorecard evidence before `GO`/`NO_GO` metrics are read.
+
+The realistic zero-row setup, four-row serve, and incomplete-scorecard
+benchmark fixtures now return `INFRA_FAILURE`. Supplemental partial-evidence
+tests independently exercise error, stage, and `completed=false`. Failed
+fixtures with identity or environment contamination remain `INVALID`.
+
+### Frozen source geometry and levels
+
+The 25 official source IDs were checked against local `environment_files` and
+frozen in sorted order. The exact clone/source mapping is:
+
+```text
+k000 ar25   k001 bp35   k002 cd82   k003 cn04   k004 dc22
+k005 ft09   k006 g50t   k007 ka59   k008 lf52   k009 lp85
+k010 ls20   k011 m0r0   k012 r11l   k013 re86   k014 s5i5
+k015 sb26   k016 sc25   k017 sk48   k018 sp80   k019 su15
+k020 tn36   k021 tr87   k022 tu93   k023 vc33   k024 wa30
+k025 ar25   k026 bp35   k027 cd82
+```
+
+Completed results require that exact clone order and source at every position,
+with no duplicate, missing, or extra rows and an equal mapping across arms.
+Both `levels_completed` and `levels_total` require exact Python/JSON integer
+type—not bool, string, null, or float—must be nonnegative, and must satisfy
+`levels_completed <= levels_total`. Aggregation runs only after validation.
+The local dry run now emits the same production-shaped 28-clone mapping.
+
+### Canonical pair verification
+
+Reload-driven regeneration preserved the final notebook bytes:
+
+```text
+base_notebook_sha256=158570eb4f514401b78d6f6bd59bae1e5e48e02ec1c820b7e2d4d2265d6269cb
+candidate_notebook_sha256=9fe66574595ab05e37ead922d6bee001bbfc300ebf1b50f64d84709dd0e8c4fd
+regeneration_byte_stable=yes
+```
+
+Derived and explicitly pinned canonical verification both emitted:
+
+```text
+canonical_artifact_commit=c1111b587a0a3f56ccb1149ddd5f494516251c68
+pair_id=patch-closure-c7558433fd2fd552c5c3956ee8bf5f66
+execution_order=candidate,base
+tracked_drift=0
+```
+
+The classifier parser check exited zero, `git diff --check` exited zero, and
+the offline scorecard ruling remains `stale_close_count=null`. No setup status
+writer, runtime snapshot validator, emitted-run-cell harness, Kaggle command,
+or other shared-state action was added or executed.
