@@ -11,10 +11,19 @@ from build_patch_closure import notebook_contract
 from patch_closure_identity import DEFAULT_PAIR_MANIFEST, REPO, load_pair_manifest, resolve_commit
 
 
+PUSH_DIRECTORY_PATHS = (
+    "submission/_ab_patch_closure/base",
+    "submission/_ab_patch_closure/candidate",
+)
+EXPECTED_PUSH_PAYLOAD_PATHS = (
+    "submission/_ab_patch_closure/base/kernel-metadata.json",
+    "submission/_ab_patch_closure/base/patch-closure-base.ipynb",
+    "submission/_ab_patch_closure/candidate/kernel-metadata.json",
+    "submission/_ab_patch_closure/candidate/patch-closure-candidate.ipynb",
+)
 CANONICAL_ARTIFACT_PATHS = (
     "submission/_ab_patch_closure/pair-manifest.json",
-    "submission/_ab_patch_closure/base/patch-closure-base.ipynb",
-    "submission/_ab_patch_closure/candidate/patch-closure-candidate.ipynb",
+    *EXPECTED_PUSH_PAYLOAD_PATHS,
 )
 
 
@@ -49,6 +58,46 @@ def verify_artifact_bytes(
     return resolved
 
 
+def assert_complete_push_payload(
+    artifact_commit: str,
+    *,
+    repo: Path = REPO,
+) -> None:
+    """Require both reviewed and current tracked push payloads to be complete."""
+    resolved = resolve_commit(artifact_commit, repo=repo)
+    expected = set(EXPECTED_PUSH_PAYLOAD_PATHS)
+    tracked_sets = {
+        "canonical commit": set(
+            _git_bytes(
+                repo,
+                "ls-tree",
+                "-r",
+                "--name-only",
+                resolved,
+                "--",
+                *PUSH_DIRECTORY_PATHS,
+            )
+            .decode()
+            .splitlines()
+        ),
+        "current checkout": set(
+            _git_bytes(repo, "ls-files", "--", *PUSH_DIRECTORY_PATHS)
+            .decode()
+            .splitlines()
+        ),
+    }
+    for location, tracked in tracked_sets.items():
+        unexpected = sorted(tracked - expected)
+        missing = sorted(expected - tracked)
+        if unexpected or missing:
+            details = []
+            if unexpected:
+                details.append("unexpected tracked push payload: " + ", ".join(unexpected))
+            if missing:
+                details.append("missing tracked push payload: " + ", ".join(missing))
+            raise ValueError(f"{location} push payload is not canonical; " + "; ".join(details))
+
+
 def assert_clean_tracked_worktree(*, repo: Path = REPO) -> None:
     """Reject any staged or unstaged tracked drift; untracked files are ignored."""
     status = _git_bytes(repo, "status", "--porcelain=v1", "--untracked-files=no")
@@ -77,6 +126,7 @@ def verify_canonical_pair(artifact_commit: str | None = None) -> dict:
         artifact_commit or derive_canonical_artifact_commit(),
         CANONICAL_ARTIFACT_PATHS,
     )
+    assert_complete_push_payload(resolved)
     assert_clean_tracked_worktree()
     pair = load_pair_manifest()
     contracts = {
