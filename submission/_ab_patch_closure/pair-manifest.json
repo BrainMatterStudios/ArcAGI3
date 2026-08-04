@@ -42,7 +42,7 @@
     "base"
   ],
   "hypothesis": "patch-closure-2026-08-04",
-  "pair_id": "patch-closure-4071e725b0edee35d5e400decb6993ac",
+  "pair_id": "patch-closure-2910045a8aaf038af6e6d67776ed33eb",
   "positions": {
     "base": 2,
     "candidate": 1
@@ -88,10 +88,10 @@
       },
       "verifier": {
         "path": "submission/_ab_patch_closure/verify_pair.py",
-        "sha256": "2474f295fd78d0571916746e0f3cfe94b4e800e85c734de0dec403128d5f8444"
+        "sha256": "b24d677aa4d96482b265e6a0edba036b4a0ff3a1c7d1861ef96e7d3cb1decea5"
       }
     },
-    "implementation_commit": "83bc48bcc379a26be6ba762b0a6e9751e7213a21",
+    "implementation_commit": "8d9534481e5ac7c0d448b0a4e215600135464741",
     "model": {
       "dataset_source": "driessmit1/vrfai-qwen3-6-27b-fp8-hf-snapshot",
       "max_model_len": 65536,
