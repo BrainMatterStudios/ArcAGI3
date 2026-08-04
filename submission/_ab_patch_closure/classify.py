@@ -22,7 +22,6 @@ class GateThresholds:
     maximum_protected_regression: int = 2
     animation_query_rate_required: float = 0.20
     grinder_age_engagements_required: int = 1
-    stale_closes_allowed: int = 0
 
 
 THRESHOLDS = GateThresholds()
@@ -30,6 +29,9 @@ EXPECTED_GEOMETRY = {"clones": 28, "per_game_s": 7920, "concurrency": 28}
 REQUIRED_SOURCES = frozenset(
     (*THRESHOLDS.target_games, *THRESHOLDS.protected_games, THRESHOLDS.excluded_level_game)
 )
+EXPECTED_CLONE_IDS = frozenset(f"k{index:03d}" for index in range(EXPECTED_GEOMETRY["clones"]))
+SCORECARD_OBSERVATION_MODE = "local-competition-terminal-heartbeat-v1"
+TERMINAL_RUN_STATES = frozenset({"won", "gave_up", "cancelled", "crashed"})
 
 
 def _number(value: Any) -> int:
@@ -63,6 +65,77 @@ def _diagnostic(result: Mapping[str, Any], section: str, field: str) -> int:
         if field in diagnostics:
             return _number(diagnostics[field])
     return 0
+
+
+def _exact_clone_set(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) == len(EXPECTED_CLONE_IDS)
+        and {str(clone_id) for clone_id in value} == EXPECTED_CLONE_IDS
+    )
+
+
+def _complete_watchdog_runs(value: Any) -> bool:
+    return (
+        isinstance(value, Mapping)
+        and {str(clone_id) for clone_id in value} == EXPECTED_CLONE_IDS
+        and all(
+            isinstance(run, Mapping)
+            and run.get("progress") is not None
+            and isinstance(run.get("resets_done"), int)
+            and run["resets_done"] >= 0
+            and "killed" in run
+            for run in value.values()
+        )
+    )
+
+
+def _scorecard_safety_reasons(result: Mapping[str, Any]) -> list[str]:
+    """Reject a result unless its local close observation is complete and safe."""
+    diagnostics = result.get("patch_diagnostics")
+    scorecard = diagnostics.get("scorecard") if isinstance(diagnostics, Mapping) else None
+    if not isinstance(scorecard, Mapping):
+        return ["observable scorecard safety evidence is required"]
+
+    reasons = []
+    if scorecard.get("observation_mode") != SCORECARD_OBSERVATION_MODE:
+        reasons.append("scorecard safety evidence uses an unsupported observation mode")
+
+    terminal_rows = scorecard.get("terminal_rows")
+    if not isinstance(terminal_rows, Mapping) or not (
+        _number(terminal_rows.get("expected")) == len(EXPECTED_CLONE_IDS)
+        and _number(terminal_rows.get("observed")) == len(EXPECTED_CLONE_IDS)
+        and terminal_rows.get("all_terminal") is True
+        and _exact_clone_set(terminal_rows.get("terminal_clone_ids"))
+    ):
+        reasons.append("scorecard safety evidence requires 28 terminal clone rows")
+
+    watchdog = scorecard.get("watchdog")
+    if not isinstance(watchdog, Mapping) or not (
+        _exact_clone_set(watchdog.get("observed_clone_ids"))
+        and _exact_clone_set(watchdog.get("heartbeat_clone_ids"))
+        and _number(watchdog.get("heartbeat_sessions")) == len(EXPECTED_CLONE_IDS)
+        and isinstance(watchdog.get("resets_done"), int)
+        and watchdog["resets_done"] >= 0
+        and isinstance(watchdog.get("killed_clone_ids"), list)
+        and _complete_watchdog_runs(watchdog.get("runs"))
+    ):
+        reasons.append("scorecard safety evidence requires complete watchdog heartbeat/reset diagnostics")
+
+    close = scorecard.get("close")
+    if not isinstance(close, Mapping) or not (
+        close.get("observer_installed") is True
+        and _number(close.get("finish_run_calls")) == len(EXPECTED_CLONE_IDS)
+        and _number(close.get("closed_scorecards")) >= 1
+        and isinstance(close.get("exceptions"), list)
+        and not close["exceptions"]
+    ):
+        reasons.append("scorecard safety evidence requires an exception-free close observation")
+    if scorecard.get("benchmark_exception") is not None:
+        reasons.append("scorecard safety evidence records a benchmark close exception")
+    if scorecard.get("safe") is not True:
+        reasons.append("scorecard safety evidence is not marked safe")
+    return reasons
 
 
 def _invalid_reasons(result: Any, expected_arm: str) -> list[str]:
@@ -99,10 +172,17 @@ def _invalid_reasons(result: Any, expected_arm: str) -> list[str]:
     if not isinstance(rows, list) or len(rows) != EXPECTED_GEOMETRY["clones"]:
         reasons.append("exactly 28 clone rows are required")
         return reasons
-    expected_clones = {f"k{index:03d}" for index in range(EXPECTED_GEOMETRY["clones"])}
+    expected_clones = EXPECTED_CLONE_IDS
     clone_ids = {row.get("clone_id") for row in rows if isinstance(row, Mapping)}
     if clone_ids != expected_clones:
         reasons.append("rows must cover clone ids k000 through k027 exactly")
+    terminal_clone_ids = {
+        str(row.get("clone_id"))
+        for row in rows
+        if isinstance(row, Mapping) and str(row.get("state")) in TERMINAL_RUN_STATES
+    }
+    if terminal_clone_ids != expected_clones:
+        reasons.append("every clone row requires a terminal state")
     sources = {
         str(row.get("source_game"))
         for row in rows
@@ -113,6 +193,7 @@ def _invalid_reasons(result: Any, expected_arm: str) -> list[str]:
         reasons.append(f"rows lack decision-source coverage: {', '.join(missing_sources)}")
     if any(not isinstance(row, Mapping) or "levels_completed" not in row for row in rows):
         reasons.append("every clone row requires levels_completed")
+    reasons.extend(_scorecard_safety_reasons(result))
     return reasons
 
 
@@ -160,7 +241,7 @@ def classify_result(base: dict, candidate: dict) -> dict:
     queried = _diagnostic(candidate, "animation", "queried_runs")
     animation_query_rate = queried / captured if captured else 0.0
     grinder_age_engagements = _diagnostic(candidate, "graph", "grinder_age_triggers")
-    stale_close_count = _diagnostic(candidate, "scorecard", "stale_close_count")
+    scorecard_safety = candidate["patch_diagnostics"]["scorecard"]
 
     first_unlock_pass = len(first_unlocks) >= THRESHOLDS.first_unlocks_required
     levels_pass = levels_delta >= THRESHOLDS.levels_required
@@ -170,13 +251,13 @@ def classify_result(base: dict, candidate: dict) -> dict:
     )
     animation_pass = captured > 0 and animation_query_rate >= THRESHOLDS.animation_query_rate_required
     grinder_pass = grinder_age_engagements >= THRESHOLDS.grinder_age_engagements_required
-    stale_close_pass = stale_close_count <= THRESHOLDS.stale_closes_allowed
+    scorecard_safety_pass = scorecard_safety["safe"] is True
     performance_pass = first_unlock_pass or levels_pass
     state = "GO" if (
         performance_pass
         and protected_pass
         and grinder_pass
-        and stale_close_pass
+        and scorecard_safety_pass
         and (animation_pass or levels_pass)
     ) else "NO_GO"
 
@@ -186,7 +267,7 @@ def classify_result(base: dict, candidate: dict) -> dict:
         "protected_regressions": protected_pass,
         "animation": animation_pass or levels_pass,
         "grinder_age_engagement": grinder_pass,
-        "stale_close": stale_close_pass,
+        "scorecard_safety": scorecard_safety_pass,
     }
     reasons = [name for name, passed in criteria.items() if not passed]
     return {
@@ -202,7 +283,7 @@ def classify_result(base: dict, candidate: dict) -> dict:
                 "query_rate": animation_query_rate,
             },
             "grinder_age_engagements": grinder_age_engagements,
-            "stale_close_count": stale_close_count,
+            "scorecard_safety": scorecard_safety,
         },
         "criteria": criteria,
         "reasons": reasons,

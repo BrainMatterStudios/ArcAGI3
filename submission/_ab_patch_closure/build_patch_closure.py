@@ -21,6 +21,7 @@ REPO = Path(__file__).resolve().parents[2]
 SOURCE_BASE = REPO / "submission/_rig/base/rig-base.ipynb"
 PATCHES = REPO / "submission/_duck_patched/duck_patches.py"
 PROBE = REPO / "submission/_rig/behav_probe.py"
+DIAGNOSTICS = Path(__file__).parent / "patch_closure_diagnostics.py"
 OUTPUT_ROOT = Path(__file__).parent
 
 RIG_HOOK_MARKERS = (
@@ -98,55 +99,90 @@ def _hook_cell(arm: str, contract: Mapping[str, Any]) -> str:
         "behav_report = report\n"
         "behav_assert = assert_observed\n"
         "\n"
-        "# Result diagnostics are collected from the final live wrappers and sessions.\n"
-        "# Their schema is stable even when a mechanism has no opportunity to fire.\n"
+        "# Diagnostics use the execution seams themselves: sandbox source is parsed\n"
+        "# for a real `last_animation` read, and shared-scorecard closes are observed.\n"
+        f"{_inline_module(DIAGNOSTICS, strip_future=True)}\n"
+        "\n"
+        "import threading as _patch_closure_threading\n"
         "PATCH_CLOSURE_SESSIONS = []\n"
-        "PATCH_CLOSURE_DIAGNOSTICS = {\n"
-        "    'animation': {'captured_multi_frame_runs': 0, 'queried_runs': 0},\n"
-        "    'graph': {'grinder_age_triggers': 0},\n"
-        "    'scorecard': {'stale_close_count': 0},\n"
-        "}\n"
+        "PATCH_CLOSURE_ANIMATION = AnimationQueryObserver()\n"
+        "PATCH_CLOSURE_SCORECARD_CLOSE = ScorecardCloseObserver()\n"
+        "PATCH_CLOSURE_CONTEXT = _patch_closure_threading.local()\n"
+        "\n"
+        "def _patch_closure_game_run_id(session):\n"
+        "    run = getattr(getattr(session, 'game', None), 'game_run', None)\n"
+        "    return str(getattr(run, 'game_id', '') or '') or None\n"
+        "\n"
+        "def _patch_closure_active_game_run_id():\n"
+        "    return getattr(PATCH_CLOSURE_CONTEXT, 'game_run_id', None)\n"
         "\n"
         "def _patch_closure_install_diagnostic_wrappers():\n"
+        "    from inference.agent import python_tool_sandbox as _patch_closure_sandbox\n"
+        "    from inference.agent import tool_agent as _patch_closure_tool_agent\n"
         "    from inference.framework import solver as _patch_closure_solver\n"
+        "    from taaf import game_api as _patch_closure_game_api\n"
         "    cls = _patch_closure_solver._HarnessGameSession\n"
+        "    scorecard_cls = getattr(_patch_closure_game_api, '_CompetitionScorecard', None)\n"
+        "    if scorecard_cls is not None:\n"
+        "        install_scorecard_close_observer(scorecard_cls, PATCH_CLOSURE_SCORECARD_CLOSE)\n"
         "    if getattr(cls.play, '_patch_closure_registry', False):\n"
         "        return\n"
         "    original_play = cls.play\n"
         "    original_execute = cls._execute_action\n"
+        "    original_sandbox_run = _patch_closure_sandbox.run_sandboxed_python\n"
         "\n"
         "    def play(self):\n"
+        "        game_run_id = _patch_closure_game_run_id(self)\n"
         "        PATCH_CLOSURE_SESSIONS.append(self)\n"
-        "        return original_play(self)\n"
+        "        previous = getattr(PATCH_CLOSURE_CONTEXT, 'game_run_id', None)\n"
+        "        PATCH_CLOSURE_CONTEXT.game_run_id = game_run_id\n"
+        "        try:\n"
+        "            return original_play(self)\n"
+        "        finally:\n"
+        "            PATCH_CLOSURE_CONTEXT.game_run_id = previous\n"
         "\n"
         "    def execute(self, action, *args, **kwargs):\n"
         "        payload = original_execute(self, action, *args, **kwargs)\n"
-        "        if isinstance(payload, dict):\n"
-        "            if int(payload.get('animation_frame_count', 0) or 0) > 1:\n"
-        "                PATCH_CLOSURE_DIAGNOSTICS['animation']['captured_multi_frame_runs'] += 1\n"
-        "            if payload.get('animation_queried'):\n"
-        "                PATCH_CLOSURE_DIAGNOSTICS['animation']['queried_runs'] += 1\n"
-        "            if payload.get('stale_scorecard'):\n"
-        "                PATCH_CLOSURE_DIAGNOSTICS['scorecard']['stale_close_count'] += 1\n"
+        "        PATCH_CLOSURE_ANIMATION.record_capture(\n"
+        "            _patch_closure_game_run_id(self), _animation_current_payload()\n"
+        "        )\n"
         "        return payload\n"
         "\n"
+        "    observed_sandbox_run = install_sandbox_observer(\n"
+        "        original_sandbox_run,\n"
+        "        PATCH_CLOSURE_ANIMATION,\n"
+        "        game_run_id=_patch_closure_active_game_run_id,\n"
+        "        current_animation=_animation_current_payload,\n"
+        "    )\n"
         "    _forward_patch_markers(play, original_play)\n"
         "    _forward_patch_markers(execute, original_execute)\n"
+        "    _forward_patch_markers(observed_sandbox_run, original_sandbox_run)\n"
         "    play._patch_closure_registry = True\n"
         "    execute._patch_closure_diagnostics = True\n"
         "    cls.play = play\n"
         "    cls._execute_action = execute\n"
+        "    _patch_closure_sandbox.run_sandboxed_python = observed_sandbox_run\n"
+        "    if getattr(_patch_closure_tool_agent, 'run_sandboxed_python', None) is not None:\n"
+        "        _patch_closure_tool_agent.run_sandboxed_python = observed_sandbox_run\n"
         "\n"
-        "def collect_patch_diagnostics():\n"
-        "    out = {section: dict(values) for section, values in PATCH_CLOSURE_DIAGNOSTICS.items()}\n"
-        "    graph = out['graph']\n"
+        "def collect_patch_diagnostics(rows, benchmark_exception):\n"
+        "    out = {'animation': PATCH_CLOSURE_ANIMATION.snapshot(), 'graph': {}}\n"
+        "    watchdog_states = {}\n"
         "    for session in PATCH_CLOSURE_SESSIONS:\n"
+        "        game_run_id = _patch_closure_game_run_id(session)\n"
+        "        if game_run_id:\n"
+        "            state = getattr(session, '_watchdog_state', None)\n"
+        "            watchdog_states[game_run_id] = dict(state) if isinstance(state, dict) else {}\n"
         "        try:\n"
         "            for key, value in graph_diagnostics(session).items():\n"
         "                if isinstance(value, int):\n"
-        "                    graph[key] = graph.get(key, 0) + value\n"
+        "                    out['graph'][key] = out['graph'].get(key, 0) + value\n"
         "        except Exception:\n"
         "            continue\n"
+        "    out['scorecard'] = build_scorecard_safety_evidence(\n"
+        "        rows, watchdog_states, PATCH_CLOSURE_SCORECARD_CLOSE,\n"
+        "        benchmark_exception=benchmark_exception,\n"
+        "    )\n"
         "    out['compact'] = dict(COMPACT_DIAGNOSTICS)\n"
         "    out['antifreeze'] = dict(ANTIFREEZE_DIAGNOSTICS)\n"
         "    out['apply_results'] = list(_patch_closure_results)\n"
@@ -180,6 +216,7 @@ _patch_closure_error = None
 _patch_closure_rows = []
 _patch_closure_completed = False
 _patch_closure_server = None
+_patch_closure_benchmark_exception = None
 
 
 def _patch_closure_dump():
@@ -188,7 +225,9 @@ def _patch_closure_dump():
         "identity": dict(PATCH_CLOSURE_CONTRACT["identity"]),
         "rows": list(_patch_closure_rows),
         "behavior": behav_report(),
-        "patch_diagnostics": collect_patch_diagnostics(),
+        "patch_diagnostics": collect_patch_diagnostics(
+            _patch_closure_rows, _patch_closure_benchmark_exception
+        ),
         "stage": _patch_closure_stage,
         "completed": _patch_closure_completed,
         "error": _patch_closure_error,
@@ -307,10 +346,15 @@ try:
     _patch_closure_expected_clones = {f"k{index:03d}" for index in range(RIG_GAMES)}
     if {row["clone_id"] for row in _patch_closure_rows} != _patch_closure_expected_clones:
         raise RuntimeError("run did not return exactly k000 through k027")
+    if any(row["state"] not in TERMINAL_RUN_STATES for row in _patch_closure_rows):
+        raise RuntimeError("run did not return terminal evidence for every clone")
     behav_assert()
     _patch_closure_completed = True
     _patch_closure_stage = "completed"
-except Exception:
+except Exception as _patch_closure_exception:
+    _patch_closure_benchmark_exception = (
+        f"{type(_patch_closure_exception).__name__}: {_patch_closure_exception}"
+    )
     _patch_closure_error = traceback.format_exc()
     _patch_closure_stage = "failed"
     print(f"[patch-closure] FAILED at {_patch_closure_stage}:\\n{_patch_closure_error}", flush=True)
@@ -428,16 +472,7 @@ def notebook_contract(notebook_path: Path) -> dict[str, Any]:
                     contract = candidate
     if contract is None:
         raise ValueError(f"notebook has no patch-closure result contract: {notebook_path}")
-    joined = "\n".join(sources)
-    return {
-        **contract,
-        "evidence": {
-            "patches_applied": "_patch_closure_results = apply_all()" in joined,
-            "behavior_probe": "behav_report = report" in joined,
-            "completed": '"completed": _patch_closure_completed' in joined,
-            "patch_diagnostics": '"patch_diagnostics": collect_patch_diagnostics()' in joined,
-        },
-    }
+    return contract
 
 
 def main(argv: Sequence[str] | None = None) -> int:

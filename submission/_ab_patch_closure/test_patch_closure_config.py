@@ -13,6 +13,38 @@ OFFICIAL_SOURCES = (
     "cd82", "sc25", "lp85", "lf52", "tu93", "ar25", "sp80", "bp35", "cn04",
     "dc22", "ft09", "g50t", "ka59", "r11l", "s5i5", "sb26",
 )
+CLONE_IDS = [f"k{index:03d}" for index in range(28)]
+
+
+def _scorecard_safety():
+    return {
+        "observation_mode": "local-competition-terminal-heartbeat-v1",
+        "terminal_rows": {
+            "expected": 28,
+            "observed": 28,
+            "terminal_clone_ids": list(CLONE_IDS),
+            "all_terminal": True,
+        },
+        "watchdog": {
+            "observed_clone_ids": list(CLONE_IDS),
+            "heartbeat_clone_ids": list(CLONE_IDS),
+            "heartbeat_sessions": 28,
+            "resets_done": 0,
+            "killed_clone_ids": [],
+            "runs": {
+                clone_id: {"progress": [index + 1, 0], "resets_done": 0, "killed": None}
+                for index, clone_id in enumerate(CLONE_IDS)
+            },
+        },
+        "close": {
+            "observer_installed": True,
+            "finish_run_calls": 28,
+            "closed_scorecards": 1,
+            "exceptions": [],
+        },
+        "benchmark_exception": None,
+        "safe": True,
+    }
 
 
 def _set_levels(result, source, levels):
@@ -38,13 +70,18 @@ def _result(arm):
         "stage": "done",
         "completed": True,
         "rows": [
-            {"clone_id": f"k{index:03d}", "source_game": source, "levels_completed": 0}
+            {
+                "clone_id": f"k{index:03d}",
+                "source_game": source,
+                "levels_completed": 0,
+                "state": "gave_up",
+            }
             for index, source in enumerate(sources)
         ],
         "patch_diagnostics": {
             "animation": {"captured_multi_frame_runs": 5, "queried_runs": 1},
             "graph": {"grinder_age_triggers": 1},
-            "scorecard": {"stale_close_count": 0},
+            "scorecard": _scorecard_safety(),
         },
     }
 
@@ -138,6 +175,24 @@ def test_invalid_when_identity_proof_is_missing(valid_pair):
     del valid_pair.candidate["identity"]
 
     assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "INVALID"
+
+
+def test_invalid_when_scorecard_safety_is_an_unobservable_default(valid_pair):
+    valid_pair.candidate["patch_diagnostics"]["scorecard"] = {"stale_close_count": 0}
+
+    result = classify_result(valid_pair.base, valid_pair.candidate)
+
+    assert result["state"] == "INVALID"
+    assert any("scorecard safety evidence" in reason for reason in result["reasons"])
+
+
+def test_invalid_when_raw_clone_rows_are_not_terminal(valid_pair):
+    valid_pair.candidate["rows"][7]["state"] = "playing"
+
+    result = classify_result(valid_pair.base, valid_pair.candidate)
+
+    assert result["state"] == "INVALID"
+    assert any("terminal state" in reason for reason in result["reasons"])
 
 
 def test_infra_failure_when_a_run_does_not_finish(valid_pair):
