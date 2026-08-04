@@ -56,3 +56,30 @@ The commit uses the required body and `Co-Authored-By: Codex
 
 The documented Kaggle push and output-pull commands remain unexecuted. GPU
 kernel creation or updates require Ahmed's explicit approval.
+
+## Fix round 1 — local builder mutation
+
+### Finding
+
+The runbook had labeled its preflight "Read-only", but
+`build_patch_closure.py --all` regenerates the local base and candidate
+notebook artifacts. That wording could hide unexpected local generated-file
+drift.
+
+### Resolution and verification
+
+The heading is now **Local preflight**. The README explicitly says that the
+builder regenerates local artifacts and adds `git status --short` immediately
+after the builder command, with instructions to review it before requesting
+Kaggle approval.
+
+Safe checks run (no builder execution and no Kaggle action):
+
+```sh
+.venv/bin/python submission/_ab_patch_closure/build_patch_closure.py --help
+.venv/bin/python submission/_ab_patch_closure/classify.py --help
+git diff --check
+```
+
+Both parser commands exited 0, `classify.py --help` still exposes the `base`
+and `candidate` positional arguments, and the diff check was clean.
