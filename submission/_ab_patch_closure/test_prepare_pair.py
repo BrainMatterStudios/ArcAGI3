@@ -107,3 +107,31 @@ def test_preparer_default_pair_id_has_cryptographic_entropy_shape(tmp_path):
     assert pair_id.startswith("patch-closure-")
     assert len(pair_id.removeprefix("patch-closure-")) == 32
     int(pair_id.removeprefix("patch-closure-"), 16)
+
+
+def test_prepared_notebooks_byte_match_a_reload_regeneration(tmp_path):
+    from build_patch_closure import build_arm
+    from patch_closure_identity import DEFAULT_PAIR_MANIFEST, load_pair_manifest
+    from prepare_pair import prepare_pair
+
+    implementation_commit = json.loads(DEFAULT_PAIR_MANIFEST.read_text())["shared_identity"][
+        "implementation_commit"
+    ]
+    output_root = tmp_path / "kernels"
+    manifest_path = tmp_path / "pair-manifest.json"
+    prepared = prepare_pair(
+        output_root=output_root,
+        manifest_path=manifest_path,
+        rng=random.Random(0),
+        pair_id_factory=lambda: "0123456789abcdef0123456789abcdef",
+        _implementation_commit=implementation_commit,
+    )
+    before = {arm: prepared["artifacts"][arm].read_bytes() for arm in ("base", "candidate")}
+
+    reloaded = load_pair_manifest(manifest_path)
+    for arm in ("base", "candidate"):
+        build_arm(arm, output_root=output_root, pair_manifest=reloaded)
+
+    assert {
+        arm: prepared["artifacts"][arm].read_bytes() for arm in ("base", "candidate")
+    } == before

@@ -54,6 +54,7 @@ def prepare_pair(
     }
     manifest_path = Path(manifest_path)
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest = json.loads(json.dumps(manifest, sort_keys=True))
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     artifacts = {
         arm: build_arm(arm, output_root=Path(output_root), pair_manifest=manifest)
