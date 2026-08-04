@@ -7,7 +7,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from patch_closure_config import ARM_ENV
+from patch_closure_config import ARM_ENV, ARM_HYPOTHESIS, HYPOTHESIS
+from patch_closure_identity import load_pair_manifest, validate_pair_manifest
 
 
 @dataclass(frozen=True)
@@ -150,7 +151,50 @@ def _scorecard_safety_reasons(result: Mapping[str, Any], expected_arm: str) -> l
     return reasons
 
 
-def _invalid_reasons(result: Any, expected_arm: str) -> list[str]:
+def _expected_identity(expected_arm: str, pair: Mapping[str, Any]) -> dict[str, Any]:
+    shared = pair["shared_identity"]
+    return {
+        "pair_id": pair["pair_id"],
+        "execution_order": pair["execution_order"],
+        "arm_position": pair["positions"][expected_arm],
+        "hypothesis": HYPOTHESIS,
+        "arm": expected_arm,
+        "arm_hypothesis": ARM_HYPOTHESIS[expected_arm],
+        "expected_arm_env": ARM_ENV[expected_arm],
+        "shared": shared,
+        "source_base_sha256": shared["source_base"]["sha256"],
+        "patch_sha256": shared["executables"]["patch"]["sha256"],
+    }
+
+
+def _immutable_identity_reasons(
+    result: Mapping[str, Any], expected_arm: str, pair: Mapping[str, Any]
+) -> list[str]:
+    reasons = []
+    expected = _expected_identity(expected_arm, pair)
+    header_fields = {
+        "pair_id": expected["pair_id"],
+        "execution_order": expected["execution_order"],
+        "arm_position": expected["arm_position"],
+        "hypothesis": expected["hypothesis"],
+        "arm_hypothesis": expected["arm_hypothesis"],
+        "source_base_sha256": expected["source_base_sha256"],
+        "patch_sha256": expected["patch_sha256"],
+    }
+    if any(result.get(field) != value for field, value in header_fields.items()):
+        reasons.append(
+            f"{expected_arm} result header does not match the prepared local immutable identity"
+        )
+    if result.get("identity") != expected:
+        reasons.append(
+            f"{expected_arm} complete identity does not match the prepared local immutable identity"
+        )
+    return reasons
+
+
+def _invalid_reasons(
+    result: Any, expected_arm: str, pair: Mapping[str, Any]
+) -> list[str]:
     if not isinstance(result, Mapping):
         return ["result is not a JSON object"]
 
@@ -161,6 +205,7 @@ def _invalid_reasons(result: Any, expected_arm: str) -> list[str]:
         reasons.append(f"result must identify the {expected_arm!r} arm")
     if result.get("arm_env") != ARM_ENV[expected_arm]:
         reasons.append(f"result arm_env does not match the frozen {expected_arm!r} contract")
+    reasons.extend(_immutable_identity_reasons(result, expected_arm, pair))
     if result.get("geometry") != EXPECTED_GEOMETRY:
         reasons.append("geometry must be exactly 28 clones, 7920 seconds, concurrency 28")
     if "completed" not in result:
@@ -173,11 +218,7 @@ def _invalid_reasons(result: Any, expected_arm: str) -> list[str]:
     if not isinstance(patch_hash, str) or not patch_hash:
         reasons.append("patch_sha256 is required")
     identity = result.get("identity")
-    if (
-        not isinstance(identity, Mapping)
-        or identity.get("source_base_sha256") != source_hash
-        or identity.get("patch_sha256") != patch_hash
-    ):
+    if not isinstance(identity, Mapping):
         reasons.append("complete identity proof is required")
 
     rows = result.get("rows")
@@ -221,9 +262,47 @@ def _infra_reasons(result: Mapping[str, Any]) -> list[str]:
     return reasons
 
 
-def classify_result(base: dict, candidate: dict) -> dict:
+def _cross_arm_identity_reasons(base: Any, candidate: Any) -> list[str]:
+    if not isinstance(base, Mapping) or not isinstance(candidate, Mapping):
+        return []
+    reasons = []
+    base_identity = base.get("identity")
+    candidate_identity = candidate.get("identity")
+    if isinstance(base_identity, Mapping) and isinstance(candidate_identity, Mapping):
+        if base_identity.get("shared") != candidate_identity.get("shared"):
+            reasons.append("base and candidate shared immutable identities differ")
+    for field in ("pair_id", "execution_order"):
+        if base.get(field) != candidate.get(field):
+            reasons.append(f"base and candidate {field} values differ")
+    order = base.get("execution_order")
+    if not (
+        isinstance(order, list)
+        and sorted(order) == ["base", "candidate"]
+        and len(order) == 2
+        and {base.get("arm_position"), candidate.get("arm_position")} == {1, 2}
+        and base.get("arm_position") == order.index("base") + 1
+        and candidate.get("arm_position") == order.index("candidate") + 1
+    ):
+        reasons.append("base and candidate arm positions are not complementary to their order")
+    return reasons
+
+
+def classify_result(
+    base: dict,
+    candidate: dict,
+    *,
+    pair_manifest: Mapping[str, Any] | None = None,
+) -> dict:
     """Return the frozen decision and its measured inputs for one arm pair."""
-    invalid = _invalid_reasons(base, "base") + _invalid_reasons(candidate, "candidate")
+    try:
+        pair = load_pair_manifest() if pair_manifest is None else validate_pair_manifest(pair_manifest)
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        return {"state": "INVALID", "reasons": [f"local pair manifest is invalid: {error}"]}
+    invalid = (
+        _invalid_reasons(base, "base", pair)
+        + _invalid_reasons(candidate, "candidate", pair)
+        + _cross_arm_identity_reasons(base, candidate)
+    )
     if invalid:
         return {"state": "INVALID", "reasons": invalid}
 

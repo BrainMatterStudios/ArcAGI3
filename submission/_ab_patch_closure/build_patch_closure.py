@@ -14,14 +14,19 @@ import json
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
-from patch_closure_config import ARM_ENV
+from patch_closure_config import ARM_ENV, ARM_HYPOTHESIS, HYPOTHESIS
+from patch_closure_identity import (
+    DEFAULT_PAIR_MANIFEST,
+    DIAGNOSTICS,
+    PATCHES,
+    PROBE,
+    SOURCE_BASE,
+    load_pair_manifest,
+    validate_pair_manifest,
+)
 
 
 REPO = Path(__file__).resolve().parents[2]
-SOURCE_BASE = REPO / "submission/_rig/base/rig-base.ipynb"
-PATCHES = REPO / "submission/_duck_patched/duck_patches.py"
-PROBE = REPO / "submission/_rig/behav_probe.py"
-DIAGNOSTICS = Path(__file__).parent / "patch_closure_diagnostics.py"
 OUTPUT_ROOT = Path(__file__).parent
 
 RIG_HOOK_MARKERS = (
@@ -30,7 +35,6 @@ RIG_HOOK_MARKERS = (
 )
 RIG_RUN_MARKER = "# rig: competition-simulated run. Replaces duck-base's submission cell"
 GEOMETRY = {"clones": 28, "per_game_s": 7920, "concurrency": 28}
-HYPOTHESIS = "patch-closure-2026-08-04"
 RESULT_NAME = "patch_closure_result.json"
 
 
@@ -387,8 +391,22 @@ def _compile_notebook(notebook: Mapping[str, Any], label: str) -> None:
         )
 
 
-def _contract(arm: str, source_hash: str, patch_hash: str) -> dict[str, Any]:
+def _contract(
+    arm: str,
+    source_hash: str,
+    patch_hash: str,
+    pair_manifest: Mapping[str, Any],
+) -> dict[str, Any]:
+    pair = validate_pair_manifest(pair_manifest)
     identity = {
+        "pair_id": pair["pair_id"],
+        "execution_order": list(pair["execution_order"]),
+        "arm_position": pair["positions"][arm],
+        "hypothesis": HYPOTHESIS,
+        "arm": arm,
+        "arm_hypothesis": ARM_HYPOTHESIS[arm],
+        "expected_arm_env": dict(ARM_ENV[arm]),
+        "shared": dict(pair["shared_identity"]),
         "source_base_sha256": source_hash,
         "patch_sha256": patch_hash,
     }
@@ -396,6 +414,10 @@ def _contract(arm: str, source_hash: str, patch_hash: str) -> dict[str, Any]:
         "schema_version": 1,
         "hypothesis": HYPOTHESIS,
         "arm": arm,
+        "arm_hypothesis": ARM_HYPOTHESIS[arm],
+        "pair_id": pair["pair_id"],
+        "execution_order": list(pair["execution_order"]),
+        "arm_position": pair["positions"][arm],
         "arm_env": dict(ARM_ENV[arm]),
         "source_base_sha256": source_hash,
         "patch_sha256": patch_hash,
@@ -405,7 +427,11 @@ def _contract(arm: str, source_hash: str, patch_hash: str) -> dict[str, Any]:
     }
 
 
-def build_arm(arm: Literal["base", "candidate"], output_root: Path | None = None) -> Path:
+def build_arm(
+    arm: Literal["base", "candidate"],
+    output_root: Path | None = None,
+    pair_manifest: Mapping[str, Any] | None = None,
+) -> Path:
     """Build one self-contained private commit notebook and return its path."""
     if arm not in ARM_ENV:
         raise ValueError(f"unknown patch-closure arm: {arm!r}")
@@ -414,7 +440,8 @@ def build_arm(arm: Literal["base", "candidate"], output_root: Path | None = None
 
     source_hash = _sha256(SOURCE_BASE)
     patch_hash = _sha256(PATCHES)
-    contract = _contract(arm, source_hash, patch_hash)
+    pair = load_pair_manifest() if pair_manifest is None else validate_pair_manifest(pair_manifest)
+    contract = _contract(arm, source_hash, patch_hash, pair)
     notebook = json.loads(SOURCE_BASE.read_text())
     seen = {"hook": False, "run": False}
     cells = []
@@ -483,13 +510,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--all", action="store_true", help="build both arms")
     parser.add_argument("--arm", choices=tuple(ARM_ENV), help="build one arm")
+    parser.add_argument("--pair-manifest", type=Path, default=DEFAULT_PAIR_MANIFEST)
     args = parser.parse_args(argv)
     if args.all == bool(args.arm):
         parser.error("choose exactly one of --all or --arm")
     arms = tuple(ARM_ENV) if args.all else (args.arm,)
     for arm in arms:
         assert arm is not None
-        output = build_arm(arm)
+        output = build_arm(arm, pair_manifest=load_pair_manifest(args.pair_manifest))
         contract = notebook_contract(output)
         print(
             f"wrote {output} source_base_sha256={contract['source_base_sha256']} "

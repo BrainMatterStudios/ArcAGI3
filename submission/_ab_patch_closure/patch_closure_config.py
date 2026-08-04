@@ -1,5 +1,11 @@
 """Frozen environment mappings for the patch-closure A/B gate."""
 
+HYPOTHESIS = "patch-closure-2026-08-04"
+ARM_HYPOTHESIS: dict[str, str] = {
+    "base": "byte-reconstructed-v7-control",
+    "candidate": "animation-grinder-heartbeat-600-candidate",
+}
+
 BASE_ENV: dict[str, str] = {
     "TAAF_WATCHDOG": "1",
     "TAAF_WATCHDOG_STALL_S": "900",

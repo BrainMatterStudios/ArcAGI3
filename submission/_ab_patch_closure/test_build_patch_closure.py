@@ -13,6 +13,7 @@ from build_patch_closure import build_arm, notebook_contract
 from classify import classify_result
 from dry_run import dry_run_arm
 from patch_closure_config import BASE_ENV, CANDIDATE_ENV
+from patch_closure_identity import load_pair_manifest
 from patch_closure_diagnostics import (
     AnimationQueryObserver,
     ScorecardCloseObserver,
@@ -109,7 +110,19 @@ def test_built_notebook_result_contract_freezes_geometry_identity_and_evidence(t
     assert contract["hypothesis"] == "patch-closure-2026-08-04"
     assert contract["arm"] == "candidate"
     assert contract["geometry"] == {"clones": 28, "per_game_s": 7920, "concurrency": 28}
+    pair = load_pair_manifest()
+    assert contract["pair_id"] == pair["pair_id"]
+    assert contract["execution_order"] == pair["execution_order"]
+    assert contract["arm_position"] == pair["positions"]["candidate"]
     assert contract["identity"] == {
+        "pair_id": pair["pair_id"],
+        "execution_order": pair["execution_order"],
+        "arm_position": pair["positions"]["candidate"],
+        "hypothesis": "patch-closure-2026-08-04",
+        "arm": "candidate",
+        "arm_hypothesis": "animation-grinder-heartbeat-600-candidate",
+        "expected_arm_env": CANDIDATE_ENV,
+        "shared": pair["shared_identity"],
         "source_base_sha256": contract["source_base_sha256"],
         "patch_sha256": contract["patch_sha256"],
     }
