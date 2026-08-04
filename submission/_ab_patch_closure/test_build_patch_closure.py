@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -31,11 +33,59 @@ if str(DUCK_PATCHED) not in sys.path:
 
 def test_dry_run_emits_classifiable_pair(tmp_path):
     """A complete dry-run pair is a valid, neutral closure result."""
-    base = dry_run_arm("base", tmp_path / "base")
-    candidate = dry_run_arm("candidate", tmp_path / "candidate")
+    base_dir = tmp_path / "base"
+    candidate_dir = tmp_path / "candidate"
+    dry_run_arm("base", base_dir)
+    dry_run_arm("candidate", candidate_dir)
+    base = json.loads((base_dir / "patch_closure_result.json").read_text())
+    candidate = json.loads((candidate_dir / "patch_closure_result.json").read_text())
 
     assert base["schema_version"] == candidate["schema_version"] == 1
     assert classify_result(base, candidate)["state"] == "NO_GO"
+
+
+def test_dry_run_uses_builder_contract_and_production_behavior_schema(tmp_path):
+    result_dir = tmp_path / "candidate-result"
+    dry_run_arm("candidate", result_dir)
+    result = json.loads((result_dir / "patch_closure_result.json").read_text())
+    contract = notebook_contract(build_arm("candidate", output_root=tmp_path / "notebook"))
+
+    assert {key: result[key] for key in contract} == contract
+    assert set(result["behavior"]) == {
+        "unresolved_games",
+        "n_games",
+        "corpus",
+        "per_game",
+    }
+    assert result["behavior"]["n_games"] == len(result["behavior"]["per_game"])
+    assert set(result["behavior"]["corpus"]) == {
+        "actions",
+        "turns",
+        "actions_per_turn",
+        "noop_raw",
+        "noop_masked",
+        "dead_reissue_of_actions",
+        "dead_reissue_of_opportunities",
+        "immediate_repeat",
+        "key_repeat",
+        "click_repeat",
+        "distinct_states_per_action",
+        "distinct_states_per_turn",
+        "productive_actions_per_turn",
+    }
+    assert all(
+        set(game) == {
+            "actions",
+            "noop_raw",
+            "noop_masked",
+            "dead_reissue_of_actions",
+            "dead_reissue_of_opportunities",
+            "immediate_repeat",
+            "distinct_states_per_action",
+        }
+        for game in result["behavior"]["per_game"].values()
+    )
+    assert all(row["actions_total"] > 0 and row["gen_tokens"] > 0 for row in result["rows"])
 
 
 def test_built_notebooks_share_base_hash_and_differ_only_in_arm_env(tmp_path):
@@ -136,8 +186,68 @@ def _animation_frame(tag):
     }
 
 
+def _hook_mutation_snapshot():
+    from inference.agent import python_tool_sandbox, tool_agent
+    from inference.framework import solver
+    from taaf import game_api
+
+    return {
+        "tool_agent.sandbox": tool_agent.run_sandboxed_python,
+        "tool_agent.prompt": tool_agent._build_system_prompt,
+        "python_tool_sandbox.run": python_tool_sandbox.run_sandboxed_python,
+        "solver.session": solver._HarnessGameSession,
+        "scorecard": game_api._CompetitionScorecard,
+        "diagnostics.sandbox": install_sandbox_observer,
+        "diagnostics.scorecard": install_scorecard_close_observer,
+    }
+
+
+_HOOK_CHILD_ENV = "PATCH_CLOSURE_HOOK_TEST_CHILD"
+
+
+def _run_generated_hook_test_in_subprocess(test_name, tmp_path):
+    """Run a mutation-heavy generated hook test outside the parent interpreter."""
+    artifact_dir = tmp_path / f"{test_name}-artifacts"
+    artifact_dir.mkdir()
+    environment = dict(os.environ)
+    environment[_HOOK_CHILD_ENV] = "1"
+    environment["TMPDIR"] = str(artifact_dir)
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            f"{Path(__file__).resolve()}::{test_name}",
+            "-q",
+        ],
+        cwd=artifact_dir,
+        env=environment,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+def test_generated_hook_exec_does_not_mutate_parent_process(tmp_path):
+    """Generated-hook integration work must never leak wrappers into pytest."""
+    before = _hook_mutation_snapshot()
+    _run_generated_hook_test_in_subprocess(
+        "test_generated_hook_counts_animation_read_after_an_action_creates_frames",
+        tmp_path,
+    )
+
+    assert _hook_mutation_snapshot() == before
+
+
 def test_generated_hook_counts_animation_read_after_an_action_creates_frames(tmp_path):
     """Regression: moving observation before the real sandbox loses this read."""
+    if os.environ.get(_HOOK_CHILD_ENV) != "1":
+        _run_generated_hook_test_in_subprocess(
+            "test_generated_hook_counts_animation_read_after_an_action_creates_frames",
+            tmp_path,
+        )
+        return
     notebook = build_arm("candidate", output_root=tmp_path)
     module_name = "__patch_closure_generated_test__"
     runtime_module = ModuleType(module_name)
@@ -319,6 +429,12 @@ def test_generated_hook_win_replay_extra_finish_calls_preserve_scorecard_safety(
     tmp_path, monkeypatch
 ):
     """The emitted candidate hook keeps scorecard closure open for its replay hold."""
+    if os.environ.get(_HOOK_CHILD_ENV) != "1":
+        _run_generated_hook_test_in_subprocess(
+            "test_generated_hook_win_replay_extra_finish_calls_preserve_scorecard_safety",
+            tmp_path,
+        )
+        return
     import arcengine
 
     from inference.framework import solver

@@ -8,14 +8,14 @@ valid ``NO_GO`` rather than a fabricated positive result.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
+from build_patch_closure import build_arm, notebook_contract
 from classify import THRESHOLDS, classify_result
-from patch_closure_config import ARM_ENV
 from patch_closure_diagnostics import (
     AnimationQueryObserver,
     ScorecardCloseObserver,
@@ -26,18 +26,15 @@ from patch_closure_diagnostics import (
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-SOURCE_BASE = REPO / "submission/_rig/base/rig-base.ipynb"
-PATCHES = REPO / "submission/_duck_patched/duck_patches.py"
-RESULT_NAME = "patch_closure_result.json"
-GEOMETRY = {"clones": 28, "per_game_s": 7920, "concurrency": 28}
-HYPOTHESIS = "patch-closure-2026-08-04"
 
 
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def _canonical_contract(arm: str) -> dict[str, Any]:
+    """Read the result contract from the same generated notebook as a commit."""
+    with tempfile.TemporaryDirectory(prefix="patch-closure-dry-contract-") as output_root:
+        return notebook_contract(build_arm(arm, output_root=Path(output_root)))
 
 
-def _rows() -> list[dict[str, Any]]:
+def _rows(clones: int) -> list[dict[str, Any]]:
     """Return the full clone geometry with every classifier source represented."""
     sources = (
         *THRESHOLDS.target_games,
@@ -57,8 +54,51 @@ def _rows() -> list[dict[str, Any]]:
             "gen_tokens": 30,
             "tool_calls": 1,
         }
-        for index in range(GEOMETRY["clones"])
+        for index in range(clones)
     ]
+
+
+def _behavior(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Return the real ``behav_probe.report`` shape with deterministic counters."""
+    per_game: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        source = str(row["source_game"])
+        game = per_game.setdefault(
+            source,
+            {
+                "actions": 0,
+                "noop_raw": 0.0,
+                "noop_masked": 0.0,
+                "dead_reissue_of_actions": 0.0,
+                "dead_reissue_of_opportunities": 0.0,
+                "immediate_repeat": 0.0,
+                "distinct_states_per_action": 1.0,
+            },
+        )
+        game["actions"] += int(row["actions_total"])
+
+    actions = sum(int(row["actions_total"]) for row in rows)
+    turns = len(rows)
+    return {
+        "unresolved_games": 0,
+        "n_games": len(per_game),
+        "corpus": {
+            "actions": actions,
+            "turns": turns,
+            "actions_per_turn": round(actions / max(turns, 1), 4),
+            "noop_raw": 0.0,
+            "noop_masked": 0.0,
+            "dead_reissue_of_actions": 0.0,
+            "dead_reissue_of_opportunities": 0.0,
+            "immediate_repeat": 0.0,
+            "key_repeat": 0.0,
+            "click_repeat": 0.0,
+            "distinct_states_per_action": 1.0,
+            "distinct_states_per_turn": round(actions / max(turns, 1), 4),
+            "productive_actions_per_turn": round(actions / max(turns, 1), 4),
+        },
+        "per_game": per_game,
+    }
 
 
 def _scorecard_evidence(rows: list[dict[str, Any]], stall_seconds: int) -> dict[str, Any]:
@@ -67,7 +107,7 @@ def _scorecard_evidence(rows: list[dict[str, Any]], stall_seconds: int) -> dict[
 
     class FakeScorecard:
         def __init__(self) -> None:
-            self.active_runs = GEOMETRY["clones"]
+            self.active_runs = len(rows)
             self.closed = False
 
         def finish_run(self) -> None:
@@ -115,39 +155,18 @@ def _animation_evidence() -> dict[str, int]:
 
 def dry_run_arm(arm: str, output_dir: Path) -> dict[str, Any]:
     """Write and return one deterministic result with the GPU result schema."""
-    if arm not in ARM_ENV:
-        raise ValueError(f"unknown patch-closure arm: {arm!r}")
-
-    source_hash = _sha256(SOURCE_BASE)
-    patch_hash = _sha256(PATCHES)
-    rows = _rows()
+    contract = _canonical_contract(arm)
+    rows = _rows(int(contract["geometry"]["clones"]))
     result = {
-        "schema_version": 1,
-        "hypothesis": HYPOTHESIS,
-        "arm": arm,
-        "arm_env": dict(ARM_ENV[arm]),
-        "source_base_sha256": source_hash,
-        "patch_sha256": patch_hash,
-        "geometry": dict(GEOMETRY),
-        "identity": {
-            "source_base_sha256": source_hash,
-            "patch_sha256": patch_hash,
-        },
-        "result_path": RESULT_NAME,
+        **contract,
+        "identity": dict(contract["identity"]),
         "rows": rows,
-        "behavior": {
-            "tool_counters": {"python": len(rows), "action": len(rows)},
-            "token_counters": {
-                "prompt_tokens": 1200 * len(rows),
-                "completion_tokens": 30 * len(rows),
-                "generated_tokens": 30 * len(rows),
-            },
-        },
+        "behavior": _behavior(rows),
         "patch_diagnostics": {
             "animation": _animation_evidence(),
             "graph": {"grinder_age_triggers": int(arm == "candidate")},
             "scorecard": _scorecard_evidence(
-                rows, int(ARM_ENV[arm]["TAAF_WATCHDOG_STALL_S"])
+                rows, int(contract["arm_env"]["TAAF_WATCHDOG_STALL_S"])
             ),
             "compact": {},
             "antifreeze": {},
@@ -159,7 +178,9 @@ def dry_run_arm(arm: str, output_dir: Path) -> dict[str, Any]:
         "elapsed_s": 28.0,
     }
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / RESULT_NAME).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    (output_dir / contract["result_path"]).write_text(
+        json.dumps(result, indent=2, sort_keys=True) + "\n"
+    )
     return result
 
 
@@ -173,8 +194,8 @@ def main() -> int:
     base = dry_run_arm("base", output_root / "base")
     candidate = dry_run_arm("candidate", output_root / "candidate")
     decision = classify_result(base, candidate)
-    print(f"wrote {output_root / 'base' / RESULT_NAME}")
-    print(f"wrote {output_root / 'candidate' / RESULT_NAME}")
+    print(f"wrote {output_root / 'base' / base['result_path']}")
+    print(f"wrote {output_root / 'candidate' / candidate['result_path']}")
     print(f"state={decision['state']}")
     return 0 if decision["state"] == "NO_GO" else 2
 
