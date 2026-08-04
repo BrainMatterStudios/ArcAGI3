@@ -2,7 +2,7 @@ import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier, Lock
+from threading import Barrier, Event, Lock
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -304,10 +304,14 @@ def test_scorecard_observer_counts_one_shared_close_under_concurrency():
     }
 
 
-def test_win_replay_extra_finish_calls_preserve_local_scorecard_safety(monkeypatch):
-    """The generated hook composes patch 10 with the scorecard observer."""
-    import duck_patches
+def test_generated_hook_win_replay_extra_finish_calls_preserve_scorecard_safety(
+    tmp_path, monkeypatch
+):
+    """The emitted candidate hook keeps scorecard closure open for its replay hold."""
+    import arcengine
+
     from inference.framework import solver
+    from taaf import game_api
 
     class Scorecard:
         def __init__(self):
@@ -325,41 +329,89 @@ def test_win_replay_extra_finish_calls_preserve_local_scorecard_safety(monkeypat
             return None
 
     class WinReplayHarness:
-        def __init__(self, scorecard):
+        def __init__(self, scorecard, game_id):
+            self.game_run = SimpleNamespace(game_id=game_id, levels_completed=0)
+            self.current_state = SimpleNamespace(
+                levels_completed=0,
+                animation_frames=[],
+                frame=SimpleNamespace(data=((0,),)),
+                raw=SimpleNamespace(state=arcengine.GameState.NOT_FINISHED),
+            )
             self.game = SimpleNamespace(
                 _competition_scorecard=scorecard,
-                env=None,
-                game_run=None,
+                env=SimpleNamespace(
+                    reset=lambda: SimpleNamespace(levels_completed=0),
+                    step=lambda action, data=None: SimpleNamespace(
+                        levels_completed=1,
+                        state=arcengine.GameState.WIN,
+                    ),
+                ),
+                game_run=self.game_run,
+                current_state=self.current_state,
+                number_of_levels=1,
             )
+            self.action_count = 1
+            self.solver = SimpleNamespace(
+                max_runtime_s_per_game=1,
+                soft_time_remaining_seconds=lambda: None,
+            )
+            self.started_at = 0
+            self.stop_event = Event()
 
         def _execute_action(self, action, *args, **kwargs):
+            self.current_state.levels_completed = 1
+            self.current_state.raw.state = arcengine.GameState.WIN
+            self.game_run.levels_completed = 1
             return {"executed": True}
 
+        def should_stop(self):
+            return False
+
         def play(self):
+            self._execute_action(
+                SimpleNamespace(id=SimpleNamespace(name="ACTION1"), data={})
+            )
+            self.action_count += 1
+            self.should_stop()
             self.game._competition_scorecard.finish_run()
 
     monkeypatch.setattr(solver, "_HarnessGameSession", WinReplayHarness)
+    monkeypatch.setattr(game_api, "_CompetitionScorecard", Scorecard)
     monkeypatch.setenv("TAAF_WIN_REPLAY", "1")
-    assert duck_patches.patch_win_replay() == "patch10 win-replay: OK"
+    notebook = build_arm("candidate", output_root=tmp_path)
+    module_name = "__patch_closure_win_replay_generated_test__"
+    runtime_module = ModuleType(module_name)
+    sys.modules[module_name] = runtime_module
+    runtime = runtime_module.__dict__
+    try:
+        exec(_generated_hook_source(notebook), runtime)
+    finally:
+        sys.modules.pop(module_name, None)
 
-    observer = ScorecardCloseObserver()
-    install_scorecard_close_observer(Scorecard, observer)
+    assert "patch10 win-replay: OK" in runtime["_patch_closure_results"]
+    assert getattr(solver._HarnessGameSession.play, "_patch_closure_registry", False)
     scorecard = Scorecard()
-    for _ in range(28):
-        WinReplayHarness(scorecard).play()
+    sessions = []
+    for index in range(28):
+        session = WinReplayHarness(scorecard, f"k{index:03d}")
+        session.play()
+        sessions.append(session)
 
-    evidence = build_scorecard_safety_evidence(
+    diagnostics = runtime["collect_patch_diagnostics"](
         _terminal_rows(),
-        _heartbeat_states(),
-        observer,
         benchmark_exception=None,
         benchmark_completed=True,
-        configured_stall_seconds=600,
     )
 
-    assert observer.snapshot()["finish_run_calls"] == 56
-    assert observer.snapshot()["closed_scorecards"] == 1
-    assert evidence["safe"] is True
+    assert diagnostics["scorecard"]["close"] == {
+        "observer_installed": True,
+        "finish_run_calls": 56,
+        "closed_scorecards": 1,
+        "exceptions": [],
+    }
+    assert diagnostics["scorecard"]["safe"] is True
+    assert len(runtime["PATCH_CLOSURE_SESSIONS"]) == 28
+    assert all(session._win_replay_result["status"] == "replayed" for session in sessions)
 
 
 def test_metadata_is_private_commit_kernel():
