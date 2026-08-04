@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from patch_closure_config import ARM_ENV, ARM_HYPOTHESIS, HYPOTHESIS
-from patch_closure_identity import load_pair_manifest, validate_pair_manifest
+from patch_closure_identity import DEFAULT_PAIR_MANIFEST, load_pair_manifest, validate_pair_manifest
 
 
 @dataclass(frozen=True)
@@ -383,12 +383,14 @@ def classify_result(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--pair-manifest", type=Path, default=DEFAULT_PAIR_MANIFEST)
     parser.add_argument("base", type=Path)
     parser.add_argument("candidate", type=Path)
     args = parser.parse_args(argv)
     result = classify_result(
         json.loads(args.base.read_text()),
         json.loads(args.candidate.read_text()),
+        pair_manifest=json.loads(args.pair_manifest.read_text()),
     )
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0 if result["state"] in {"GO", "NO_GO"} else 2

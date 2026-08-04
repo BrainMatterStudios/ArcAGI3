@@ -1,17 +1,74 @@
 import json
 import random
+import subprocess
+
+import pytest
+
+
+def _git(repo, *args):
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _committed_fixture(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.name", "Patch Gate Test")
+    _git(repo, "config", "user.email", "patch-gate@example.invalid")
+    tracked = repo / "tracked.txt"
+    tracked.write_text("committed bytes\n")
+    _git(repo, "add", "tracked.txt")
+    _git(repo, "commit", "-q", "-m", "test fixture")
+    return repo, tracked, _git(repo, "rev-parse", "HEAD")
+
+
+def test_committed_identity_rejects_a_fake_commit(tmp_path):
+    from patch_closure_identity import committed_file_identities
+
+    repo, _, _ = _committed_fixture(tmp_path)
+
+    with pytest.raises(ValueError, match="real Git commit"):
+        committed_file_identities("0" * 40, {"fixture": "tracked.txt"}, repo=repo)
+
+
+def test_committed_identity_hashes_commit_bytes_and_rejects_dirty_attribution(tmp_path):
+    from patch_closure_identity import (
+        assert_tracked_inputs_match_commit,
+        committed_file_identities,
+    )
+
+    repo, tracked, commit = _committed_fixture(tmp_path)
+    identity = committed_file_identities(commit, {"fixture": "tracked.txt"}, repo=repo)
+    tracked.write_text("dirty working bytes\n")
+
+    assert identity["fixture"]["sha256"] == (
+        "e0dbdcfb8ed936862b774e13edce43c63160eb7bb852832e300544fbc9695d74"
+    )
+    with pytest.raises(ValueError, match="dirty tracked input.*tracked.txt"):
+        assert_tracked_inputs_match_commit(commit, {"fixture": "tracked.txt"}, repo=repo)
 
 
 def test_preparer_preregisters_and_binds_one_randomized_pair(tmp_path):
     from build_patch_closure import notebook_contract
+    from patch_closure_identity import DEFAULT_PAIR_MANIFEST
     from prepare_pair import prepare_pair
 
     manifest_path = tmp_path / "pair-manifest.json"
+    implementation_commit = json.loads(DEFAULT_PAIR_MANIFEST.read_text())["shared_identity"][
+        "implementation_commit"
+    ]
     prepared = prepare_pair(
         output_root=tmp_path / "kernels",
         manifest_path=manifest_path,
         rng=random.Random(0),
         pair_id_factory=lambda: "0123456789abcdef0123456789abcdef",
+        _implementation_commit=implementation_commit,
     )
 
     persisted = json.loads(manifest_path.read_text())
@@ -34,11 +91,16 @@ def test_preparer_preregisters_and_binds_one_randomized_pair(tmp_path):
 
 
 def test_preparer_default_pair_id_has_cryptographic_entropy_shape(tmp_path):
+    from patch_closure_identity import DEFAULT_PAIR_MANIFEST
     from prepare_pair import prepare_pair
 
+    implementation_commit = json.loads(DEFAULT_PAIR_MANIFEST.read_text())["shared_identity"][
+        "implementation_commit"
+    ]
     prepared = prepare_pair(
         output_root=tmp_path / "kernels",
         manifest_path=tmp_path / "pair-manifest.json",
+        _implementation_commit=implementation_commit,
     )
 
     pair_id = prepared["manifest"]["pair_id"]

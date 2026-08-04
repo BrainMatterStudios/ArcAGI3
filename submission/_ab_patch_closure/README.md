@@ -5,33 +5,49 @@ patch-closure A/B gate. The base and candidate arms must be built from the
 same checked-in rig source, run independently, and classified only from their
 downloaded result artifacts.
 
-## Local preflight
+## Reviewed canonical-pair preflight
 
-Run the tests first, then preregister exactly one fresh pair before requesting
-approval for either Kaggle push:
+The checked-in pair is the reviewed default. Do **not** run the preparer before
+using it. Verify the existing artifacts without rewriting them:
 
 ```bash
 .venv/bin/python -m pytest submission/_ab_patch_closure submission/_duck_patched -q
-.venv/bin/python submission/_ab_patch_closure/prepare_pair.py
-.venv/bin/python submission/_ab_patch_closure/build_patch_closure.py --all \
-  --pair-manifest submission/_ab_patch_closure/pair-manifest.json
+.venv/bin/python submission/_ab_patch_closure/verify_pair.py
 git status --short
 git diff --check
 ```
 
-The preparer uses a cryptographically random pair ID and arm order, writes the
-immutable local `pair-manifest.json`, regenerates both notebooks, and prints the
-only authorized execution order for that pair. Do not rerun it between pushes:
-that would create a different preregistration. The builder command above is only
-a deterministic regeneration check against the already-written manifest. Review
-the following `git status --short` output before proceeding so any unexpected
-generated-notebook drift is visible and can be investigated.
+`verify_pair.py` derives the commit that last changed the canonical manifest,
+requires the manifest and both notebooks to byte-match that artifact commit,
+validates every relevant build/classification input from the manifest's real
+implementation commit, and rejects any staged or unstaged tracked drift. It
+prints the reviewed pair ID and execution order. Untracked local environments
+and scratch outputs do not invalidate the reviewed tracked artifacts.
 
-Confirm that the generated notebooks and metadata are present in both
-`submission/_ab_patch_closure/base` and
-`submission/_ab_patch_closure/candidate`. The builder prints each arm's source
-hash and frozen environment mapping; keep that output, the pair manifest, and
-the preparer's emitted order with the run record.
+To audit a specific reviewed artifact commit rather than deriving it:
+
+```bash
+.venv/bin/python submission/_ab_patch_closure/verify_pair.py \
+  --artifact-commit <reviewed-artifact-commit>
+```
+
+## Preparing a fresh pair for a later review
+
+Fresh preparation is a development workflow, never an immediate pre-push step:
+
+1. Commit all relevant builder, classifier, patch, probe and diagnostics changes
+   on the working branch. The preparer rejects dirty relevant inputs.
+2. Run `.venv/bin/python submission/_ab_patch_closure/prepare_pair.py` once. It
+   creates a cryptographically random pair ID/order and regenerates the manifest
+   plus both notebooks against the clean implementation commit.
+3. Review the local diff, run the full suite, and commit exactly the canonical
+   manifest and notebooks as a separate artifact commit.
+4. Obtain independent review of both the implementation commit and canonical
+   artifact commit. Do not request push approval for an unreviewed pair.
+5. After review, run `verify_pair.py --artifact-commit
+   <reviewed-artifact-commit>` from a zero-tracked-drift worktree.
+6. Only then request explicit approval for the two Kaggle pushes and follow the
+   verifier/manifest's numbered randomized order.
 
 ## Shared-state approval gate
 
@@ -60,9 +76,15 @@ Run the frozen classifier on the two downloaded JSON artifacts:
 
 ```bash
 .venv/bin/python submission/_ab_patch_closure/classify.py \
+  --pair-manifest submission/_ab_patch_closure/pair-manifest.json \
   scratchpad/patch_closure/base/patch_closure_result.json \
   scratchpad/patch_closure/candidate/patch_closure_result.json
 ```
+
+For an archived pair, pass its archived manifest with `--pair-manifest PATH`
+from a clean checkout whose relevant tracked inputs byte-match the manifest's
+implementation commit. Classification intentionally rejects a newer or dirty
+implementation being attributed to an older archived run.
 
 The classifier exits successfully only for a valid `GO` or `NO_GO` result.
 Treat `INVALID` and `INFRA_FAILURE` as investigation outcomes, not as an

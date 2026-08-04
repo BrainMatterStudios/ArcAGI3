@@ -18,6 +18,24 @@ PATCHES = REPO / "submission/_duck_patched/duck_patches.py"
 PROBE = REPO / "submission/_rig/behav_probe.py"
 DIAGNOSTICS = HERE / "patch_closure_diagnostics.py"
 BUILDER = HERE / "build_patch_closure.py"
+CONFIG = HERE / "patch_closure_config.py"
+IDENTITY = HERE / "patch_closure_identity.py"
+CLASSIFIER = HERE / "classify.py"
+PREPARER = HERE / "prepare_pair.py"
+VERIFIER = HERE / "verify_pair.py"
+
+TRACKED_INPUT_PATHS: dict[str, str] = {
+    "source_base": str(SOURCE_BASE.relative_to(REPO)),
+    "builder": str(BUILDER.relative_to(REPO)),
+    "patch": str(PATCHES.relative_to(REPO)),
+    "probe": str(PROBE.relative_to(REPO)),
+    "diagnostics": str(DIAGNOSTICS.relative_to(REPO)),
+    "config": str(CONFIG.relative_to(REPO)),
+    "identity": str(IDENTITY.relative_to(REPO)),
+    "classifier": str(CLASSIFIER.relative_to(REPO)),
+    "preparer": str(PREPARER.relative_to(REPO)),
+    "verifier": str(VERIFIER.relative_to(REPO)),
+}
 
 MODEL_IDENTITY = {
     "dataset_source": "driessmit1/vrfai-qwen3-6-27b-fp8-hf-snapshot",
@@ -31,11 +49,72 @@ BUNDLE_IDENTITY = {
 NOTEBOOK_CONTRACT_VERSION = 2
 
 
-def _file_identity(path: Path) -> dict[str, str]:
+def resolve_commit(commit: str, *, repo: Path = REPO) -> str:
+    """Resolve ``commit`` to one real Git commit object."""
+    try:
+        return subprocess.run(
+            ["git", "rev-parse", "--verify", f"{commit}^{{commit}}"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"implementation_commit is not a real Git commit: {commit!r}") from error
+
+
+def _committed_bytes(commit: str, path: str, *, repo: Path) -> bytes:
+    try:
+        return subprocess.run(
+            ["git", "show", f"{commit}:{path}"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        ).stdout
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"tracked input {path!r} is absent from commit {commit}") from error
+
+
+def committed_file_identities(
+    commit: str,
+    tracked_paths: Mapping[str, str],
+    *,
+    repo: Path = REPO,
+) -> dict[str, dict[str, str]]:
+    """Hash tracked input bytes exactly as stored in one real commit."""
+    resolved = resolve_commit(commit, repo=repo)
     return {
-        "path": str(path.relative_to(REPO)),
-        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        name: {
+            "path": path,
+            "sha256": hashlib.sha256(
+                _committed_bytes(resolved, path, repo=repo)
+            ).hexdigest(),
+        }
+        for name, path in tracked_paths.items()
     }
+
+
+def assert_tracked_inputs_match_commit(
+    commit: str,
+    tracked_paths: Mapping[str, str] = TRACKED_INPUT_PATHS,
+    *,
+    repo: Path = REPO,
+) -> None:
+    """Reject dirty/missing relevant inputs instead of misattributing their bytes."""
+    identities = committed_file_identities(commit, tracked_paths, repo=repo)
+    for name, identity in identities.items():
+        path = identity["path"]
+        current_path = repo / path
+        current_hash = (
+            hashlib.sha256(current_path.read_bytes()).hexdigest()
+            if current_path.is_file()
+            else None
+        )
+        if current_hash != identity["sha256"]:
+            raise ValueError(
+                f"dirty tracked input {path!r} does not byte-match implementation commit "
+                f"{resolve_commit(commit, repo=repo)}"
+            )
 
 
 def current_commit() -> str:
@@ -51,18 +130,28 @@ def current_commit() -> str:
 
 def expected_shared_identity(commit: str) -> dict[str, Any]:
     """Build the exact locally-verifiable identity shared by both arms."""
+    resolved = resolve_commit(commit)
+    tracked = committed_file_identities(resolved, TRACKED_INPUT_PATHS)
     return {
-        "implementation_commit": commit,
-        "source_base": _file_identity(SOURCE_BASE),
+        "implementation_commit": resolved,
+        "source_base": tracked["source_base"],
         "executables": {
-            "builder": _file_identity(BUILDER),
-            "patch": _file_identity(PATCHES),
-            "probe": _file_identity(PROBE),
-            "diagnostics": _file_identity(DIAGNOSTICS),
+            name: tracked[name]
+            for name in (
+                "builder",
+                "patch",
+                "probe",
+                "diagnostics",
+                "config",
+                "identity",
+                "classifier",
+                "preparer",
+                "verifier",
+            )
         },
         "notebook": {
             "contract_version": NOTEBOOK_CONTRACT_VERSION,
-            "source": _file_identity(SOURCE_BASE),
+            "source": tracked["source_base"],
         },
         "model": dict(MODEL_IDENTITY),
         "bundle": dict(BUNDLE_IDENTITY),
@@ -91,6 +180,7 @@ def validate_pair_manifest(value: Any) -> dict[str, Any]:
         raise ValueError("pair manifest requires an implementation commit")
     if manifest.get("shared_identity") != expected_shared_identity(commit):
         raise ValueError("pair manifest shared identity does not match local immutable inputs")
+    assert_tracked_inputs_match_commit(commit)
     expected_arms = {
         arm: {
             "hypothesis": ARM_HYPOTHESIS[arm],

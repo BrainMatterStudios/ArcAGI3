@@ -323,3 +323,25 @@ def test_cli_prints_machine_readable_no_go_verdict(valid_pair, tmp_path, capsys)
     assert main([str(base_path), str(candidate_path)]) == 0
 
     assert json.loads(capsys.readouterr().out)["state"] == "NO_GO"
+
+
+def test_cli_classifies_an_archived_pair_with_explicit_manifest(valid_pair, tmp_path, capsys):
+    from patch_closure_identity import DEFAULT_PAIR_MANIFEST
+
+    base_path = tmp_path / "base.json"
+    candidate_path = tmp_path / "candidate.json"
+    manifest_path = tmp_path / "archived-pair.json"
+    base_path.write_text(json.dumps(valid_pair.base))
+    candidate_path.write_text(json.dumps(valid_pair.candidate))
+    manifest_path.write_bytes(DEFAULT_PAIR_MANIFEST.read_bytes())
+
+    assert main(
+        [
+            "--pair-manifest",
+            str(manifest_path),
+            str(base_path),
+            str(candidate_path),
+        ]
+    ) == 0
+
+    assert json.loads(capsys.readouterr().out)["state"] == "NO_GO"
