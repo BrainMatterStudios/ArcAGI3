@@ -15,7 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from build_patch_closure import build_arm, notebook_contract
-from classify import THRESHOLDS, classify_result
+from classify import classify_result
+from patch_closure_config import EXPECTED_CLONE_SOURCE_MAP
 from patch_closure_diagnostics import (
     AnimationQueryObserver,
     ScorecardCloseObserver,
@@ -36,15 +37,12 @@ def _canonical_contract(arm: str) -> dict[str, Any]:
 
 def _rows(clones: int) -> list[dict[str, Any]]:
     """Return the full clone geometry with every classifier source represented."""
-    sources = (
-        *THRESHOLDS.target_games,
-        *THRESHOLDS.protected_games,
-        THRESHOLDS.excluded_level_game,
-    )
+    if clones != len(EXPECTED_CLONE_SOURCE_MAP):
+        raise ValueError(f"dry run requires exactly {len(EXPECTED_CLONE_SOURCE_MAP)} clones")
     return [
         {
-            "clone_id": f"k{index:03d}",
-            "source_game": sources[index % len(sources)],
+            "clone_id": clone_id,
+            "source_game": source,
             "levels_completed": 1,
             "levels_total": 1,
             "actions_per_level": [2],
@@ -54,7 +52,7 @@ def _rows(clones: int) -> list[dict[str, Any]]:
             "gen_tokens": 30,
             "tool_calls": 1,
         }
-        for index in range(clones)
+        for clone_id, source in EXPECTED_CLONE_SOURCE_MAP.items()
     ]
 
 

@@ -7,7 +7,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from patch_closure_config import ARM_ENV, ARM_HYPOTHESIS, HYPOTHESIS
+from patch_closure_config import (
+    ARM_ENV,
+    ARM_HYPOTHESIS,
+    EXPECTED_CLONE_IDS,
+    EXPECTED_CLONE_SOURCE_MAP,
+    HYPOTHESIS,
+)
 from patch_closure_identity import DEFAULT_PAIR_MANIFEST, load_pair_manifest, validate_pair_manifest
 
 
@@ -27,10 +33,7 @@ class GateThresholds:
 
 THRESHOLDS = GateThresholds()
 EXPECTED_GEOMETRY = {"clones": 28, "per_game_s": 7920, "concurrency": 28}
-REQUIRED_SOURCES = frozenset(
-    (*THRESHOLDS.target_games, *THRESHOLDS.protected_games, THRESHOLDS.excluded_level_game)
-)
-EXPECTED_CLONE_IDS = frozenset(f"k{index:03d}" for index in range(EXPECTED_GEOMETRY["clones"]))
+EXPECTED_CLONE_ID_SET = frozenset(EXPECTED_CLONE_IDS)
 SCORECARD_OBSERVATION_MODE = "local-competition-terminal-heartbeat-v1"
 TERMINAL_RUN_STATES = frozenset({"won", "gave_up", "cancelled", "crashed"})
 
@@ -53,7 +56,7 @@ def _rows_by_source(result: Mapping[str, Any]) -> dict[str, int]:
         source = row.get("source_game")
         if source is None:
             continue
-        totals[str(source)] = totals.get(str(source), 0) + _number(row.get("levels_completed"))
+        totals[str(source)] = totals.get(str(source), 0) + row["levels_completed"]
     return totals
 
 
@@ -71,15 +74,15 @@ def _diagnostic(result: Mapping[str, Any], section: str, field: str) -> int:
 def _exact_clone_set(value: Any) -> bool:
     return (
         isinstance(value, list)
-        and len(value) == len(EXPECTED_CLONE_IDS)
-        and {str(clone_id) for clone_id in value} == EXPECTED_CLONE_IDS
+        and len(value) == len(EXPECTED_CLONE_ID_SET)
+        and {str(clone_id) for clone_id in value} == EXPECTED_CLONE_ID_SET
     )
 
 
 def _complete_watchdog_runs(value: Any) -> bool:
     return (
         isinstance(value, Mapping)
-        and {str(clone_id) for clone_id in value} == EXPECTED_CLONE_IDS
+        and {str(clone_id) for clone_id in value} == EXPECTED_CLONE_ID_SET
         and all(
             isinstance(run, Mapping)
             and run.get("progress") is not None
@@ -104,8 +107,8 @@ def _scorecard_safety_reasons(result: Mapping[str, Any], expected_arm: str) -> l
 
     terminal_rows = scorecard.get("terminal_rows")
     if not isinstance(terminal_rows, Mapping) or not (
-        _number(terminal_rows.get("expected")) == len(EXPECTED_CLONE_IDS)
-        and _number(terminal_rows.get("observed")) == len(EXPECTED_CLONE_IDS)
+        _number(terminal_rows.get("expected")) == len(EXPECTED_CLONE_ID_SET)
+        and _number(terminal_rows.get("observed")) == len(EXPECTED_CLONE_ID_SET)
         and terminal_rows.get("all_terminal") is True
         and _exact_clone_set(terminal_rows.get("terminal_clone_ids"))
     ):
@@ -118,7 +121,7 @@ def _scorecard_safety_reasons(result: Mapping[str, Any], expected_arm: str) -> l
         )
         and _exact_clone_set(watchdog.get("observed_clone_ids"))
         and _exact_clone_set(watchdog.get("heartbeat_clone_ids"))
-        and _number(watchdog.get("heartbeat_sessions")) == len(EXPECTED_CLONE_IDS)
+        and _number(watchdog.get("heartbeat_sessions")) == len(EXPECTED_CLONE_ID_SET)
         and isinstance(watchdog.get("resets_done"), int)
         and watchdog["resets_done"] >= 0
         and isinstance(watchdog.get("killed_clone_ids"), list)
@@ -192,7 +195,7 @@ def _immutable_identity_reasons(
     return reasons
 
 
-def _invalid_reasons(
+def _envelope_invalid_reasons(
     result: Any, expected_arm: str, pair: Mapping[str, Any]
 ) -> list[str]:
     if not isinstance(result, Mapping):
@@ -208,8 +211,8 @@ def _invalid_reasons(
     reasons.extend(_immutable_identity_reasons(result, expected_arm, pair))
     if result.get("geometry") != EXPECTED_GEOMETRY:
         reasons.append("geometry must be exactly 28 clones, 7920 seconds, concurrency 28")
-    if "completed" not in result:
-        reasons.append("completion evidence is required")
+    if type(result.get("completed")) is not bool:
+        reasons.append("completed must be a boolean")
 
     source_hash = result.get("source_base_sha256")
     patch_hash = result.get("patch_sha256")
@@ -221,33 +224,60 @@ def _invalid_reasons(
     if not isinstance(identity, Mapping):
         reasons.append("complete identity proof is required")
 
+    return reasons
+
+
+def _completed_evidence_invalid_reasons(
+    result: Mapping[str, Any], expected_arm: str
+) -> list[str]:
+    reasons = []
     rows = result.get("rows")
     if not isinstance(rows, list) or len(rows) != EXPECTED_GEOMETRY["clones"]:
         reasons.append("exactly 28 clone rows are required")
         return reasons
-    expected_clones = EXPECTED_CLONE_IDS
-    clone_ids = {row.get("clone_id") for row in rows if isinstance(row, Mapping)}
-    if clone_ids != expected_clones:
-        reasons.append("rows must cover clone ids k000 through k027 exactly")
-    terminal_clone_ids = {
-        str(row.get("clone_id"))
-        for row in rows
-        if isinstance(row, Mapping) and str(row.get("state")) in TERMINAL_RUN_STATES
-    }
-    if terminal_clone_ids != expected_clones:
+    if any(not isinstance(row, Mapping) for row in rows):
+        reasons.append("every clone row must be a JSON object")
+        reasons.extend(_scorecard_safety_reasons(result, expected_arm))
+        return reasons
+    clone_ids = tuple(row.get("clone_id") for row in rows)
+    if clone_ids != EXPECTED_CLONE_IDS:
+        reasons.append("rows must use clone order k000 through k027 exactly")
+    clone_source_mapping = tuple(
+        (row.get("clone_id"), row.get("source_game")) for row in rows
+    )
+    if clone_source_mapping != tuple(EXPECTED_CLONE_SOURCE_MAP.items()):
+        reasons.append("clone/source mapping must match the frozen 28-clone source map")
+    if any(str(row.get("state")) not in TERMINAL_RUN_STATES for row in rows):
         reasons.append("every clone row requires a terminal state")
-    sources = {
-        str(row.get("source_game"))
+    for field in ("levels_completed", "levels_total"):
+        if any(type(row.get(field)) is not int or row[field] < 0 for row in rows):
+            reasons.append(f"every clone row requires nonnegative JSON integer {field}")
+    if all(
+        type(row.get("levels_completed")) is int
+        and row["levels_completed"] >= 0
+        and type(row.get("levels_total")) is int
+        and row["levels_total"] >= 0
         for row in rows
-        if isinstance(row, Mapping) and isinstance(row.get("source_game"), str)
-    }
-    missing_sources = sorted(REQUIRED_SOURCES - sources)
-    if missing_sources:
-        reasons.append(f"rows lack decision-source coverage: {', '.join(missing_sources)}")
-    if any(not isinstance(row, Mapping) or "levels_completed" not in row for row in rows):
-        reasons.append("every clone row requires levels_completed")
+    ) and any(row["levels_completed"] > row["levels_total"] for row in rows):
+        reasons.append("levels_completed cannot exceed levels_total")
     reasons.extend(_scorecard_safety_reasons(result, expected_arm))
     return reasons
+
+
+def _cross_arm_completed_evidence_reasons(
+    base: Mapping[str, Any], candidate: Mapping[str, Any]
+) -> list[str]:
+    mappings = []
+    for result in (base, candidate):
+        rows = result.get("rows")
+        if not isinstance(rows, list) or any(not isinstance(row, Mapping) for row in rows):
+            return []
+        mappings.append(tuple((row.get("clone_id"), row.get("source_game")) for row in rows))
+    return (
+        ["base and candidate clone/source mappings differ"]
+        if mappings[0] != mappings[1]
+        else []
+    )
 
 
 def _infra_reasons(result: Mapping[str, Any]) -> list[str]:
@@ -259,6 +289,13 @@ def _infra_reasons(result: Mapping[str, Any]) -> list[str]:
         reasons.append(f"run did not finish (stage={stage!r})")
     if result.get("completed") is False:
         reasons.append("run did not complete")
+    diagnostics = result.get("patch_diagnostics")
+    scorecard = diagnostics.get("scorecard") if isinstance(diagnostics, Mapping) else None
+    if (
+        isinstance(scorecard, Mapping)
+        and scorecard.get("benchmark_exception") is not None
+    ):
+        reasons.append("run recorded a benchmark exception")
     return reasons
 
 
@@ -299,8 +336,8 @@ def classify_result(
     except (OSError, ValueError, json.JSONDecodeError) as error:
         return {"state": "INVALID", "reasons": [f"local pair manifest is invalid: {error}"]}
     invalid = (
-        _invalid_reasons(base, "base", pair)
-        + _invalid_reasons(candidate, "candidate", pair)
+        _envelope_invalid_reasons(base, "base", pair)
+        + _envelope_invalid_reasons(candidate, "candidate", pair)
         + _cross_arm_identity_reasons(base, candidate)
     )
     if invalid:
@@ -310,6 +347,14 @@ def classify_result(
     infra = _infra_reasons(base) + _infra_reasons(candidate)
     if infra:
         return {"state": "INFRA_FAILURE", "reasons": infra}
+
+    invalid = _completed_evidence_invalid_reasons(
+        base, "base"
+    ) + _completed_evidence_invalid_reasons(
+        candidate, "candidate"
+    ) + _cross_arm_completed_evidence_reasons(base, candidate)
+    if invalid:
+        return {"state": "INVALID", "reasons": invalid}
 
     base_levels = _rows_by_source(base)
     candidate_levels = _rows_by_source(candidate)

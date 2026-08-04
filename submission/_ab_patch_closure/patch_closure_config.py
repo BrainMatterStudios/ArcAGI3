@@ -33,3 +33,17 @@ ARM_ENV: dict[str, dict[str, str]] = {
     "base": BASE_ENV,
     "candidate": CANDIDATE_ENV,
 }
+
+OFFICIAL_SOURCE_IDS: tuple[str, ...] = (
+    "ar25", "bp35", "cd82", "cn04", "dc22", "ft09", "g50t", "ka59", "lf52",
+    "lp85", "ls20", "m0r0", "r11l", "re86", "s5i5", "sb26", "sc25", "sk48",
+    "sp80", "su15", "tn36", "tr87", "tu93", "vc33", "wa30",
+)
+EXPECTED_CLONE_IDS: tuple[str, ...] = tuple(f"k{index:03d}" for index in range(28))
+EXPECTED_CLONE_SOURCE_MAP: dict[str, str] = dict(
+    zip(
+        EXPECTED_CLONE_IDS,
+        OFFICIAL_SOURCE_IDS + OFFICIAL_SOURCE_IDS[:3],
+        strict=True,
+    )
+)

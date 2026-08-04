@@ -10,11 +10,12 @@ from patch_closure_identity import load_pair_manifest
 
 
 OFFICIAL_SOURCES = (
-    "ls20", "su15", "m0r0", "sk48", "wa30", "re86", "tn36", "tr87", "vc33",
-    "cd82", "sc25", "lp85", "lf52", "tu93", "ar25", "sp80", "bp35", "cn04",
-    "dc22", "ft09", "g50t", "ka59", "r11l", "s5i5", "sb26",
+    "ar25", "bp35", "cd82", "cn04", "dc22", "ft09", "g50t", "ka59", "lf52",
+    "lp85", "ls20", "m0r0", "r11l", "re86", "s5i5", "sb26", "sc25", "sk48",
+    "sp80", "su15", "tn36", "tr87", "tu93", "vc33", "wa30",
 )
 CLONE_IDS = [f"k{index:03d}" for index in range(28)]
+EXPECTED_SOURCES = OFFICIAL_SOURCES + OFFICIAL_SOURCES[:3]
 
 
 def _scorecard_safety(arm):
@@ -59,7 +60,7 @@ def _set_levels(result, source, levels):
 
 
 def _result(arm):
-    sources = OFFICIAL_SOURCES + OFFICIAL_SOURCES[:3]
+    sources = EXPECTED_SOURCES
     pair = load_pair_manifest()
     order = pair["execution_order"]
     pair_id = pair["pair_id"]
@@ -92,11 +93,13 @@ def _result(arm):
         },
         "stage": "done",
         "completed": True,
+        "error": None,
         "rows": [
             {
                 "clone_id": f"k{index:03d}",
                 "source_game": source,
                 "levels_completed": 0,
+                "levels_total": 10,
                 "state": "gave_up",
             }
             for index, source in enumerate(sources)
@@ -162,6 +165,115 @@ def test_partial_rows_cannot_turn_two_target_unlocks_into_a_go(valid_pair):
     valid_pair.candidate["rows"] = valid_pair.candidate["rows"][:2]
 
     assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "INVALID"
+
+
+def test_prior_twelve_source_go_attack_is_invalid(valid_pair):
+    attack_sources = (
+        "cn04", "dc22", "g50t", "lf52", "ls20", "m0r0", "sk48", "tr87", "wa30",
+        "su15", "tu93", "ft09",
+    )
+    for result in (valid_pair.base, valid_pair.candidate):
+        for index, row in enumerate(result["rows"]):
+            row["source_game"] = attack_sources[index % len(attack_sources)]
+            row["levels_completed"] = 0
+        _set_levels(result, "su15", 1)
+        _set_levels(result, "tu93", 1)
+        _set_levels(result, "ft09", 3)
+    _set_levels(valid_pair.candidate, "dc22", 1)
+    _set_levels(valid_pair.candidate, "m0r0", 1)
+
+    assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "INVALID"
+
+
+def test_reordered_clone_rows_are_invalid(valid_pair):
+    rows = valid_pair.candidate["rows"]
+    rows[0], rows[1] = rows[1], rows[0]
+
+    result = classify_result(valid_pair.base, valid_pair.candidate)
+
+    assert result["state"] == "INVALID"
+    assert any("clone order" in reason for reason in result["reasons"])
+
+
+def test_wrong_source_mapping_and_cross_arm_difference_are_invalid(valid_pair):
+    rows = valid_pair.candidate["rows"]
+    rows[0]["source_game"], rows[1]["source_game"] = (
+        rows[1]["source_game"],
+        rows[0]["source_game"],
+    )
+
+    result = classify_result(valid_pair.base, valid_pair.candidate)
+
+    assert result["state"] == "INVALID"
+    assert any("clone/source mapping" in reason for reason in result["reasons"])
+    assert any(
+        "base and candidate clone/source mappings differ" in reason
+        for reason in result["reasons"]
+    )
+
+
+@pytest.mark.parametrize("mutation", ("duplicate", "missing", "extra"))
+def test_duplicate_missing_or_extra_clone_rows_are_invalid(valid_pair, mutation):
+    rows = valid_pair.candidate["rows"]
+    if mutation == "duplicate":
+        rows[1] = copy.deepcopy(rows[0])
+    elif mutation == "missing":
+        rows.pop()
+    else:
+        rows.append(
+            {
+                "clone_id": "k028",
+                "source_game": "ar25",
+                "levels_completed": 0,
+                "levels_total": 10,
+                "state": "gave_up",
+            }
+        )
+
+    assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "INVALID"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("levels_completed", True),
+        ("levels_completed", "1"),
+        ("levels_completed", None),
+        ("levels_completed", 1.0),
+        ("levels_completed", -1),
+        ("levels_total", False),
+        ("levels_total", "1"),
+        ("levels_total", None),
+        ("levels_total", 1.0),
+        ("levels_total", -1),
+    ),
+)
+def test_completed_rows_require_nonnegative_json_integer_levels(valid_pair, field, value):
+    valid_pair.candidate["rows"][0][field] = value
+
+    result = classify_result(valid_pair.base, valid_pair.candidate)
+
+    assert result["state"] == "INVALID"
+    assert any(field in reason for reason in result["reasons"])
+
+
+def test_completed_rows_require_levels_total(valid_pair):
+    del valid_pair.candidate["rows"][0]["levels_total"]
+
+    result = classify_result(valid_pair.base, valid_pair.candidate)
+
+    assert result["state"] == "INVALID"
+    assert any("levels_total" in reason for reason in result["reasons"])
+
+
+def test_completed_levels_cannot_exceed_total_levels(valid_pair):
+    valid_pair.candidate["rows"][0]["levels_completed"] = 2
+    valid_pair.candidate["rows"][0]["levels_total"] = 1
+
+    result = classify_result(valid_pair.base, valid_pair.candidate)
+
+    assert result["state"] == "INVALID"
+    assert any("cannot exceed" in reason for reason in result["reasons"])
 
 
 def test_wrong_eval_geometry_invalidates_an_otherwise_passing_pair(valid_pair):
@@ -312,6 +424,93 @@ def test_infra_failure_when_a_run_does_not_finish(valid_pair):
     valid_pair.candidate["completed"] = False
 
     assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "INFRA_FAILURE"
+
+
+def test_zero_row_setup_error_is_infra_failure_after_envelope_authentication(valid_pair):
+    failed = valid_pair.candidate
+    failed["stage"] = "failed"
+    failed["completed"] = False
+    failed["error"] = "Traceback: RuntimeError: official environment setup failed"
+    failed["rows"] = []
+    failed.pop("patch_diagnostics")
+
+    assert classify_result(valid_pair.base, failed)["state"] == "INFRA_FAILURE"
+
+
+def test_partial_row_serve_error_is_infra_failure_after_envelope_authentication(valid_pair):
+    failed = valid_pair.candidate
+    failed["stage"] = "failed"
+    failed["completed"] = False
+    failed["error"] = "Traceback: RuntimeError: arcade server stopped"
+    failed["rows"] = failed["rows"][:4]
+    failed["patch_diagnostics"] = {"animation": {}, "graph": {}}
+
+    assert classify_result(valid_pair.base, failed)["state"] == "INFRA_FAILURE"
+
+
+@pytest.mark.parametrize("signal", ("error", "stage", "completed"))
+def test_each_authenticated_infra_signal_precedes_partial_evidence(valid_pair, signal):
+    failed = valid_pair.candidate
+    failed["rows"] = failed["rows"][:4]
+    failed["patch_diagnostics"] = {"animation": {}, "graph": {}}
+    if signal == "error":
+        failed["error"] = "RuntimeError: arcade server stopped"
+    elif signal == "stage":
+        failed["stage"] = "failed"
+    else:
+        failed["completed"] = False
+
+    assert classify_result(valid_pair.base, failed)["state"] == "INFRA_FAILURE"
+
+
+def test_incomplete_scorecard_benchmark_error_is_infra_failure(valid_pair):
+    failed = valid_pair.candidate
+    failed["stage"] = "failed"
+    failed["completed"] = False
+    failed["error"] = "Traceback: RuntimeError: benchmark worker crashed"
+    failed["patch_diagnostics"]["scorecard"] = {
+        "benchmark_exception": "RuntimeError: benchmark worker crashed",
+        "benchmark_completed": False,
+        "stale_close_count": None,
+    }
+
+    assert classify_result(valid_pair.base, failed)["state"] == "INFRA_FAILURE"
+
+
+def test_explicit_benchmark_exception_is_infra_failure(valid_pair):
+    scorecard = valid_pair.candidate["patch_diagnostics"]["scorecard"]
+    scorecard["benchmark_exception"] = "RuntimeError: benchmark worker crashed"
+    scorecard["benchmark_completed"] = False
+    scorecard["safe"] = False
+
+    assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "INFRA_FAILURE"
+
+
+@pytest.mark.parametrize("contamination", ("identity", "config"))
+def test_infra_marker_cannot_hide_identity_or_config_contamination(valid_pair, contamination):
+    failed = valid_pair.candidate
+    failed["stage"] = "failed"
+    failed["completed"] = False
+    failed["error"] = "RuntimeError: setup failed"
+    failed["rows"] = []
+    failed.pop("patch_diagnostics")
+    if contamination == "identity":
+        failed["pair_id"] = "patch-closure-contaminated"
+        failed["identity"]["pair_id"] = "patch-closure-contaminated"
+    else:
+        failed["arm_env"]["TAAF_HUD_MASK"] = "0"
+
+    assert classify_result(valid_pair.base, failed)["state"] == "INVALID"
+
+
+@pytest.mark.parametrize("completed", (None, 0, 1, 0.0, "false"))
+def test_non_boolean_completed_marker_is_invalid(valid_pair, completed):
+    valid_pair.candidate["completed"] = completed
+
+    result = classify_result(valid_pair.base, valid_pair.candidate)
+
+    assert result["state"] == "INVALID"
+    assert any("completed must be a boolean" in reason for reason in result["reasons"])
 
 
 def test_cli_prints_machine_readable_no_go_verdict(valid_pair, tmp_path, capsys):
