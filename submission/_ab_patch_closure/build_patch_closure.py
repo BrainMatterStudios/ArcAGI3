@@ -165,7 +165,7 @@ def _hook_cell(arm: str, contract: Mapping[str, Any]) -> str:
         "    if getattr(_patch_closure_tool_agent, 'run_sandboxed_python', None) is not None:\n"
         "        _patch_closure_tool_agent.run_sandboxed_python = observed_sandbox_run\n"
         "\n"
-        "def collect_patch_diagnostics(rows, benchmark_exception):\n"
+        "def collect_patch_diagnostics(rows, benchmark_exception, benchmark_completed):\n"
         "    out = {'animation': PATCH_CLOSURE_ANIMATION.snapshot(), 'graph': {}}\n"
         "    watchdog_states = {}\n"
         "    for session in PATCH_CLOSURE_SESSIONS:\n"
@@ -182,6 +182,8 @@ def _hook_cell(arm: str, contract: Mapping[str, Any]) -> str:
         "    out['scorecard'] = build_scorecard_safety_evidence(\n"
         "        rows, watchdog_states, PATCH_CLOSURE_SCORECARD_CLOSE,\n"
         "        benchmark_exception=benchmark_exception,\n"
+        "        benchmark_completed=benchmark_completed,\n"
+        "        configured_stall_seconds=int(PATCH_CLOSURE_ARM_ENV['TAAF_WATCHDOG_STALL_S']),\n"
         "    )\n"
         "    out['compact'] = dict(COMPACT_DIAGNOSTICS)\n"
         "    out['antifreeze'] = dict(ANTIFREEZE_DIAGNOSTICS)\n"
@@ -226,7 +228,9 @@ def _patch_closure_dump():
         "rows": list(_patch_closure_rows),
         "behavior": behav_report(),
         "patch_diagnostics": collect_patch_diagnostics(
-            _patch_closure_rows, _patch_closure_benchmark_exception
+            _patch_closure_rows,
+            _patch_closure_benchmark_exception,
+            _patch_closure_completed,
         ),
         "stage": _patch_closure_stage,
         "completed": _patch_closure_completed,

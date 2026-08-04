@@ -76,7 +76,7 @@ CANDIDATE_ENV = {
 }
 ```
 
-`classify_result` must return one of `GO`, `NO_GO`, `INFRA_FAILURE`, or `INVALID`; it computes levels excluding `ft09`, target-only first unlocks, `su15`/`tu93` regression, animation uptake, grinder engagement and stale-close count.
+`classify_result` must return one of `GO`, `NO_GO`, `INFRA_FAILURE`, or `INVALID`; it computes levels excluding `ft09`, target-only first unlocks, `su15`/`tu93` regression, animation uptake, grinder engagement, and local terminal-heartbeat safety. The canonical `stale_close_count` remains JSON `null` for offline runs because the local simulator cannot observe Kaggle's gateway auto-close; the later approved live transfer probe is the sole stale-close measurement.
 
 Implement `classify.py` as a thin JSON CLI:
 

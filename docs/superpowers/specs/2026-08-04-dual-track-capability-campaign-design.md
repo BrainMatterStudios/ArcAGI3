@@ -101,7 +101,13 @@ Additional mechanism requirements:
 
 - animation query rate at least 20% on game-runs with captured multi-frame actions, unless the level criterion already passes;
 - at least one level-age grinder engagement, otherwise grinder/narration remains untested and cannot be credited;
-- zero scorecard stale-close incidents in the candidate run.
+- offline scorecard evidence must record `stale_close_count: null`: the local
+  competition simulator cannot observe Kaggle's live gateway auto-close. A
+  valid offline arm instead records its frozen watchdog setting (candidate 600
+  seconds; base 900 seconds), 28 terminal clone rows, per-clone watchdog
+  progress, an exception-free local shared-scorecard close, and completed
+  benchmark. Actual stale-close behavior is tested only in the approved live
+  transfer probe.
 
 If the combined arm passes, run one attribution ablation before freeze: animation off versus grinder off on the same gate. If it fails, retain the byte-reconstructed v7 configuration and stop patch work.
 

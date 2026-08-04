@@ -54,13 +54,18 @@ class AnimationQueryObserver:
         game_run_id: str | None,
         code: str,
         initial_state: Mapping[str, Any] | None,
-        current_animation: Any,
+        animation_before: Any,
+        animation_after: Any,
     ) -> None:
-        if not game_run_id or str(game_run_id) not in self.captured_game_runs:
+        if not game_run_id or not code_references_last_animation(code):
             return
         state = initial_state or {}
-        animation = state.get("last_animation") if "last_animation" in state else current_animation
-        if _multi_frame(animation) and code_references_last_animation(code):
+        available_before = (
+            state.get("last_animation")
+            if "last_animation" in state
+            else animation_before
+        )
+        if _multi_frame(available_before) or _multi_frame(animation_after):
             self.queried_game_runs.add(str(game_run_id))
 
     def snapshot(self) -> dict[str, int]:
@@ -88,13 +93,25 @@ def install_sandbox_observer(
         initial_state: dict[str, Any],
         action_handler: Any,
     ) -> dict[str, Any]:
-        observer.observe_sandbox(game_run_id(), code, initial_state, current_animation())
-        return original_run(
+        run_id = game_run_id()
+        animation_before = current_animation()
+        observer.record_capture(run_id, animation_before)
+        result = original_run(
             code=code,
             timeout_seconds=timeout_seconds,
             initial_state=initial_state,
             action_handler=action_handler,
         )
+        animation_after = current_animation()
+        observer.record_capture(run_id, animation_after)
+        observer.observe_sandbox(
+            run_id,
+            code,
+            initial_state,
+            animation_before,
+            animation_after,
+        )
+        return result
 
     run_sandboxed_python._patch_closure_animation_observer = True  # type: ignore[attr-defined]
     return run_sandboxed_python
@@ -161,6 +178,8 @@ def build_scorecard_safety_evidence(
     close_observer: ScorecardCloseObserver,
     *,
     benchmark_exception: str | None,
+    benchmark_completed: bool,
+    configured_stall_seconds: int,
 ) -> dict[str, Any]:
     """Build the locally observable alternative to an unobservable live timer."""
     row_ids = [str(row.get("clone_id")) for row in rows]
@@ -212,10 +231,10 @@ def build_scorecard_safety_evidence(
         terminal_complete
         and watchdog_complete
         and close["observer_installed"] is True
-        and close["finish_run_calls"] == len(EXPECTED_CLONE_IDS)
-        and close["closed_scorecards"] >= 1
+        and close["closed_scorecards"] == 1
         and not close["exceptions"]
         and benchmark_exception is None
+        and benchmark_completed is True
     )
     return {
         "observation_mode": SCORECARD_OBSERVATION_MODE,
@@ -226,6 +245,7 @@ def build_scorecard_safety_evidence(
             "all_terminal": terminal_complete,
         },
         "watchdog": {
+            "configured_stall_seconds": configured_stall_seconds,
             "observed_clone_ids": sorted(watchdog_ids),
             "heartbeat_clone_ids": heartbeat_ids,
             "heartbeat_sessions": len(heartbeat_ids),
@@ -234,6 +254,8 @@ def build_scorecard_safety_evidence(
             "runs": watchdog_runs,
         },
         "close": close,
+        "stale_close_count": None,
         "benchmark_exception": benchmark_exception,
+        "benchmark_completed": benchmark_completed,
         "safe": safe,
     }

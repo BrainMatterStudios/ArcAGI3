@@ -90,7 +90,7 @@ def _complete_watchdog_runs(value: Any) -> bool:
     )
 
 
-def _scorecard_safety_reasons(result: Mapping[str, Any]) -> list[str]:
+def _scorecard_safety_reasons(result: Mapping[str, Any], expected_arm: str) -> list[str]:
     """Reject a result unless its local close observation is complete and safe."""
     diagnostics = result.get("patch_diagnostics")
     scorecard = diagnostics.get("scorecard") if isinstance(diagnostics, Mapping) else None
@@ -112,7 +112,10 @@ def _scorecard_safety_reasons(result: Mapping[str, Any]) -> list[str]:
 
     watchdog = scorecard.get("watchdog")
     if not isinstance(watchdog, Mapping) or not (
-        _exact_clone_set(watchdog.get("observed_clone_ids"))
+        watchdog.get("configured_stall_seconds") == int(
+            ARM_ENV[expected_arm]["TAAF_WATCHDOG_STALL_S"]
+        )
+        and _exact_clone_set(watchdog.get("observed_clone_ids"))
         and _exact_clone_set(watchdog.get("heartbeat_clone_ids"))
         and _number(watchdog.get("heartbeat_sessions")) == len(EXPECTED_CLONE_IDS)
         and isinstance(watchdog.get("resets_done"), int)
@@ -120,19 +123,28 @@ def _scorecard_safety_reasons(result: Mapping[str, Any]) -> list[str]:
         and isinstance(watchdog.get("killed_clone_ids"), list)
         and _complete_watchdog_runs(watchdog.get("runs"))
     ):
-        reasons.append("scorecard safety evidence requires complete watchdog heartbeat/reset diagnostics")
+        reasons.append(
+            "scorecard safety evidence requires complete watchdog heartbeat/reset diagnostics "
+            "and the frozen heartbeat configuration"
+        )
 
     close = scorecard.get("close")
     if not isinstance(close, Mapping) or not (
         close.get("observer_installed") is True
-        and _number(close.get("finish_run_calls")) == len(EXPECTED_CLONE_IDS)
-        and _number(close.get("closed_scorecards")) >= 1
+        and _number(close.get("closed_scorecards")) == 1
         and isinstance(close.get("exceptions"), list)
         and not close["exceptions"]
     ):
         reasons.append("scorecard safety evidence requires an exception-free close observation")
+    if scorecard.get("stale_close_count") is not None:
+        reasons.append(
+            "offline scorecard safety evidence must set stale_close_count to null "
+            "because the live gateway close is unobservable"
+        )
     if scorecard.get("benchmark_exception") is not None:
         reasons.append("scorecard safety evidence records a benchmark close exception")
+    if scorecard.get("benchmark_completed") is not True:
+        reasons.append("scorecard safety evidence requires benchmark completion")
     if scorecard.get("safe") is not True:
         reasons.append("scorecard safety evidence is not marked safe")
     return reasons
@@ -193,7 +205,7 @@ def _invalid_reasons(result: Any, expected_arm: str) -> list[str]:
         reasons.append(f"rows lack decision-source coverage: {', '.join(missing_sources)}")
     if any(not isinstance(row, Mapping) or "levels_completed" not in row for row in rows):
         reasons.append("every clone row requires levels_completed")
-    reasons.extend(_scorecard_safety_reasons(result))
+    reasons.extend(_scorecard_safety_reasons(result, expected_arm))
     return reasons
 
 

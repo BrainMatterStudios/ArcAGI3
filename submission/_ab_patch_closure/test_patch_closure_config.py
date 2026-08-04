@@ -16,7 +16,7 @@ OFFICIAL_SOURCES = (
 CLONE_IDS = [f"k{index:03d}" for index in range(28)]
 
 
-def _scorecard_safety():
+def _scorecard_safety(arm):
     return {
         "observation_mode": "local-competition-terminal-heartbeat-v1",
         "terminal_rows": {
@@ -26,6 +26,7 @@ def _scorecard_safety():
             "all_terminal": True,
         },
         "watchdog": {
+            "configured_stall_seconds": 600 if arm == "candidate" else 900,
             "observed_clone_ids": list(CLONE_IDS),
             "heartbeat_clone_ids": list(CLONE_IDS),
             "heartbeat_sessions": 28,
@@ -42,7 +43,9 @@ def _scorecard_safety():
             "closed_scorecards": 1,
             "exceptions": [],
         },
+        "stale_close_count": None,
         "benchmark_exception": None,
+        "benchmark_completed": True,
         "safe": True,
     }
 
@@ -81,7 +84,7 @@ def _result(arm):
         "patch_diagnostics": {
             "animation": {"captured_multi_frame_runs": 5, "queried_runs": 1},
             "graph": {"grinder_age_triggers": 1},
-            "scorecard": _scorecard_safety(),
+            "scorecard": _scorecard_safety(arm),
         },
     }
 
@@ -184,6 +187,33 @@ def test_invalid_when_scorecard_safety_is_an_unobservable_default(valid_pair):
 
     assert result["state"] == "INVALID"
     assert any("scorecard safety evidence" in reason for reason in result["reasons"])
+
+
+def test_invalid_when_offline_scorecard_evidence_fabricates_numeric_stale_close_count(valid_pair):
+    valid_pair.candidate["patch_diagnostics"]["scorecard"]["stale_close_count"] = 0
+
+    result = classify_result(valid_pair.base, valid_pair.candidate)
+
+    assert result["state"] == "INVALID"
+    assert any("stale_close_count" in reason for reason in result["reasons"])
+
+
+def test_invalid_when_offline_heartbeat_config_does_not_match_the_frozen_arm(valid_pair):
+    valid_pair.candidate["patch_diagnostics"]["scorecard"]["watchdog"]["configured_stall_seconds"] = 900
+
+    result = classify_result(valid_pair.base, valid_pair.candidate)
+
+    assert result["state"] == "INVALID"
+    assert any("heartbeat configuration" in reason for reason in result["reasons"])
+
+
+def test_invalid_when_offline_scorecard_evidence_did_not_complete_the_benchmark(valid_pair):
+    valid_pair.candidate["patch_diagnostics"]["scorecard"]["benchmark_completed"] = False
+
+    result = classify_result(valid_pair.base, valid_pair.candidate)
+
+    assert result["state"] == "INVALID"
+    assert any("benchmark completion" in reason for reason in result["reasons"])
 
 
 def test_invalid_when_raw_clone_rows_are_not_terminal(valid_pair):
