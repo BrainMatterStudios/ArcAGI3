@@ -7,6 +7,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from patch_closure_config import ARM_ENV
+
 
 @dataclass(frozen=True)
 class GateThresholds:
@@ -24,6 +26,10 @@ class GateThresholds:
 
 
 THRESHOLDS = GateThresholds()
+EXPECTED_GEOMETRY = {"clones": 28, "per_game_s": 7920, "concurrency": 28}
+REQUIRED_SOURCES = frozenset(
+    (*THRESHOLDS.target_games, *THRESHOLDS.protected_games, THRESHOLDS.excluded_level_game)
+)
 
 
 def _number(value: Any) -> int:
@@ -66,18 +72,54 @@ def _diagnostic(result: Mapping[str, Any], section: str, field: str) -> int:
     return 0
 
 
-def _invalid_reasons(result: Any) -> list[str]:
+def _invalid_reasons(result: Any, expected_arm: str) -> list[str]:
     if not isinstance(result, Mapping):
         return ["result is not a JSON object"]
 
     reasons = []
     if result.get("schema_version") != 1:
         reasons.append("schema_version must be 1")
+    if result.get("arm") != expected_arm:
+        reasons.append(f"result must identify the {expected_arm!r} arm")
+    if result.get("arm_env") != ARM_ENV[expected_arm]:
+        reasons.append(f"result arm_env does not match the frozen {expected_arm!r} contract")
+    if result.get("geometry") != EXPECTED_GEOMETRY:
+        reasons.append("geometry must be exactly 28 clones, 7920 seconds, concurrency 28")
+    if "completed" not in result:
+        reasons.append("completion evidence is required")
+
+    source_hash = result.get("source_base_sha256")
+    patch_hash = result.get("patch_sha256")
+    if not isinstance(source_hash, str) or not source_hash:
+        reasons.append("source_base_sha256 is required")
+    if not isinstance(patch_hash, str) or not patch_hash:
+        reasons.append("patch_sha256 is required")
     identity = result.get("identity")
-    if not isinstance(identity, Mapping) or not identity or not all(identity.values()):
+    if (
+        not isinstance(identity, Mapping)
+        or identity.get("source_base_sha256") != source_hash
+        or identity.get("patch_sha256") != patch_hash
+    ):
         reasons.append("complete identity proof is required")
-    if not _rows_by_source(result):
-        reasons.append("result has no source-level rows")
+
+    rows = result.get("rows")
+    if not isinstance(rows, list) or len(rows) != EXPECTED_GEOMETRY["clones"]:
+        reasons.append("exactly 28 clone rows are required")
+        return reasons
+    expected_clones = {f"k{index:03d}" for index in range(EXPECTED_GEOMETRY["clones"])}
+    clone_ids = {row.get("clone_id") for row in rows if isinstance(row, Mapping)}
+    if clone_ids != expected_clones:
+        reasons.append("rows must cover clone ids k000 through k027 exactly")
+    sources = {
+        str(row.get("source_game"))
+        for row in rows
+        if isinstance(row, Mapping) and isinstance(row.get("source_game"), str)
+    }
+    missing_sources = sorted(REQUIRED_SOURCES - sources)
+    if missing_sources:
+        reasons.append(f"rows lack decision-source coverage: {', '.join(missing_sources)}")
+    if any(not isinstance(row, Mapping) or "levels_completed" not in row for row in rows):
+        reasons.append("every clone row requires levels_completed")
     return reasons
 
 
@@ -95,7 +137,7 @@ def _infra_reasons(result: Mapping[str, Any]) -> list[str]:
 
 def classify_result(base: dict, candidate: dict) -> dict:
     """Return the frozen decision and its measured inputs for one arm pair."""
-    invalid = _invalid_reasons(base) + _invalid_reasons(candidate)
+    invalid = _invalid_reasons(base, "base") + _invalid_reasons(candidate, "candidate")
     if invalid:
         return {"state": "INVALID", "reasons": invalid}
 

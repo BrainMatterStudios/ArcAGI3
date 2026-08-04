@@ -8,72 +8,119 @@ from classify import classify_result, main
 from patch_closure_config import ARM_ENV
 
 
-def test_generated_arm_delta_enables_only_the_approved_runtime_mechanisms():
-    base = ARM_ENV["base"]
-    candidate = ARM_ENV["candidate"]
-
-    delta = {
-        key: (base.get(key), candidate.get(key))
-        for key in base | candidate
-        if base.get(key) != candidate.get(key)
-    }
-
-    assert delta == {
-        "TAAF_WATCHDOG_STALL_S": ("900", "600"),
-        "TAAF_ANIMATION": ("0", "1"),
-        "TAAF_GRAPH": ("0", "1"),
-    }
+OFFICIAL_SOURCES = (
+    "ls20", "su15", "m0r0", "sk48", "wa30", "re86", "tn36", "tr87", "vc33",
+    "cd82", "sc25", "lp85", "lf52", "tu93", "ar25", "sp80", "bp35", "cn04",
+    "dc22", "ft09", "g50t", "ka59", "r11l", "s5i5", "sb26",
+)
 
 
-@pytest.fixture
-def valid_pair():
-    sources = ("cn04", "dc22", "g50t", "lf52", "ls20", "m0r0", "sk48", "tr87", "wa30",
-               "su15", "tu93", "ft09")
-    rows_by_source = {source: {"levels": 0} for source in sources}
-    rows_by_source.update({
-        "su15": {"levels": 1},
-        "tu93": {"levels": 1},
-        "ft09": {"levels": 3},
-    })
-    result = {
+def _set_levels(result, source, levels):
+    matching = [row for row in result["rows"] if row["source_game"] == source]
+    for row in matching:
+        row["levels_completed"] = 0
+    matching[0]["levels_completed"] = levels
+
+
+def _result(arm):
+    sources = OFFICIAL_SOURCES + OFFICIAL_SOURCES[:3]
+    return {
         "schema_version": 1,
+        "arm": arm,
+        "arm_env": copy.deepcopy(ARM_ENV[arm]),
+        "source_base_sha256": "base-notebook-sha256",
+        "patch_sha256": "patch-module-sha256",
+        "geometry": {"clones": 28, "per_game_s": 7920, "concurrency": 28},
+        "identity": {
+            "source_base_sha256": "base-notebook-sha256",
+            "patch_sha256": "patch-module-sha256",
+        },
         "stage": "done",
-        "identity": {"source_base_sha256": "base", "patch_sha256": "patch"},
-        "rows_by_source": rows_by_source,
+        "completed": True,
+        "rows": [
+            {"clone_id": f"k{index:03d}", "source_game": source, "levels_completed": 0}
+            for index, source in enumerate(sources)
+        ],
         "patch_diagnostics": {
             "animation": {"captured_multi_frame_runs": 5, "queried_runs": 1},
             "graph": {"grinder_age_triggers": 1},
             "scorecard": {"stale_close_count": 0},
         },
     }
-    return SimpleNamespace(base=result, candidate=copy.deepcopy(result))
 
 
-def test_go_on_two_new_target_unlocks(valid_pair):
-    valid_pair.candidate["rows_by_source"]["dc22"]["levels"] = 1
-    valid_pair.candidate["rows_by_source"]["m0r0"]["levels"] = 1
+@pytest.fixture
+def valid_pair():
+    base = _result("base")
+    candidate = _result("candidate")
+    _set_levels(base, "su15", 1)
+    _set_levels(candidate, "su15", 1)
+    _set_levels(base, "tu93", 1)
+    _set_levels(candidate, "tu93", 1)
+    _set_levels(base, "ft09", 3)
+    _set_levels(candidate, "ft09", 3)
+    return SimpleNamespace(base=base, candidate=candidate)
+
+
+def test_go_on_two_new_target_unlocks_from_complete_clone_evidence(valid_pair):
+    _set_levels(valid_pair.candidate, "dc22", 1)
+    _set_levels(valid_pair.candidate, "m0r0", 1)
 
     assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "GO"
 
 
+def test_shared_hud_pin_mutation_invalidates_an_otherwise_passing_pair(valid_pair):
+    _set_levels(valid_pair.candidate, "dc22", 1)
+    _set_levels(valid_pair.candidate, "m0r0", 1)
+    valid_pair.base["arm_env"]["TAAF_HUD_MASK"] = "0"
+    valid_pair.candidate["arm_env"]["TAAF_HUD_MASK"] = "0"
+
+    assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "INVALID"
+
+
+def test_shared_grinder_pin_mutation_invalidates_an_otherwise_passing_pair(valid_pair):
+    _set_levels(valid_pair.candidate, "dc22", 1)
+    _set_levels(valid_pair.candidate, "m0r0", 1)
+    valid_pair.base["arm_env"]["TAAF_GRAPH_GRIND_AGE_ACTIONS"] = "100"
+    valid_pair.candidate["arm_env"]["TAAF_GRAPH_GRIND_AGE_ACTIONS"] = "100"
+
+    assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "INVALID"
+
+
+def test_partial_rows_cannot_turn_two_target_unlocks_into_a_go(valid_pair):
+    _set_levels(valid_pair.candidate, "dc22", 1)
+    _set_levels(valid_pair.candidate, "m0r0", 1)
+    valid_pair.candidate["rows"] = valid_pair.candidate["rows"][:2]
+
+    assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "INVALID"
+
+
+def test_wrong_eval_geometry_invalidates_an_otherwise_passing_pair(valid_pair):
+    _set_levels(valid_pair.candidate, "dc22", 1)
+    _set_levels(valid_pair.candidate, "m0r0", 1)
+    valid_pair.candidate["geometry"]["concurrency"] = 14
+
+    assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "INVALID"
+
+
 def test_go_on_six_non_ft09_levels_without_animation_queries(valid_pair):
-    valid_pair.base["rows_by_source"]["dc22"]["levels"] = 1
-    valid_pair.candidate["rows_by_source"]["dc22"]["levels"] = 7
+    _set_levels(valid_pair.base, "dc22", 1)
+    _set_levels(valid_pair.candidate, "dc22", 7)
     valid_pair.candidate["patch_diagnostics"]["animation"]["queried_runs"] = 0
 
     assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "GO"
 
 
 def test_ft09_gain_does_not_satisfy_the_six_level_criterion(valid_pair):
-    valid_pair.candidate["rows_by_source"]["ft09"]["levels"] = 9
+    _set_levels(valid_pair.candidate, "ft09", 9)
 
     assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "NO_GO"
 
 
 def test_no_go_when_su15_regresses_two_levels_despite_target_unlocks(valid_pair):
-    valid_pair.candidate["rows_by_source"]["dc22"]["levels"] = 1
-    valid_pair.candidate["rows_by_source"]["m0r0"]["levels"] = 1
-    valid_pair.base["rows_by_source"]["su15"]["levels"] = 3
+    _set_levels(valid_pair.candidate, "dc22", 1)
+    _set_levels(valid_pair.candidate, "m0r0", 1)
+    _set_levels(valid_pair.base, "su15", 3)
 
     assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "NO_GO"
 
@@ -86,6 +133,7 @@ def test_invalid_when_identity_proof_is_missing(valid_pair):
 
 def test_infra_failure_when_a_run_does_not_finish(valid_pair):
     valid_pair.candidate["stage"] = "failed"
+    valid_pair.candidate["completed"] = False
 
     assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "INFRA_FAILURE"
 
