@@ -14,17 +14,23 @@ Review-round-1 implementation commit (superseded by determinism review):
 Review-round-1 prepared-artifact commit (superseded by determinism review):
 `84a0ad88082f2cc3a002d1b6df5da1f1a17615f8`
 
-Current implementation commit:
+Determinism-review implementation commit (superseded by payload review):
 `83bc48bcc379a26be6ba762b0a6e9751e7213a21`
 
-Current canonical prepared-artifact commit:
+Determinism-review prepared-artifact commit (superseded by payload review):
 `92d70d4c28d9d503a8e25408b3a448ef26c68646`
+
+Current implementation commit:
+`8d9534481e5ac7c0d448b0a4e215600135464741`
+
+Current canonical prepared-artifact commit:
+`78622ada0cc117e97c383e1bf29f7ba43ccb39ca`
 
 Final local preregistration:
 
-- pair ID: `patch-closure-4071e725b0edee35d5e400decb6993ac`
+- pair ID: `patch-closure-2910045a8aaf038af6e6d67776ed33eb`
 - randomized execution order: candidate (position 1), base (position 2)
-- bound implementation commit: `83bc48bcc379a26be6ba762b0a6e9751e7213a21`
+- bound implementation commit: `8d9534481e5ac7c0d448b0a4e215600135464741`
 - no Kaggle command or other shared-state action was executed
 
 ### RED evidence
@@ -237,3 +243,73 @@ tracked_drift=0
 
 The preparer, builder, classifier, and verifier parser help checks also exited
 zero.
+
+## Critical fix A review round 2 — complete push payload
+
+### RED evidence
+
+```text
+.venv/bin/python -m pytest -q \
+  submission/_ab_patch_closure/test_verify_pair.py
+2 failed, 2 passed
+```
+
+A clean Git commit made after the pinned artifact commit could change
+`base/kernel-metadata.json` without rejection because the verifier's canonical
+byte list contained only the manifest and notebooks. The second failure proved
+there was no invariant rejecting an added tracked file in a push directory.
+
+The metadata regression was then exercised for both base and candidate.
+
+### GREEN evidence
+
+```text
+.venv/bin/python -m pytest -q \
+  submission/_ab_patch_closure/test_verify_pair.py
+5 passed
+
+.venv/bin/python -m pytest -q submission/_ab_patch_closure
+50 passed, 14 pre-existing warnings
+
+.venv/bin/python -m pytest -q \
+  submission/_ab_patch_closure submission/_duck_patched
+189 passed, 26 skipped, 15 pre-existing warnings
+```
+
+The canonical bytes now include the manifest and all four tracked push files:
+
+```text
+submission/_ab_patch_closure/base/kernel-metadata.json
+submission/_ab_patch_closure/base/patch-closure-base.ipynb
+submission/_ab_patch_closure/candidate/kernel-metadata.json
+submission/_ab_patch_closure/candidate/patch-closure-candidate.ipynb
+```
+
+Both `git ls-tree` at the pinned canonical commit and `git ls-files` in the
+current checkout must equal that exact four-file payload beneath the two push
+directories. Missing files and unreviewed added tracked files are rejected.
+The metadata bytes are therefore protected along with notebook bytes, covering
+changes to `code_file`, dataset sources, privacy, GPU, or any other field.
+
+Deterministic preparation and reload-driven regeneration preserved the final
+notebook bytes; the metadata hashes included in the pinned tree were:
+
+```text
+base_metadata_sha256=e9d790c636eedbb4088f6700bf996dc9f713baaa0e586bd76bfdb8924d3c1c69
+candidate_metadata_sha256=d9e77afd22010cede708ba49ef287558e291698936660de67ddb3c741a9e671b
+regeneration_byte_stable=yes
+```
+
+Canonical verification passed in both derived and explicitly pinned modes:
+
+```text
+canonical_artifact_commit=78622ada0cc117e97c383e1bf29f7ba43ccb39ca
+pair_id=patch-closure-2910045a8aaf038af6e6d67776ed33eb
+execution_order=candidate,base
+tracked_drift=0
+```
+
+Changing the verifier required a fresh pair because the verifier's committed
+hash is part of `shared_identity`. The implementation and regenerated pair
+were committed separately at the current commits listed above. No Kaggle
+command or other shared-state action was executed.
