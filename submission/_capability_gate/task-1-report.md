@@ -32,3 +32,40 @@ Implementation commit: `ed1cac0401d3d2c2a981bddc059a2403bd0c62b2`
 Selection excludes non-GO runs and resolves ties by target unlocks, target-level
 gains versus the baseline, protocol success, tokens per second, then candidate
 key.
+
+## Fix round 1 — authenticated envelope hardening
+
+Reviewer fix commit: `e9733a76fc2dd0f6fd29b235caa35b26577691c1`.
+
+### RED
+
+- The new counterexample suite first failed at collection because the baseline
+  contract did not yet exist.
+- After the initial envelope implementation, the fully specified fixture
+  exposed a real proof-validation defect: finite negative logprobs in the
+  deterministic fingerprint were incorrectly rejected.
+- A deliberately enormous protocol counter was accepted as `GO`; the final
+  schema bounds counters at a physically non-actionable ceiling and classifies
+  that malformed input as `INVALID` without raising.
+
+### GREEN
+
+- `.venv/bin/python -m pytest submission/_capability_gate/test_capability_config.py -q`
+  → `65 passed`.
+- The new coverage exercises candidate config/model hashes, served alias and
+  vLLM flags, temperature-zero fingerprint, 400-token throughput probe,
+  AgentWorld's dynamic-FP8 rule, strict terminal rows, authenticated partial
+  infrastructure, protocol counter invariants, baseline provenance forgery,
+  selection-state priority, duplicate/mismatched candidate bindings, and huge
+  integer totality.
+
+### Contract additions
+
+- A `GO` result now requires full static and live Task 2 evidence.  An
+  authenticated CPU-offload/crash/unhealthy result is classified before rows,
+  so a partial infrastructure artifact remains diagnosable.
+- Rows are exactly the frozen `PANEL` in order, with only `won`, `gave_up`,
+  `cancelled`, or `crashed` and `timed_out: false`.
+- `BASELINE_CONTRACT` defines the future dense-27B Task 5 envelope: exact
+  model/config pins, target zeros, and source-attributed control samples whose
+  hashes, counts, and medians must match the baseline rows.
