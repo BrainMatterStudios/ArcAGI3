@@ -146,7 +146,6 @@ Reuse the path/cmdline/logprob checks from `submission/_serve_verify_k3/serving_
 ```python
 {
     "models_response": models_json,
-    "stage": "complete",
     "healthy": true,
     "server_crashed": false,
     "server_cmdline": cmdline,
@@ -157,6 +156,39 @@ Reuse the path/cmdline/logprob checks from `submission/_serve_verify_k3/serving_
     "cpu_offload": detect_cpu_offload(server_log),
 }
 ```
+
+This is the `serve` object only. `probe_server` never returns `stage`, rows, or
+protocol counters. Task 3 owns the top-level result/driver envelope and performs
+the exact merge; serve fields must not be spread into the result root:
+
+```python
+result = {
+    "stage": "identity_observed",
+    "candidate": spec.key,
+    "identity": collect_static_identity(model_path),
+    "config": frozen_config,
+    "serve": identity_stage_status,
+}
+
+# Promote monotonically, assigning stage last after its promised proof exists.
+result["serve"] = serve_failure  # common status + authenticated argv + elapsed only
+result["stage"] = "serve_failed"
+
+result["serve"] = serve_observation  # adds authenticated /models, no fingerprint/probe
+result["stage"] = "serve_observed"
+
+result["serve"] = probe_server(base_url, spec)  # full serve object shown above
+result["rows"] = rows
+result["protocol"] = protocol
+result["stage"] = "complete"
+```
+
+An identity-stage failure keeps only common status booleans in `serve`.
+`serve_failed` is legal only after the candidate-specific launcher argv is
+captured and may not contain `/models`, fingerprint, throughput, rows, or
+protocol proof. `serve_observed` adds the stable live `/models` proof but still
+may not claim fingerprint, throughput, rows, or protocol. `complete` is
+assigned only after the full live probe and driver evidence have been merged.
 
 `collect_static_identity` persists the raw `config.json` SHA-256 and raw config,
 plus the selected observed `model_type`, `architectures`, and quantization keys;
@@ -354,15 +386,37 @@ Co-Authored-By: Codex <noreply@openai.com>"
   dense-27B raw config SHA/selected observed fields, authenticated v7 pins,
   exact ordered panel rows, zero-valued target provenance, and for each control
   `n >= 2`, raw values, deterministic median, and plural source files
-  (`path`, SHA-256, qualifying `dense27b/v7` identity).
+  with an artifact `path`/SHA-256 and exact dense-model/v7 proof fields.
+
+The authoritative pins are constants, not caller-selected hash-shaped values:
+
+```python
+DENSE27B_MODEL_CONFIG_SHA256 = "6122cae6a3eb778c512277fed9feba16fc81f00e8d1f1c599fe973a1b07674f7"
+DENSE27B_V7_PATCH_SHA256 = "12ece97985714a3956010122f81e4faf013723d72e2eab6a5f22fc0aa5b27711"
+DENSE27B_V7_CONFIG_SHA256 = "8657ef9b7584427d5071341c2c950db963fbb5bbf3d233f9629b4c83817b71ac"
+DENSE27B_V7_NOTEBOOK_SHA256 = "1fc7503b310eab8dcdd79c803552e6b428b7d98cacce67c098059ed59030d3c2"
+```
 
 - [ ] **Step 1: Write failing provenance tests**
 
 ```python
-def test_baseline_rows_include_source_files(baseline):
-    for game in CONTROLS:
-        assert baseline["controls"][game]["n"] >= 2
-        assert baseline["controls"][game]["source_files"]
+def test_every_baseline_record_has_authenticated_samples(baseline):
+    for group in ("targets", "controls"):
+        for proof in baseline["provenance"][group].values():
+            assert proof["n"] >= 2
+            assert proof["n"] == len(proof["raw_values"])
+            assert proof["source_files"]
+            for source in proof["source_files"]:
+                assert source["model_config_sha256"] == DENSE27B_MODEL_CONFIG_SHA256
+                assert source["v7_patch_sha256"] == DENSE27B_V7_PATCH_SHA256
+                assert source["v7_config_sha256"] == DENSE27B_V7_CONFIG_SHA256
+                assert source["v7_notebook_sha256"] == DENSE27B_V7_NOTEBOOK_SHA256
+
+def test_target_samples_are_exact_zeros(baseline):
+    for game in TARGETS:
+        proof = baseline["provenance"]["targets"][game]
+        assert set(proof["raw_values"]) == {0}
+        assert proof["median"] == 0
 
 def test_reconstruction_is_deterministic(tmp_path):
     a = reconstruct(output=tmp_path / "a.json")
@@ -378,7 +432,32 @@ Expected: FAIL because the reconstructor is absent.
 
 - [ ] **Step 3: Implement source-attributed reconstruction**
 
-Use only rows whose model identity is the dense Qwen3.6-27B base and whose patch pins match v7. Store the raw config SHA and actually present selected config fields, authenticated v7 patch/config identity, target-zero provenance, and control raw values/source-file hashes. Abort rather than mixing adapter or 30B-coder rows.
+Use only rows whose model identity is the dense Qwen3.6-27B base and whose
+patch pins match v7. Read
+`submission/_sft_k3/tokenizer_bundle/config.json` as raw bytes, require the
+exact model-config SHA above, and select only the actually present
+`model_type`, `architectures`, `quantization_config.quant_method`, and
+`quantization_config.format` fields (never invent `_name_or_path` or
+`quantization_config.method`). Require the top-level `v7` patch/config/notebook
+pins and repeat all four exact model/v7 hashes in every `source_files` record:
+
+```json
+{
+  "path": "<artifact path>",
+  "sha256": "<artifact raw-byte SHA-256>",
+  "model_config_sha256": "6122cae6...74f7",
+  "v7_patch_sha256": "12ece979...711",
+  "v7_config_sha256": "8657ef9b...1ac",
+  "v7_notebook_sha256": "1fc7503b...3c2"
+}
+```
+
+For every target and control record, require `n >= 2`, exactly `n`
+non-negative integer `raw_values`, and `median == statistics.median(raw_values)`.
+All target raw values and medians are exactly zero; each control median exactly
+matches its frozen panel row. A literal `dense27b/v7` label or merely
+hash-shaped caller values is insufficient. Abort rather than mixing adapter or
+30B-coder rows.
 
 - [ ] **Step 4: Generate and inspect the baseline artifact**
 

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
 
 import pytest
 
+import capability_config
 from capability_config import (
     BASELINE_CONTRACT,
     CANDIDATES,
@@ -11,6 +15,25 @@ from capability_config import (
     classify_candidate,
     select_candidate,
 )
+
+
+_DENSE27B_V7_PROOF = {
+    "model_config_sha256": "6122cae6a3eb778c512277fed9feba16fc81f00e8d1f1c599fe973a1b07674f7",
+    "v7_patch_sha256": "12ece97985714a3956010122f81e4faf013723d72e2eab6a5f22fc0aa5b27711",
+    "v7_config_sha256": "8657ef9b7584427d5071341c2c950db963fbb5bbf3d233f9629b4c83817b71ac",
+    "v7_notebook_sha256": "1fc7503b310eab8dcdd79c803552e6b428b7d98cacce67c098059ed59030d3c2",
+}
+
+
+def _dense27b_source_files(game: str, hash_char: str) -> list[dict]:
+    return [
+        {
+            "path": f"dense27b/{game}-traces-{index}.jsonl",
+            "sha256": hash_char * 64,
+            **_DENSE27B_V7_PROOF,
+        }
+        for index in (1, 2)
+    ]
 
 
 def _rows(levels: dict[str, int], *, wallclock_s: float = 283.0) -> list[dict]:
@@ -59,6 +82,7 @@ def baseline() -> dict:
     return {
         "stage": "complete",
         "schema_version": BASELINE_CONTRACT["schema_version"],
+        "v7": dict(BASELINE_CONTRACT["v7"]),
         "identity": {
             **BASELINE_CONTRACT["identity"],
             "config": dict(BASELINE_CONTRACT["identity"]["config"]),
@@ -77,19 +101,27 @@ def baseline() -> dict:
         "provenance": {
             "controls": {
                 "ft09": {
-                    "source_files": [{"path": "dense27b/ft09-traces.jsonl", "sha256": "b" * 64, "identity": "dense27b/v7"}],
+                    "source_files": _dense27b_source_files("ft09", "b"),
                     "raw_values": [2, 3, 3, 4],
                     "n": 4,
                     "median": 3,
                 },
                 "su15": {
-                    "source_files": [{"path": "dense27b/su15-traces.jsonl", "sha256": "c" * 64, "identity": "dense27b/v7"}],
+                    "source_files": _dense27b_source_files("su15", "c"),
                     "raw_values": [1, 2, 2, 3],
                     "n": 4,
                     "median": 2,
                 },
-            }
-            ,"targets": {game: {"source_files": [{"path": f"dense27b/{game}-traces.jsonl", "sha256": "f" * 64, "identity": "dense27b/v7"}]} for game in ("dc22", "m0r0", "sk48", "tr87")}
+            },
+            "targets": {
+                game: {
+                    "source_files": _dense27b_source_files(game, "f"),
+                    "raw_values": [0, 0],
+                    "n": 2,
+                    "median": 0,
+                }
+                for game in ("dc22", "m0r0", "sk48", "tr87")
+            },
         },
     }
 
@@ -134,7 +166,6 @@ def valid_result() -> dict:
             "serve_startup_elapsed_s": 3599.9,
             "cpu_offload": False,
             "server_crashed": False,
-            "tokens_per_second": 12.5,
             "models_response": {"data": [{"id": spec.served_name}]},
             "server_cmdline": [
                 "python",
@@ -192,6 +223,85 @@ def test_canonical_panel_classifies_a_boundary_go(valid_result, baseline):
     assert classified["state"] == "GO"
     assert classified["target_unlocks"] == 2
     assert classified["protocol_success_rate"] == pytest.approx(0.95)
+
+
+def test_baseline_contract_matches_the_checked_in_dense_model_config(valid_result, baseline):
+    config_path = Path(__file__).parents[1] / "_sft_k3" / "tokenizer_bundle" / "config.json"
+    raw_bytes = config_path.read_bytes()
+    raw_config = json.loads(raw_bytes)
+
+    assert hashlib.sha256(raw_bytes).hexdigest() == "6122cae6a3eb778c512277fed9feba16fc81f00e8d1f1c599fe973a1b07674f7"
+    assert "_name_or_path" not in raw_config
+    assert raw_config["quantization_config"]["quant_method"] == "compressed-tensors"
+    assert "method" not in raw_config["quantization_config"]
+
+    selected = BASELINE_CONTRACT["identity"]["config"]
+    assert "_name_or_path" not in selected
+    assert selected == {
+        "model_type": "qwen3_5",
+        "architectures": ("Qwen3_5ForConditionalGeneration",),
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "format": "float-quantized",
+        },
+    }
+
+    baseline["identity"]["raw_config"] = raw_config
+    assert classify_candidate(valid_result, baseline)["state"] == "GO"
+
+
+def test_dense_v7_hash_constants_match_authoritative_checked_in_artifacts():
+    repo_root = Path(__file__).parents[2]
+    manifest = json.loads(
+        (repo_root / "submission" / "_ab_patch_closure" / "pair-manifest.json").read_text()
+    )
+    shared = manifest["shared_identity"]
+
+    assert capability_config.DENSE27B_MODEL_CONFIG_SHA256 == _DENSE27B_V7_PROOF["model_config_sha256"]
+    assert capability_config.DENSE27B_V7_PATCH_SHA256 == shared["executables"]["patch"]["sha256"]
+    assert capability_config.DENSE27B_V7_CONFIG_SHA256 == shared["executables"]["config"]["sha256"]
+    assert capability_config.DENSE27B_V7_NOTEBOOK_SHA256 == shared["notebook"]["source"]["sha256"]
+    assert BASELINE_CONTRACT["v7"] == {
+        "patch_sha256": _DENSE27B_V7_PROOF["v7_patch_sha256"],
+        "config_sha256": _DENSE27B_V7_PROOF["v7_config_sha256"],
+        "notebook_sha256": _DENSE27B_V7_PROOF["v7_notebook_sha256"],
+    }
+
+
+def test_baseline_accepts_exact_dense_v7_proof_for_every_target_and_control(valid_result, baseline):
+    assert classify_candidate(valid_result, baseline)["state"] == "GO"
+
+    for group in ("targets", "controls"):
+        for proof in baseline["provenance"][group].values():
+            assert proof["n"] == len(proof["raw_values"])
+            assert proof["n"] >= 2
+            assert len(proof["source_files"]) >= 2
+            assert all(_DENSE27B_V7_PROOF.items() <= source.items() for source in proof["source_files"])
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda base: base["provenance"]["targets"]["dc22"].update(raw_values=[0, 1]),
+        lambda base: base["provenance"]["targets"]["m0r0"].update(n=1),
+        lambda base: base["provenance"]["targets"]["sk48"].update(median=1),
+        lambda base: base["provenance"]["controls"]["ft09"].update(raw_values=[3]),
+        lambda base: base["provenance"]["controls"]["su15"].update(median=3),
+    ],
+)
+def test_every_dense_v7_provenance_record_authenticates_its_samples(valid_result, baseline, mutate):
+    mutate(baseline)
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+@pytest.mark.parametrize("proof_field", tuple(_DENSE27B_V7_PROOF))
+def test_baseline_rejects_arbitrary_dense_v7_proof_hashes(valid_result, baseline, proof_field):
+    source = baseline["provenance"]["controls"]["ft09"]["source_files"][0]
+    source[proof_field] = "0" * 64
+    source["identity"] = "dense27b/v7"
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
 
 
 def test_exact_budget_and_protocol_boundaries_pass(valid_result, baseline):
@@ -321,7 +431,6 @@ def test_selection_considers_only_go_and_prefers_target_level_gains(valid_result
     agentworld = deepcopy(valid_result)
     _as_agentworld(agentworld)
     agentworld["rows"][0]["levels_completed"] = 2
-    agentworld["serve"]["tokens_per_second"] = 1.0
 
     selected = select_candidate([valid_result, agentworld], baseline)
 
@@ -334,12 +443,15 @@ def test_selection_uses_protocol_then_tokens_per_second_tie_breakers(valid_resul
     _as_agentworld(agentworld)
     agentworld["protocol"]["successful_tool_executions"] = 20
     agentworld["protocol"]["rejected_actions"] = 0
-    agentworld["serve"]["tokens_per_second"] = 1.0
 
     assert select_candidate([valid_result, agentworld], baseline)["selected"] == "agentworld"
 
     agentworld["protocol"]["successful_tool_executions"] = 19
-    agentworld["serve"]["tokens_per_second"] = 13.0
+    agentworld["serve"]["throughput_probe"].update(
+        completion_tokens=390,
+        elapsed_s=30.0,
+        tokens_per_second=13.0,
+    )
     assert select_candidate([valid_result, agentworld], baseline)["selected"] == "agentworld"
 
 
@@ -493,7 +605,7 @@ def test_select_candidate_rejects_duplicate_embedded_candidates_and_never_raises
 
 
 def test_canonical_throughput_probe_allows_short_positive_completion_and_drives_ranking(valid_result, baseline):
-    valid_result["serve"].pop("tokens_per_second")
+    assert "tokens_per_second" not in valid_result["serve"]
     valid_result["serve"]["throughput_probe"].update(completion_tokens=397, elapsed_s=31.76, tokens_per_second=12.5)
 
     assert classify_candidate(valid_result, baseline)["state"] == "GO"
@@ -530,3 +642,165 @@ def test_throughput_tie_break_uses_valid_probe_rate_triples(valid_result, baseli
     valid_result["serve"]["throughput_probe"].update(completion_tokens=400, elapsed_s=40.0, tokens_per_second=10.0)
 
     assert select_candidate([valid_result, agentworld], baseline)["selected"] == "agentworld"
+
+
+def _as_identity_observed_failure(result: dict) -> None:
+    result["stage"] = "identity_observed"
+    result.pop("rows")
+    result.pop("protocol")
+    result["serve"] = {
+        "healthy": False,
+        "cpu_offload": False,
+        "server_crashed": False,
+    }
+
+
+def _as_serve_failed(result: dict) -> None:
+    result["stage"] = "serve_failed"
+    result.pop("rows")
+    result.pop("protocol")
+    for field in ("models_response", "temperature_zero_fingerprint", "throughput_probe"):
+        result["serve"].pop(field)
+    result["serve"]["healthy"] = False
+
+
+def _as_serve_observed_failure(result: dict) -> None:
+    result["stage"] = "serve_observed"
+    result.pop("rows")
+    result.pop("protocol")
+    result["serve"].pop("temperature_zero_fingerprint")
+    result["serve"].pop("throughput_probe")
+    result["serve"]["cpu_offload"] = True
+
+
+def test_identity_observed_permits_honest_failure_without_later_proofs(valid_result, baseline):
+    _as_identity_observed_failure(valid_result)
+
+    classified = classify_candidate(valid_result, baseline)
+
+    assert classified["state"] == "INFRA_FAILURE"
+    assert classified["reasons"] == ["unhealthy_server"]
+
+
+@pytest.mark.parametrize(
+    "later_field",
+    [
+        "models_response",
+        "server_cmdline",
+        "temperature_zero_fingerprint",
+        "throughput_probe",
+        "serve_startup_elapsed_s",
+        "rows",
+        "protocol",
+    ],
+)
+def test_identity_observed_rejects_each_later_proof(valid_result, baseline, later_field):
+    later_value = deepcopy(
+        valid_result[later_field]
+        if later_field in valid_result
+        else valid_result["serve"][later_field]
+    )
+    _as_identity_observed_failure(valid_result)
+    if later_field in {"rows", "protocol"}:
+        valid_result[later_field] = later_value
+    else:
+        valid_result["serve"][later_field] = later_value
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+@pytest.mark.parametrize(
+    "later_field",
+    ["models_response", "temperature_zero_fingerprint", "throughput_probe"],
+)
+def test_serve_failed_rejects_every_later_serve_proof(valid_result, baseline, later_field):
+    later_value = deepcopy(valid_result["serve"][later_field])
+    _as_serve_failed(valid_result)
+    valid_result["serve"][later_field] = later_value
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+@pytest.mark.parametrize("later_field", ["rows", "protocol"])
+def test_serve_failed_rejects_later_driver_proof(valid_result, baseline, later_field):
+    later_value = deepcopy(valid_result[later_field])
+    _as_serve_failed(valid_result)
+    valid_result[later_field] = later_value
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+def test_serve_failed_authenticates_model_argv_before_infrastructure(valid_result, baseline):
+    _as_serve_failed(valid_result)
+    valid_result["serve"]["server_cmdline"][4] = "/kaggle/input/wrong-model"
+    valid_result["serve"]["cpu_offload"] = True
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+def test_serve_failed_authenticates_served_name_before_infrastructure(valid_result, baseline):
+    _as_serve_failed(valid_result)
+    valid_result["serve"]["server_cmdline"][6] = "wrong-served-name"
+    valid_result["serve"]["cpu_offload"] = True
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+def test_serve_failed_accepts_only_observable_authenticated_failure(valid_result, baseline):
+    _as_serve_failed(valid_result)
+
+    classified = classify_candidate(valid_result, baseline)
+
+    assert classified["state"] == "INFRA_FAILURE"
+    assert classified["reasons"] == ["unhealthy_server"]
+
+
+@pytest.mark.parametrize("stage", ["serve_failed", "serve_observed", "complete"])
+@pytest.mark.parametrize("missing_flag", ["--quantization", "--language-model-only"])
+def test_agentworld_stage_authenticates_dynamic_fp8_flags_before_infrastructure(
+    valid_result, baseline, stage, missing_flag
+):
+    _as_agentworld(valid_result)
+    if stage == "serve_failed":
+        _as_serve_failed(valid_result)
+        valid_result["serve"]["cpu_offload"] = True
+    elif stage == "serve_observed":
+        _as_serve_observed_failure(valid_result)
+    else:
+        valid_result["serve"]["cpu_offload"] = True
+    argv = valid_result["serve"]["server_cmdline"]
+    flag_index = argv.index(missing_flag)
+    del argv[flag_index : flag_index + (2 if missing_flag == "--quantization" else 1)]
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+def test_serve_observed_authenticates_full_agentworld_stable_proof(valid_result, baseline):
+    _as_agentworld(valid_result)
+    _as_serve_observed_failure(valid_result)
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INFRA_FAILURE"
+
+
+def test_complete_authenticates_bad_fingerprint_before_offload(valid_result, baseline):
+    valid_result["serve"]["temperature_zero_fingerprint"]["prompt_sha256"] = "bad"
+    valid_result["serve"]["cpu_offload"] = True
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+def test_complete_authenticates_bad_probe_before_offload(valid_result, baseline):
+    valid_result["serve"]["throughput_probe"]["tokens_per_second"] = 99.0
+    valid_result["serve"]["cpu_offload"] = True
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+def test_complete_cannot_relabel_a_serve_failure(valid_result, baseline):
+    valid_result["serve"].pop("temperature_zero_fingerprint")
+    valid_result["serve"].pop("throughput_probe")
+    valid_result.pop("rows")
+    valid_result.pop("protocol")
+    valid_result["serve"]["cpu_offload"] = True
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"

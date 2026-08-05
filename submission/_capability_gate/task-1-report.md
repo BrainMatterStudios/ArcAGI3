@@ -92,3 +92,50 @@ Reviewer fix commit: `e9733a76fc2dd0f6fd29b235caa35b26577691c1`.
   quantization fields are permitted.
 - Canonical throughput ranking is covered by internally valid requested/actual
   token, elapsed-time, and rate triples. Focused suite: `70 passed`.
+
+## Fix round 4 — raw baseline identity and exact stage/provenance proofs
+
+### RED
+
+- The checked-in dense-model config regression failed because
+  `BASELINE_CONTRACT` invented `_name_or_path` and
+  `quantization_config.method`; the raw file has neither. Its actual selected
+  quantization key is `quant_method: compressed-tensors`.
+- Ten isolated stage counterexamples initially returned `INFRA_FAILURE` instead
+  of `INVALID`: later proof on `serve_failed`, wrong failed-start argv/model,
+  missing AgentWorld dynamic-FP8 flags at later stages, bad complete
+  fingerprint/probe with CPU offload, and a failed/incomplete serve relabelled
+  `complete`.
+- The strict dense-v7 fixture initially exposed two contract gaps: the exact v7
+  constants did not exist, and the validator accepted only a literal
+  `dense27b/v7` label plus arbitrary hash-shaped values.
+
+### GREEN
+
+- The baseline model identity is now tied to the raw bytes of
+  `submission/_sft_k3/tokenizer_bundle/config.json` at SHA-256
+  `6122cae6a3eb778c512277fed9feba16fc81f00e8d1f1c599fe973a1b07674f7`.
+  Selected fields contain only the actually present model type, architecture,
+  `quant_method`, and quantization format; a baseline carrying the full local
+  raw config passes.
+- Stage validation is monotonic and precedes infrastructure classification:
+  `identity_observed` allows an honest failure but no later proof;
+  `serve_failed` allows only authenticated startup evidence;
+  `serve_observed` authenticates `/models`, common argv, and candidate flags;
+  `complete` authenticates all stable, fingerprint, throughput, and live serve
+  evidence before an offload/crash/unhealthy verdict.
+- The baseline contract pins the authoritative dense model and byte-reconstructed
+  v7 patch/config/notebook hashes. Every target and control record has `n >= 2`,
+  exactly `n` raw values, an exact median, and source records repeating all four
+  pins. Target samples and medians must all be exactly zero.
+- The Task 2 plan now makes `probe_server` return a `serve` object only and
+  documents the exact top-level stage promotion/merge owned by the driver. The
+  Task 5 plan now specifies the same exact reconstruction schema and pins.
+
+### Verification
+
+- `.venv/bin/python -m pytest submission/_capability_gate -q`
+  → `108 passed`.
+- `.venv/bin/python -m py_compile submission/_capability_gate/capability_config.py submission/_capability_gate/test_capability_config.py`
+  → exit 0.
+- `git diff --check` → exit 0 before the implementation commit.

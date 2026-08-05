@@ -20,6 +20,10 @@ MIN_PROTOCOL_SUCCESS = 0.95
 MIN_TARGET_UNLOCKS = 2
 MAX_CONTROL_LEVEL_REGRESSION = 1
 MAX_PROTOCOL_COUNTER = 1_000_000_000
+DENSE27B_MODEL_CONFIG_SHA256 = "6122cae6a3eb778c512277fed9feba16fc81f00e8d1f1c599fe973a1b07674f7"
+DENSE27B_V7_PATCH_SHA256 = "12ece97985714a3956010122f81e4faf013723d72e2eab6a5f22fc0aa5b27711"
+DENSE27B_V7_CONFIG_SHA256 = "8657ef9b7584427d5071341c2c950db963fbb5bbf3d233f9629b4c83817b71ac"
+DENSE27B_V7_NOTEBOOK_SHA256 = "1fc7503b310eab8dcdd79c803552e6b428b7d98cacce67c098059ed59030d3c2"
 
 TARGETS = ("dc22", "m0r0", "sk48", "tr87")
 CONTROLS = ("ft09", "su15")
@@ -81,24 +85,30 @@ CANDIDATES = MappingProxyType(
 BASELINE_CONTRACT = MappingProxyType(
     {
         "schema_version": 1,
+        "v7": MappingProxyType(
+            {
+                "patch_sha256": DENSE27B_V7_PATCH_SHA256,
+                "config_sha256": DENSE27B_V7_CONFIG_SHA256,
+                "notebook_sha256": DENSE27B_V7_NOTEBOOK_SHA256,
+            }
+        ),
         "identity": MappingProxyType(
             {
                 "key": "dense27b",
                 "source": "driessmit1/vrfai-qwen3-6-27b-fp8-hf-snapshot",
                 "served_name": "vrfai/Qwen3.6-27B-FP8",
-                "config_sha256": "6122cae6a3eb778c512277fed9feba16fc81f00e8d1f1c599fe973a1b07674f7",
+                "config_sha256": DENSE27B_MODEL_CONFIG_SHA256,
                 "config": MappingProxyType(
                     {
-                        "_name_or_path": "Qwen/Qwen3.6-27B-FP8",
                         "model_type": "qwen3_5",
                         "architectures": ("Qwen3_5ForConditionalGeneration",),
                         "quantization_config": MappingProxyType(
-                            {"method": "compressed-tensors", "format": "float-quantized"}
+                            {"quant_method": "compressed-tensors", "format": "float-quantized"}
                         ),
                     }
                 ),
                 "raw_config": MappingProxyType(
-                    {"model_type": "qwen3_5", "architectures": ("Qwen3_5ForConditionalGeneration",), "quantization_config": MappingProxyType({"method": "compressed-tensors", "format": "float-quantized"})}
+                    {"model_type": "qwen3_5", "architectures": ("Qwen3_5ForConditionalGeneration",), "quantization_config": MappingProxyType({"quant_method": "compressed-tensors", "format": "float-quantized"})}
                 ),
             }
         ),
@@ -285,15 +295,7 @@ def _cmdline_flags(argv: Any) -> dict[str, str | bool] | None:
     return flags
 
 
-def _serve_proofs_match(serve: Mapping[str, Any], identity: Mapping[str, Any], spec: CandidateSpec) -> bool:
-    models = serve.get("models_response")
-    if not isinstance(models, Mapping):
-        return False
-    data = models.get("data")
-    if not isinstance(data, Sequence) or isinstance(data, (str, bytes)) or len(data) != 1:
-        return False
-    if not isinstance(data[0], Mapping) or data[0].get("id") != spec.served_name:
-        return False
+def _serve_argv_matches(serve: Mapping[str, Any], identity: Mapping[str, Any], spec: CandidateSpec) -> bool:
     flags = _cmdline_flags(serve.get("server_cmdline"))
     if flags is None:
         return False
@@ -308,6 +310,26 @@ def _serve_proofs_match(serve: Mapping[str, Any], identity: Mapping[str, Any], s
     if any(flags.get(flag) != value for flag, value in required.items()):
         return False
     if spec.dynamic_fp8 and (flags.get("--quantization") != "fp8" or flags.get("--language-model-only") is not True):
+        return False
+    return True
+
+
+def _stable_serve_proofs_match(serve: Mapping[str, Any], identity: Mapping[str, Any], spec: CandidateSpec) -> bool:
+    models = serve.get("models_response")
+    if not isinstance(models, Mapping):
+        return False
+    data = models.get("data")
+    if not isinstance(data, Sequence) or isinstance(data, (str, bytes)) or len(data) != 1:
+        return False
+    return (
+        isinstance(data[0], Mapping)
+        and data[0].get("id") == spec.served_name
+        and _serve_argv_matches(serve, identity, spec)
+    )
+
+
+def _serve_proofs_match(serve: Mapping[str, Any], identity: Mapping[str, Any], spec: CandidateSpec) -> bool:
+    if not _stable_serve_proofs_match(serve, identity, spec):
         return False
 
     fingerprint = serve.get("temperature_zero_fingerprint")
@@ -336,17 +358,6 @@ def _serve_proofs_match(serve: Mapping[str, Any], identity: Mapping[str, Any], s
     return True
 
 
-def _stable_serve_proofs_match(serve: Mapping[str, Any], identity: Mapping[str, Any], spec: CandidateSpec) -> bool:
-    models = serve.get("models_response")
-    if not isinstance(models, Mapping) or not isinstance(models.get("data"), Sequence) or len(models["data"]) != 1:
-        return False
-    if not isinstance(models["data"][0], Mapping) or models["data"][0].get("id") != spec.served_name:
-        return False
-    flags = _cmdline_flags(serve.get("server_cmdline"))
-    required = {"--model": identity["realpath"], "--served-model-name": spec.served_name, "--host": "127.0.0.1", "--port": "1234", "--max-model-len": str(CONTEXT_WINDOW), "--tensor-parallel-size": "1"}
-    return flags is not None and all(flags.get(key) == value for key, value in required.items())
-
-
 def _infra_reason(result: Mapping[str, Any], serve: Mapping[str, Any]) -> str | None | bool:
     cpu_offload, healthy, crashed = serve.get("cpu_offload"), serve.get("healthy"), serve.get("server_crashed")
     if not isinstance(cpu_offload, bool) or not isinstance(healthy, bool) or not isinstance(crashed, bool):
@@ -366,20 +377,28 @@ def _infra_reason(result: Mapping[str, Any], serve: Mapping[str, Any]) -> str | 
 def _baseline_levels(baseline: Any) -> dict[str, int] | None:
     if not isinstance(baseline, Mapping) or baseline.get("schema_version") != BASELINE_CONTRACT["schema_version"]:
         return None
+    if baseline.get("v7") != BASELINE_CONTRACT["v7"]:
+        return None
     identity = baseline.get("identity")
     expected_identity = BASELINE_CONTRACT["identity"]
-    if not isinstance(identity, Mapping) or any(identity.get(key) != value for key, value in expected_identity.items() if key != "config"):
+    if not isinstance(identity, Mapping) or any(identity.get(key) != value for key, value in expected_identity.items() if key not in {"config", "raw_config"}):
         return None
     config = identity.get("config")
     raw_config = identity.get("raw_config")
     expected_config = expected_identity["config"]
-    if not isinstance(config, Mapping) or not isinstance(raw_config, Mapping) or config.get("_name_or_path") != expected_config["_name_or_path"]:
+    if not isinstance(config, Mapping) or not isinstance(raw_config, Mapping) or "_name_or_path" in config:
         return None
     if config.get("model_type") != expected_config["model_type"] or tuple(config.get("architectures", ())) != expected_config["architectures"]:
         return None
     if config.get("quantization_config") != dict(expected_config["quantization_config"]):
         return None
     if raw_config.get("model_type") != config.get("model_type") or tuple(raw_config.get("architectures", ())) != tuple(config.get("architectures", ())):
+        return None
+    raw_quantization = raw_config.get("quantization_config")
+    if not isinstance(raw_quantization, Mapping) or any(
+        raw_quantization.get(key) != value
+        for key, value in expected_config["quantization_config"].items()
+    ):
         return None
     panel = baseline.get("panel")
     if not isinstance(panel, Sequence) or isinstance(panel, (str, bytes)) or tuple(panel) != PANEL:
@@ -398,21 +417,41 @@ def _baseline_levels(baseline: Any) -> dict[str, int] | None:
     if not isinstance(targets, Mapping) or set(targets) != set(TARGETS):
         return None
     def source_files_ok(value: Any) -> bool:
+        exact_proof = {
+            "model_config_sha256": DENSE27B_MODEL_CONFIG_SHA256,
+            "v7_patch_sha256": DENSE27B_V7_PATCH_SHA256,
+            "v7_config_sha256": DENSE27B_V7_CONFIG_SHA256,
+            "v7_notebook_sha256": DENSE27B_V7_NOTEBOOK_SHA256,
+        }
         return isinstance(value, Sequence) and not isinstance(value, (str, bytes)) and bool(value) and all(
-            isinstance(item, Mapping) and isinstance(item.get("path"), str) and bool(item["path"].strip()) and _is_hash(item.get("sha256")) and item.get("identity") == "dense27b/v7" for item in value
+            isinstance(item, Mapping)
+            and isinstance(item.get("path"), str)
+            and bool(item["path"].strip())
+            and _is_hash(item.get("sha256"))
+            and all(item.get(key) == expected for key, expected in exact_proof.items())
+            for item in value
         )
-    for game in CONTROLS:
-        proof = controls.get(game)
+
+    def samples_ok(proof: Any, *, expected_median: int, require_zero: bool) -> bool:
         if not isinstance(proof, Mapping) or not source_files_ok(proof.get("source_files")):
-            return None
+            return False
         values = proof.get("raw_values")
-        if not isinstance(values, Sequence) or isinstance(values, (str, bytes)) or not values:
-            return None
+        if not isinstance(values, Sequence) or isinstance(values, (str, bytes)):
+            return False
         if not all(_is_integer(value) for value in values):
+            return False
+        return (
+            len(values) >= 2
+            and proof.get("n") == len(values)
+            and (not require_zero or all(value == 0 for value in values))
+            and proof.get("median") == median(values)
+            and proof.get("median") == expected_median
+        )
+
+    for game in CONTROLS:
+        if not samples_ok(controls.get(game), expected_median=levels[game], require_zero=False):
             return None
-        if proof.get("n") != len(values) or proof.get("n") < 2 or proof.get("median") != median(values) or proof.get("median") != levels[game]:
-            return None
-    if any(not isinstance(targets[game], Mapping) or not source_files_ok(targets[game].get("source_files")) for game in TARGETS):
+    if any(not samples_ok(targets.get(game), expected_median=0, require_zero=True) for game in TARGETS):
         return None
     return levels
 
@@ -450,19 +489,26 @@ def _classify_candidate(result: Any, baseline: Any) -> dict[str, Any]:
     late_serve_fields = {"models_response", "server_cmdline", "temperature_zero_fingerprint", "throughput_probe", "serve_startup_elapsed_s"}
     if stage == "identity_observed" and (any(field in serve for field in late_serve_fields) or "rows" in result or "protocol" in result):
         return _invalid(candidate, "stage_downgrade")
-    if stage == "serve_observed" and ("temperature_zero_fingerprint" in serve or "throughput_probe" in serve or "rows" in result or "protocol" in result):
-        return _invalid(candidate, "stage_downgrade")
-    if stage == "serve_failed" and _cmdline_flags(serve.get("server_cmdline")) is None:
+    if stage == "serve_failed":
+        failed_late_fields = {"models_response", "temperature_zero_fingerprint", "throughput_probe"}
+        if any(field in serve for field in failed_late_fields) or "rows" in result or "protocol" in result:
+            return _invalid(candidate, "stage_downgrade")
+        if not _serve_argv_matches(serve, identity, spec):
+            return _invalid(candidate, "serve_proofs")
+    if stage == "serve_observed":
+        if "temperature_zero_fingerprint" in serve or "throughput_probe" in serve or "rows" in result or "protocol" in result:
+            return _invalid(candidate, "stage_downgrade")
+        if not _stable_serve_proofs_match(serve, identity, spec):
+            return _invalid(candidate, "serve_proofs")
+    if stage == "complete" and not _serve_proofs_match(serve, identity, spec):
         return _invalid(candidate, "serve_proofs")
-    if stage in {"serve_observed", "complete"} and not _stable_serve_proofs_match(serve, identity, spec):
-        return _invalid(candidate, "serve_proofs")
+    if stage != "identity_observed" and not _is_number(serve.get("serve_startup_elapsed_s")):
+        return _invalid(candidate, "serve_schema")
     infra = _infra_reason(result, serve)
     if infra is False:
         return _invalid(candidate, "serve_schema")
     if infra is not None:
         return _classification(candidate, "INFRA_FAILURE", [infra], protocol_rate=0.0, target_unlocks=0, target_level_gains=0, control_level_regression=0, tokens_per_second=0.0)
-    if not _serve_proofs_match(serve, identity, spec):
-        return _invalid(candidate, "serve_proofs")
     if stage != "complete":
         return _invalid(candidate, "incomplete_result")
     elapsed_s = serve.get("serve_startup_elapsed_s")
