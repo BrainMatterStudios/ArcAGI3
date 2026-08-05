@@ -271,9 +271,10 @@ def _authenticated_cmdline(
     spec: CandidateSpec,
     *,
     model_path: Path | None,
-) -> list[str]:
+) -> tuple[list[str], bool]:
     argv = _normalize_cmdline(raw_argv)
     flags = _cmdline_flags(argv)
+    cpu_offload = _cpu_offload_from_argv(argv)
     expected = {
         "--served-model-name": spec.served_name,
         "--host": "127.0.0.1",
@@ -300,7 +301,26 @@ def _authenticated_cmdline(
         raise ProbeError("configured Qwen FP8 must not add dynamic quantization")
     elif "--language-model-only" in flags:
         raise ProbeError("Qwen multimodal checkpoint must not use --language-model-only")
-    return argv
+    return argv, cpu_offload
+
+
+def _cpu_offload_from_argv(argv: Sequence[str]) -> bool:
+    values: list[float] = []
+    for index, token in enumerate(argv):
+        if token != "--cpu-offload-gb":
+            continue
+        if index + 1 >= len(argv) or argv[index + 1].startswith("--"):
+            raise ProbeError("malformed --cpu-offload-gb server flag")
+        try:
+            value = float(argv[index + 1])
+        except (TypeError, ValueError) as exc:
+            raise ProbeError("malformed --cpu-offload-gb server flag") from exc
+        if not math.isfinite(value) or value < 0:
+            raise ProbeError("malformed --cpu-offload-gb server flag")
+        values.append(value)
+    if len(values) > 1:
+        raise ProbeError("duplicate --cpu-offload-gb server flag")
+    return bool(values and values[0] > 0)
 
 
 def _json_request(url: str, payload: Mapping[str, Any] | None, timeout_s: float) -> dict[str, Any]:
@@ -334,7 +354,14 @@ def _models_response(response: Mapping[str, Any], spec: CandidateSpec) -> dict[s
     return dict(response)
 
 
-def _validated_chat_choice(response: Mapping[str, Any], spec: CandidateSpec, *, label: str) -> Mapping[str, Any]:
+def _validated_chat_choice(
+    response: Mapping[str, Any],
+    spec: CandidateSpec,
+    *,
+    label: str,
+    requested_max_tokens: int,
+    require_nonempty_content: bool = False,
+) -> Mapping[str, Any]:
     if not isinstance(response, Mapping) or response.get("model") != spec.served_name:
         raise ProbeError(f"malformed {label} response model")
     choices = response.get("choices")
@@ -347,17 +374,28 @@ def _validated_chat_choice(response: Mapping[str, Any], spec: CandidateSpec, *, 
         or not isinstance(message, Mapping)
         or message.get("role") != "assistant"
         or not isinstance(message.get("content"), str)
+        or require_nonempty_content and not message["content"]
     ):
         raise ProbeError(f"malformed {label} response choice")
     usage = response.get("usage")
     completion_tokens = usage.get("completion_tokens") if isinstance(usage, Mapping) else None
-    if isinstance(completion_tokens, bool) or not isinstance(completion_tokens, int) or completion_tokens <= 0:
+    if (
+        isinstance(completion_tokens, bool)
+        or not isinstance(completion_tokens, int)
+        or not 0 < completion_tokens <= requested_max_tokens
+    ):
         raise ProbeError(f"malformed {label} response usage")
     return choice
 
 
 def _fingerprint(response: Mapping[str, Any], spec: CandidateSpec) -> dict[str, Any]:
-    choice = _validated_chat_choice(response, spec, label="fingerprint")
+    choice = _validated_chat_choice(
+        response,
+        spec,
+        label="fingerprint",
+        requested_max_tokens=16,
+        require_nonempty_content=True,
+    )
     logprobs = choice.get("logprobs")
     content = logprobs.get("content") if isinstance(logprobs, Mapping) else None
     if not isinstance(content, list) or not content:
@@ -372,6 +410,9 @@ def _fingerprint(response: Mapping[str, Any], spec: CandidateSpec) -> dict[str, 
             raise ProbeError("fingerprint response has malformed token logprobs")
         tokens.append(item["token"])
         values.append(float(value))
+    completion_tokens = response["usage"]["completion_tokens"]
+    if len(tokens) != completion_tokens:
+        raise ProbeError("fingerprint response logprobs do not match completion_tokens")
     return {
         "model": response["model"],
         "temperature": 0.0,
@@ -382,7 +423,7 @@ def _fingerprint(response: Mapping[str, Any], spec: CandidateSpec) -> dict[str, 
 
 
 def _completion_tokens(response: Mapping[str, Any], spec: CandidateSpec) -> int:
-    _validated_chat_choice(response, spec, label="throughput")
+    _validated_chat_choice(response, spec, label="throughput", requested_max_tokens=400)
     usage = response.get("usage")
     value = usage.get("completion_tokens") if isinstance(usage, Mapping) else None
     if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= 400:
@@ -394,16 +435,30 @@ def _cpu_offload_evidence(log: str) -> bool | None:
     """Return True/False only for explicit positive/zero offload evidence."""
 
     normalized = log.casefold()
-    flags = re.findall(r"--cpu-offload-gb(?:=|\s+)([0-9]+(?:\.[0-9]+)?)", normalized)
-    if flags:
-        return any(float(value) > 0 for value in flags)
-    if "cpu offload" in normalized or "cpu-offload" in normalized:
-        if re.search(r"(?:disabled|none|0(?:\.0+)?\s*(?:gib|gb)?)", normalized):
-            return False
-        if re.search(r"(?:enabled|[1-9][0-9]*(?:\.[0-9]+)?\s*(?:gib|gb)?)", normalized):
-            return True
-    if "offloading" in normalized and " to cpu" in normalized:
+    saw_zero, saw_positive = False, False
+    for value in re.findall(r"--cpu-offload-gb(?:=|\s+)([0-9]+(?:\.[0-9]+)?)", normalized):
+        if float(value) > 0:
+            saw_positive = True
+        else:
+            saw_zero = True
+    for occurrence in re.split(r"[;\n]+", normalized):
+        if "offloading" in occurrence and " to cpu" in occurrence:
+            saw_positive = True
+        if "cpu offload" not in occurrence and "cpu-offload" not in occurrence:
+            continue
+        if re.search(r"\b(?:disabled|none)\b", occurrence):
+            saw_zero = True
+        if re.search(r"\benabled\b", occurrence):
+            saw_positive = True
+        for quantity in re.findall(r"\b([0-9]+(?:\.[0-9]+)?)\s*(?:layers?|gib|gb)\b", occurrence):
+            if float(quantity) > 0:
+                saw_positive = True
+            else:
+                saw_zero = True
+    if saw_positive:
         return True
+    if saw_zero:
+        return False
     return None
 
 
@@ -466,7 +521,9 @@ def probe_server(
         assert process is not None and cmdline_reader is not None and log_reader is not None and startup_started_at is not None
         if _process_crashed(process):
             raise ProbeError("server crashed before probe")
-        server_cmdline = _authenticated_cmdline(cmdline_reader(), spec, model_path=model_path)
+        server_cmdline, argv_cpu_offload = _authenticated_cmdline(
+            cmdline_reader(), spec, model_path=model_path
+        )
         requester = request or _json_request
         root = base_url.rstrip("/")
         models = _models_response(requester(root + "/models", None, float(timeout_s)), spec)
@@ -508,9 +565,14 @@ def probe_server(
         server_log = log_reader()
         if not isinstance(server_log, str):
             raise ProbeError("server log is malformed")
-        cpu_offload = _cpu_offload_evidence(server_log)
-        if cpu_offload is None:
+        if _process_crashed(process):
+            raise ProbeError("server crashed while collecting log evidence")
+        log_cpu_offload = _cpu_offload_evidence(server_log)
+        cpu_offload = argv_cpu_offload or log_cpu_offload is True
+        if not cpu_offload and log_cpu_offload is None:
             raise ProbeError("complete proof requires affirmative zero-offload log evidence")
+        if _process_crashed(process):
+            raise ProbeError("server crashed before clean probe return")
         return {
             "models_response": models,
             "healthy": True,

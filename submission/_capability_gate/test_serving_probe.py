@@ -111,6 +111,9 @@ class _FakeOpenAI:
                 if fake.failure == "throughput_float_usage" and not is_fingerprint:
                     self._send(200, {"model": fake.model, "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}], "usage": {"completion_tokens": 3.0}})
                     return
+                if fake.failure == "fingerprint_count_mismatch" and is_fingerprint:
+                    self._send(200, {"model": fake.model, "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}, "logprobs": {"content": [{"token": "ok", "logprob": -0.125}]}}], "usage": {"completion_tokens": 2}})
+                    return
                 body = {
                     "id": "chatcmpl-local",
                     "model": fake.response_model,
@@ -122,7 +125,7 @@ class _FakeOpenAI:
                             {"token": "!", "logprob": -0.25},
                         ]} if is_fingerprint else None,
                     }],
-                    "usage": {"completion_tokens": 2 if is_fingerprint else fake.completion_tokens},
+                    "usage": {"completion_tokens": 999 if fake.failure == "fingerprint_999_usage" and is_fingerprint else 2 if is_fingerprint else fake.completion_tokens},
                 }
                 self._send(200, body)
 
@@ -451,6 +454,9 @@ def test_live_probe_requires_affirmative_zero_offload_and_parses_disabled_zero_a
     assert detect_cpu_offload("--cpu-offload-gb=0") is False
     assert detect_cpu_offload("--cpu-offload-gb 2") is True
     assert detect_cpu_offload("CPU offload enabled for 2 GiB") is True
+    assert detect_cpu_offload("CPU offload disabled; CPU offload enabled for 2 GiB") is True
+    assert detect_cpu_offload("CPU offload enabled for 2 GiB; CPU offload disabled") is True
+    assert detect_cpu_offload("CPU offload 0 layers; CPU offload disabled") is False
     spec = CANDIDATES["qwen36"]
     with _FakeOpenAI(model=spec.served_name) as server:
         with pytest.raises(ProbeError, match="zero-offload"):
@@ -502,6 +508,61 @@ def test_live_probe_converts_bad_readers_shlex_and_payloads_to_probe_error():
             mutate(evidence)
             with pytest.raises(ProbeError):
                 probe_server(server.base_url, spec, **evidence)
+
+
+def test_live_probe_argv_cpu_offload_positive_dominates_zero_log_and_bad_values_fail_closed():
+    from serving_probe import ProbeError, probe_server
+
+    spec = CANDIDATES["qwen36"]
+    with _FakeOpenAI(model=spec.served_name) as server:
+        evidence = _evidence(spec)
+        evidence["cmdline_reader"] = lambda: _argv(spec) + ["--cpu-offload-gb", "3"]
+        assert probe_server(server.base_url, spec, **evidence)["cpu_offload"] is True
+    for value in ("-1", "nan", "inf"):
+        with _FakeOpenAI(model=spec.served_name) as server:
+            evidence = _evidence(spec)
+            evidence["cmdline_reader"] = lambda value=value: _argv(spec) + ["--cpu-offload-gb", value]
+            with pytest.raises(ProbeError, match="cpu-offload"):
+                probe_server(server.base_url, spec, **evidence)
+    with _FakeOpenAI(model=spec.served_name) as server:
+        evidence = _evidence(spec)
+        evidence["cmdline_reader"] = lambda: _argv(spec) + ["--cpu-offload-gb", "0", "--cpu-offload-gb", "1"]
+        with pytest.raises(ProbeError, match="duplicate"):
+            probe_server(server.base_url, spec, **evidence)
+
+
+@pytest.mark.parametrize(
+    "failure,assistant_content,expected",
+    [
+        ("fingerprint_999_usage", "ok", "fingerprint response usage"),
+        ("fingerprint_count_mismatch", "ok", "fingerprint response logprobs"),
+        (None, "", "fingerprint response choice"),
+    ],
+)
+def test_fingerprint_enforces_content_max_token_usage_and_logprob_count(failure, assistant_content, expected):
+    from serving_probe import ProbeError, probe_server
+
+    spec = CANDIDATES["qwen36"]
+    with _FakeOpenAI(model=spec.served_name, failure=failure, assistant_content=assistant_content) as server:
+        with pytest.raises(ProbeError, match=expected):
+            probe_server(server.base_url, spec, **_evidence(spec))
+
+
+def test_live_probe_detects_process_crash_during_log_read_before_clean_return():
+    from serving_probe import ProbeError, probe_server
+
+    spec = CANDIDATES["qwen36"]
+    process = _LiveProcess()
+    evidence = _evidence(spec, process=process)
+
+    def read_log():
+        process.status = 9
+        return "CPU offload disabled (0 GiB)"
+
+    evidence["log_reader"] = read_log
+    with _FakeOpenAI(model=spec.served_name) as server:
+        with pytest.raises(ProbeError, match="crashed"):
+            probe_server(server.base_url, spec, **evidence)
 
 
 def test_real_static_and_live_proofs_compose_to_task1_go_and_infrastructure_paths(tmp_path):

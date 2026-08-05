@@ -48,6 +48,24 @@ The hardened focused suite is now **25 passed**. It verifies that:
 Final round-1 verification: `.venv/bin/python -m pytest submission/_capability_gate -q`
 reported **135 passed in 10.77s**; `py_compile` and `git diff --check` were also run.
 
+## Review hardening — round 2
+
+Round-2 counterexamples added argv/log evidence conflicts, malformed CPU-offload
+arguments, a process that exits while its log is read, and temperature-zero response
+boundary attacks. The new focused cases initially failed because argv offload settings
+were not incorporated into the final proof, log parsing returned on the first zero,
+fingerprint validation did not bind its response to the 16-token request, and the
+last process status check preceded log collection.
+
+The probe now parses one normalized `--cpu-offload-gb` value as a finite nonnegative
+number, rejects malformed or duplicate values, and lets any positive argv or log
+observation dominate zero/disabled evidence. Log states and quantities are evaluated
+per occurrence. It polls immediately after log collection/parsing and again just
+before the clean return. Fingerprints require nonempty assistant text, `1..16`
+integer completion usage, and one logprob entry per completion token.
+
+Focused verification: **30 passed in 15.81s**.
+
 ## Evidence contract
 
 `resolve_model_path` accepts exactly one safe, non-symlinked config root matching
