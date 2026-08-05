@@ -224,8 +224,6 @@ def _envelope_invalid_reasons(
         reasons.append("artifact_kind must be 'status' or 'result'")
     elif result.get("completed") is True and artifact_kind != "result":
         reasons.append("completed artifacts must use artifact_kind='result'")
-    elif result.get("completed") is False and artifact_kind != "status":
-        reasons.append("incomplete artifacts must use artifact_kind='status'")
     if result.get("status_schema_version") != 1:
         reasons.append("status_schema_version must be 1")
 

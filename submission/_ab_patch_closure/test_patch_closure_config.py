@@ -757,6 +757,31 @@ def test_completed_status_envelope_is_invalid(valid_pair):
     assert any("artifact_kind" in reason for reason in result["reasons"])
 
 
+@pytest.mark.parametrize("artifact_kind", ("status", "result"))
+def test_authenticated_incomplete_envelope_is_infrastructure_failure(
+    valid_pair, artifact_kind
+):
+    """A durable early status and a partial result both remain non-verdicts."""
+    failed = valid_pair.candidate
+    failed["artifact_kind"] = artifact_kind
+    failed["stage"] = "run_benchmark"
+    failed["completed"] = False
+    failed["error"] = "RuntimeError: benchmark worker stopped"
+    failed["rows"] = []
+    failed.pop("patch_diagnostics")
+
+    assert classify_result(valid_pair.base, failed)["state"] == "INFRA_FAILURE"
+
+
+def test_missing_artifact_kind_is_invalid(valid_pair):
+    valid_pair.candidate.pop("artifact_kind")
+
+    result = classify_result(valid_pair.base, valid_pair.candidate)
+
+    assert result["state"] == "INVALID"
+    assert any("artifact_kind" in reason for reason in result["reasons"])
+
+
 def test_cross_arm_runtime_identity_ignores_mount_roots_but_not_stable_drift(valid_pair):
     assert valid_pair.base["runtime_snapshot"] != valid_pair.candidate["runtime_snapshot"]
     assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "NO_GO"
