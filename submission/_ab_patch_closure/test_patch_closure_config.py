@@ -240,6 +240,8 @@ def _result(arm):
         "source_base_sha256": source_hash,
         "patch_sha256": patch_hash,
         "geometry": {"clones": 28, "per_game_s": 7920, "concurrency": 28},
+        "artifact_kind": "result",
+        "status_schema_version": 1,
         "runtime_snapshot": _runtime_snapshot(arm),
         "identity": {
             "pair_id": pair_id,
@@ -743,6 +745,16 @@ def test_authenticated_notebook_status_classifies_without_fabricated_evidence(va
     assert "behavior" not in failed
     assert "patch_diagnostics" not in failed
     assert classify_result(valid_pair.base, failed)["state"] == "INFRA_FAILURE"
+
+
+def test_completed_status_envelope_is_invalid(valid_pair):
+    """Only a result envelope may carry completed benchmark evidence."""
+    valid_pair.candidate["artifact_kind"] = "status"
+
+    result = classify_result(valid_pair.base, valid_pair.candidate)
+
+    assert result["state"] == "INVALID"
+    assert any("artifact_kind" in reason for reason in result["reasons"])
 
 
 def test_cross_arm_runtime_identity_ignores_mount_roots_but_not_stable_drift(valid_pair):

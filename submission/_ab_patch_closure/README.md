@@ -89,3 +89,11 @@ implementation being attributed to an older archived run.
 The classifier exits successfully only for a valid `GO` or `NO_GO` result.
 Treat `INVALID` and `INFRA_FAILURE` as investigation outcomes, not as an
 approval to repeat or interpret the experiment.
+
+## Offline interpretation boundary
+
+An offline `GO` does not observe the live Kaggle gateway and therefore does
+not measure stale scorecard-close behavior; offline artifacts must keep
+`stale_close_count=null`. It is not approval to transfer the candidate to a
+live submission. Attribution ablation and a separately approved live transfer
+probe remain required before interpreting the result for live use.

@@ -98,6 +98,45 @@ def _run_orchestration_program(notebook_path):
     )
 
 
+def _serve_program(notebook_path):
+    source = next(
+        source
+        for source in _notebook_sources(notebook_path)
+        if "_patch_closure_write_status('serve_model')" in source
+        and "setup_commands.json" in source
+    )
+    selected = []
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.FunctionDef) and node.name == "_command_env":
+            selected.append(node)
+        elif (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "_patch_closure_write_status"
+        ):
+            selected.append(node)
+        elif isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "env"
+            for target in node.targets
+        ):
+            selected.append(node)
+        elif isinstance(node, ast.If) and any(
+            isinstance(child, ast.For)
+            and isinstance(child.target, ast.Name)
+            and child.target.id == "command"
+            for child in ast.walk(node)
+        ):
+            selected.append(node)
+    if len(selected) != 4:
+        raise AssertionError("generated setup cell lost the executable serve path")
+    return compile(
+        ast.fix_missing_locations(ast.Module(body=selected, type_ignores=[])),
+        "<emitted-serve-orchestration>",
+        "exec",
+    )
+
+
 def _game_runs(count):
     return [
         SimpleNamespace(
@@ -120,11 +159,8 @@ def _run_child(notebook_path, output_dir, scenario):
     runtime = {"WORKING_DIR": output_dir}
     exec(bootstrap, runtime)
 
-    if scenario in {"zero_row_setup_failure", "serve_failure"}:
-        target = {
-            "zero_row_setup_failure": "prepare_bundle",
-            "serve_failure": "serve_model",
-        }[scenario]
+    if scenario == "zero_row_setup_failure":
+        target = "prepare_bundle"
 
         def injected_failure(stage):
             if stage == target:
@@ -138,6 +174,34 @@ def _run_child(notebook_path, output_dir, scenario):
         except RuntimeError as error:
             observed = str(error) == f"injected {target} failure"
         return 0 if observed else 2
+
+    if scenario == "serve_failure":
+        bundle_dir = output_dir / "bundle"
+        bundle_dir.mkdir()
+        (bundle_dir / "setup_commands.json").write_text(
+            json.dumps(["fake-serve-command"])
+        )
+        setup_env_path = output_dir / "setup_env.json"
+        setup_env_path.write_text("{}\n")
+
+        def fail_serve(*args, **kwargs):
+            raise RuntimeError("injected vLLM serve failure")
+
+        runtime.update(
+            {
+                "BUNDLE_DIR": bundle_dir,
+                "SETUP_ENV_PATH": setup_env_path,
+                "json": json,
+                "os": __import__("os"),
+                "subprocess": SimpleNamespace(run=fail_serve),
+                "sys": sys,
+            }
+        )
+        try:
+            exec(_serve_program(notebook_path), runtime)
+        except RuntimeError as error:
+            return 0 if str(error) == "injected vLLM serve failure" else 2
+        return 2
 
     count = 4 if scenario == "partial_benchmark_failure" else 28
 
@@ -188,6 +252,7 @@ def _run_child(notebook_path, output_dir, scenario):
             "TERMINAL_RUN_STATES": frozenset(
                 {"won", "gave_up", "cancelled", "crashed"}
             ),
+            "RIG_GAMES": 28,
             "_patch_closure_started": time.time(),
             "_patch_closure_stage": "run_kernel",
             "_patch_closure_error": None,

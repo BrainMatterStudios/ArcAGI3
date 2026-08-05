@@ -493,6 +493,13 @@ def _generated_runtime_program(run_source):
     for node in tree.body:
         if isinstance(node, ast.Try):
             break
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "_patch_closure_transition"
+        ):
+            continue
         preamble.append(node)
     return compile(
         ast.fix_missing_locations(ast.Module(body=preamble, type_ignores=[])),

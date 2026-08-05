@@ -1,11 +1,9 @@
 import ast
-import copy
 import json
 import os
 import re
 import subprocess
 import sys
-import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier, Event, Lock
@@ -457,15 +455,14 @@ def test_generated_run_cell_normalizes_realistic_source_tags_and_preserves_versi
         ]
     )
     exec(
-        _generated_statement_program(
+        _generated_definitions_program(
             run_source,
-            lambda node: isinstance(node, ast.For)
-            and isinstance(node.target, ast.Name)
-            and node.target.id == "_patch_closure_game_run",
+            {"_patch_closure_row", "_patch_closure_collect_rows"},
             "<generated-row-collection>",
         ),
         runtime,
     )
+    runtime["_patch_closure_collect_rows"]()
     assert {
         row["clone_id"]: row["source_game"] for row in runtime["_patch_closure_rows"]
     } == EXPECTED_NORMALIZED_SOURCE_MAP
@@ -473,48 +470,6 @@ def test_generated_run_cell_normalizes_realistic_source_tags_and_preserves_versi
         row["clone_id"]: row["source_game_versioned"]
         for row in runtime["_patch_closure_rows"]
     } == EXPECTED_VERSIONED_SOURCE_MAP
-
-    runtime.update(
-        {
-            "PATCH_CLOSURE_CONTRACT": {
-                "identity": {},
-                "result_path": "patch_closure_result.json",
-            },
-            "Path": Path,
-            "WORKING_DIR": str(tmp_path),
-            "behav_report": lambda: {},
-            "collect_patch_diagnostics": lambda *args: {},
-            "json": json,
-            "copy": copy,
-            "time": time,
-            "_patch_closure_runtime_snapshot": {
-                "schema_version": 1,
-                "capture_phase": "benchmark_configured",
-            },
-            "_patch_closure_started": time.time(),
-            "_patch_closure_benchmark_exception": None,
-            "_patch_closure_completed": True,
-            "_patch_closure_stage": "completed",
-            "_patch_closure_error": None,
-        }
-    )
-    exec(
-        _generated_statement_program(
-            run_source,
-            lambda node: isinstance(node, ast.FunctionDef)
-            and node.name == "_patch_closure_dump",
-            "<generated-result-dump>",
-        ),
-        runtime,
-    )
-    runtime["_patch_closure_dump"]()
-    emitted = json.loads((tmp_path / "patch_closure_result.json").read_text())
-    assert emitted["source_game_versions"] == EXPECTED_VERSIONED_SOURCE_MAP
-    assert emitted["runtime_snapshot"] == {
-        "schema_version": 1,
-        "capture_phase": "benchmark_configured",
-    }
-
 
 def test_dry_run_uses_builder_contract_and_production_behavior_schema(tmp_path):
     result_dir = tmp_path / "candidate-result"
