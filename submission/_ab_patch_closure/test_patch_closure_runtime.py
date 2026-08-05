@@ -239,6 +239,59 @@ def test_progressive_identity_collector_records_effective_runtime_and_real_files
     ).hexdigest()
 
 
+@pytest.mark.parametrize("mapped_bundle", (None, ""))
+def test_identity_collector_rejects_missing_or_empty_bundle_mapping(
+    tmp_path, mapped_bundle
+):
+    tree = _write_runtime_tree(tmp_path)
+    input_paths = {MODEL_DATASET_SOURCE: str(tree.model_root)}
+    if mapped_bundle is not None:
+        input_paths[BUNDLE_DATASET_SOURCE] = mapped_bundle
+
+    with pytest.raises(ValueError, match="nonempty.*bundle dataset mapping"):
+        capture_runtime_identity(
+            new_runtime_snapshot(),
+            analyzer_module=_analyzer_module(
+                tree.module_paths["inference.agent.tool_agent"]
+            ),
+            solver=HarnessSolver(),
+            bundle_dir=tree.bundle_root,
+            input_paths=input_paths,
+            loaded_modules={},
+            environ=DECLARED_ENVIRONMENT,
+            working_dir=tree.working_dir,
+            proc_root=tree.proc_root,
+            process_alive=lambda pid: pid == 4321,
+            request_json=lambda url: _models_response(tree.model_root),
+        )
+
+
+def test_identity_collector_rejects_bundle_outside_its_mapped_mount(tmp_path):
+    tree = _write_runtime_tree(tmp_path)
+    unrelated_mount = tmp_path / "attached-but-unrelated"
+    unrelated_mount.mkdir()
+
+    with pytest.raises(ValueError, match="contained by.*bundle dataset mapping"):
+        capture_runtime_identity(
+            new_runtime_snapshot(),
+            analyzer_module=_analyzer_module(
+                tree.module_paths["inference.agent.tool_agent"]
+            ),
+            solver=HarnessSolver(),
+            bundle_dir=tree.bundle_root,
+            input_paths={
+                MODEL_DATASET_SOURCE: str(tree.model_root),
+                BUNDLE_DATASET_SOURCE: str(unrelated_mount),
+            },
+            loaded_modules={},
+            environ=DECLARED_ENVIRONMENT,
+            working_dir=tree.working_dir,
+            proc_root=tree.proc_root,
+            process_alive=lambda pid: pid == 4321,
+            request_json=lambda url: _models_response(tree.model_root),
+        )
+
+
 def test_benchmark_collector_preserves_missing_and_unsupported_attribute_evidence(tmp_path):
     tree = _write_runtime_tree(tmp_path)
     snapshot, solver = _capture(tree)
@@ -327,6 +380,50 @@ def test_model_process_and_api_may_link_to_the_recorded_real_path():
     snapshot["model"]["models_api"]["cards"][0]["root"] = real_path
 
     assert runtime_snapshot_invalid_reasons(snapshot, require_complete=True) == []
+
+
+@pytest.mark.parametrize(
+    ("mutation", "value"),
+    (
+        ("missing", None),
+        ("empty", ""),
+        ("relative", "taaf-src-hybrid"),
+        ("wrong", "/kaggle/input/different-attached-dataset"),
+    ),
+)
+def test_completed_snapshot_rejects_unauthenticated_bundle_mount(mutation, value):
+    snapshot = synthetic_runtime_snapshot("review-counterexample")
+    bundle = snapshot["bundle"]
+    if mutation == "missing":
+        bundle.pop("dataset_mount_path")
+    else:
+        bundle["dataset_mount_path"] = value
+
+    reasons = runtime_snapshot_invalid_reasons(snapshot, require_complete=True)
+
+    assert any("bundle.dataset_mount_path" in reason for reason in reasons)
+
+
+def test_completed_snapshot_rejects_equal_bundle_paths_unrelated_to_mount():
+    snapshot = synthetic_runtime_snapshot("review-counterexample")
+    bundle = snapshot["bundle"]
+    unrelated = "/tmp/unrelated-but-self-consistent"
+    bundle["path"] = unrelated
+    bundle["real_path"] = unrelated
+    bundle["marker_path"] = f"{unrelated}/taaf-kaggle-bundle.json"
+    bundle["setup_commands_path"] = f"{unrelated}/setup_commands.json"
+    for name, record in bundle["loaded_modules"].items():
+        relative = {
+            "inference.agent.tool_agent": "src/ARC3-Inference/inference/agent/tool_agent.py",
+            "inference.framework.solver": "src/ARC3-Inference/inference/framework/solver.py",
+            "taaf.benchmark": "src/tufa-arc-agi-framework/src/taaf/benchmark.py",
+        }[name]
+        record["path"] = f"{unrelated}/{relative}"
+        record["real_path"] = f"{unrelated}/{relative}"
+
+    reasons = runtime_snapshot_invalid_reasons(snapshot, require_complete=True)
+
+    assert any("bundle.path" in reason and "dataset_mount_path" in reason for reason in reasons)
 
 
 def test_phase_validation_accepts_only_truthful_partial_evidence():

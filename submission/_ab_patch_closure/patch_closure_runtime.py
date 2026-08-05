@@ -228,9 +228,12 @@ def capture_runtime_identity(
         "model_id": getattr(resolved, "model_id", None),
     }
 
-    bundle_path = Path(str(bundle_dir)).absolute()
-    bundle_real_path = bundle_path.resolve()
-    bundle_mount_path = Path(str(input_paths.get(BUNDLE_DATASET_SOURCE, ""))).absolute()
+    (
+        bundle_mount_path,
+        bundle_mount_real_path,
+        bundle_path,
+        bundle_real_path,
+    ) = _runtime_require_bundle_mapping(input_paths, bundle_dir)
     marker_path = bundle_path / "taaf-kaggle-bundle.json"
     setup_commands_path = bundle_path / "setup_commands.json"
     module_records = {}
@@ -244,6 +247,7 @@ def capture_runtime_identity(
     snapshot["bundle"] = {
         "dataset_source": BUNDLE_DATASET_SOURCE,
         "dataset_mount_path": str(bundle_mount_path),
+        "dataset_mount_real_path": str(bundle_mount_real_path),
         "path": str(bundle_path),
         "real_path": str(bundle_real_path),
         "marker_path": str(marker_path),
@@ -353,6 +357,39 @@ def _runtime_path_beneath(value: Any, root: Any, relative: str | None = None) ->
     return relative is None or str(rel) == relative
 
 
+def _runtime_require_bundle_mapping(
+    input_paths: Mapping[str, Any], bundle_dir: Any
+) -> tuple[Path, Path, Path, Path]:
+    mapped = input_paths.get(BUNDLE_DATASET_SOURCE)
+    if mapped is None or not str(mapped).strip():
+        raise ValueError(
+            f"runtime capture requires a nonempty bundle dataset mapping for "
+            f"{BUNDLE_DATASET_SOURCE}"
+        )
+    bundle_mount_path = Path(str(mapped))
+    if not bundle_mount_path.is_absolute():
+        raise ValueError(
+            f"runtime capture requires an absolute nonempty bundle dataset mapping for "
+            f"{BUNDLE_DATASET_SOURCE}"
+        )
+    bundle_path = Path(str(bundle_dir)).absolute()
+    bundle_real_path = bundle_path.resolve()
+    bundle_mount_real_path = bundle_mount_path.resolve()
+    try:
+        bundle_path.relative_to(bundle_mount_path)
+        bundle_real_path.relative_to(bundle_mount_real_path)
+    except ValueError as error:
+        raise ValueError(
+            "runtime bundle path and realpath must be contained by the bundle dataset mapping"
+        ) from error
+    return (
+        bundle_mount_path,
+        bundle_mount_real_path,
+        bundle_path,
+        bundle_real_path,
+    )
+
+
 def _runtime_analyzer_reasons(value: Any) -> list[str]:
     if not isinstance(value, Mapping):
         return ["runtime snapshot analyzer mapping is required"]
@@ -451,12 +488,26 @@ def _runtime_bundle_reasons(value: Any) -> list[str]:
     if value.get("dataset_source") != BUNDLE_DATASET_SOURCE:
         reasons.append("runtime snapshot bundle.dataset_source is not authoritative")
     mount_path = value.get("dataset_mount_path")
+    mount_real_path = value.get("dataset_mount_real_path")
     path = value.get("path")
     real_path = value.get("real_path")
-    if not _runtime_path_matches(path, mount_path, real_path):
-        reasons.append("runtime snapshot bundle.path does not match its dataset mount")
-    if not _runtime_path_matches(real_path, real_path):
-        reasons.append("runtime snapshot bundle.real_path must be absolute")
+    if not _runtime_path_matches(mount_path, mount_path):
+        reasons.append(
+            "runtime snapshot bundle.dataset_mount_path must be a nonempty absolute path"
+        )
+    if not _runtime_path_matches(mount_real_path, mount_real_path):
+        reasons.append(
+            "runtime snapshot bundle.dataset_mount_real_path must be a nonempty absolute path"
+        )
+    if not _runtime_path_beneath(path, mount_path):
+        reasons.append(
+            "runtime snapshot bundle.path is not contained by bundle.dataset_mount_path"
+        )
+    if not _runtime_path_beneath(real_path, mount_real_path):
+        reasons.append(
+            "runtime snapshot bundle.real_path is not contained by "
+            "bundle.dataset_mount_real_path"
+        )
     if not _runtime_path_beneath(value.get("marker_path"), path, "taaf-kaggle-bundle.json"):
         reasons.append("runtime snapshot bundle.marker_path is not under the bundle")
     if value.get("marker_sha256") != BUNDLE_MARKER_SHA256:
@@ -654,6 +705,7 @@ def synthetic_runtime_snapshot(path_token: str) -> dict[str, Any]:
         "bundle": {
             "dataset_source": BUNDLE_DATASET_SOURCE,
             "dataset_mount_path": bundle_root,
+            "dataset_mount_real_path": bundle_root,
             "path": bundle_root,
             "real_path": bundle_root,
             "marker_path": f"{bundle_root}/taaf-kaggle-bundle.json",

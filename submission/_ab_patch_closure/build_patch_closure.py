@@ -35,6 +35,7 @@ from patch_closure_identity import (
     load_pair_manifest,
     validate_pair_manifest,
 )
+from patch_closure_runtime import BUNDLE_DATASET_SOURCE
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -45,6 +46,8 @@ RIG_HOOK_MARKERS = (
     "behav_report = report",
 )
 RIG_RUN_MARKER = "# rig: competition-simulated run. Replaces duck-base's submission cell"
+RIG_DATASET_SOURCES_MARKER = "DATASET_SOURCES ="
+OBSOLETE_BUNDLE_DATASET_SOURCE = "jeroencottaar/taaf-kaggle-source-share"
 GEOMETRY = {"clones": 28, "per_game_s": 7920, "concurrency": 28}
 RESULT_NAME = "patch_closure_result.json"
 
@@ -513,11 +516,21 @@ def build_arm(
     pair = load_pair_manifest() if pair_manifest is None else validate_pair_manifest(pair_manifest)
     contract = _contract(arm, source_hash, patch_hash, pair)
     notebook = json.loads(SOURCE_BASE.read_text())
-    seen = {"hook": False, "run": False}
+    seen = {"datasets": False, "hook": False, "run": False}
     cells = []
     for cell in notebook["cells"]:
         source = "".join(cell.get("source", []))
         if cell.get("cell_type") == "code":
+            if RIG_DATASET_SOURCES_MARKER in source:
+                if source.count(OBSOLETE_BUNDLE_DATASET_SOURCE) != 1:
+                    raise RuntimeError(
+                        "rig dataset setup lost the one reviewed obsolete bundle source"
+                    )
+                source = source.replace(
+                    OBSOLETE_BUNDLE_DATASET_SOURCE,
+                    BUNDLE_DATASET_SOURCE,
+                )
+                seen["datasets"] = True
             if all(marker in source for marker in RIG_HOOK_MARKERS):
                 source = _hook_cell(arm, contract)
                 seen["hook"] = True

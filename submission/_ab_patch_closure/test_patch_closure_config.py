@@ -145,6 +145,7 @@ def _runtime_snapshot(path_token):
         "bundle": {
             "dataset_source": "ahmedmobasher86/taaf-src-hybrid",
             "dataset_mount_path": bundle_root,
+            "dataset_mount_real_path": bundle_root,
             "path": bundle_root,
             "real_path": bundle_root,
             "marker_path": f"{bundle_root}/taaf-kaggle-bundle.json",
@@ -658,6 +659,7 @@ def test_observed_runtime_mismatch_precedes_infrastructure_classification(valid_
         (("model", "server_process", "alive"), False, "server process"),
         (("model", "server_process", "parsed_flags", "--model"), "/wrong/model", "--model"),
         (("bundle", "setup_commands_sha256"), "0" * 64, "setup_commands_sha256"),
+        (("bundle", "dataset_mount_path"), "/kaggle/input/unrelated-bundle", "dataset_mount_path"),
     ),
 )
 def test_runtime_contamination_is_invalid(valid_pair, path, value, reason_fragment):

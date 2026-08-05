@@ -73,6 +73,11 @@ EXPECTED_NORMALIZED_SOURCE_MAP = {
     clone_id: source[:4]
     for clone_id, source in EXPECTED_VERSIONED_SOURCE_MAP.items()
 }
+EXPECTED_GENERATED_DATASET_SOURCES = [
+    "ahmedmobasher86/taaf-src-hybrid",
+    "driessmit1/arc3-vllm-h100-wheelhouse-v3",
+    "driessmit1/vrfai-qwen3-6-27b-fp8-hf-snapshot",
+]
 
 
 def test_dry_run_emits_classifiable_pair(tmp_path):
@@ -145,6 +150,71 @@ def _generated_run_source(notebook_path):
         if cell.get("cell_type") == "code"
         and "# Patch-closure rig run." in "".join(cell["source"])
     )
+
+
+def _generated_input_mapping_program(notebook_path):
+    notebook = json.loads(Path(notebook_path).read_text())
+    source = next(
+        "".join(cell["source"])
+        for cell in notebook["cells"]
+        if cell.get("cell_type") == "code"
+        and "DATASET_SOURCES =" in "".join(cell["source"])
+    )
+    tree = ast.parse(source)
+    selected = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "DATASET_SOURCES"
+            for target in node.targets
+        ):
+            selected.append(node)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "kaggle_input_paths"
+        ):
+            selected.append(node)
+        elif (
+            isinstance(node, ast.For)
+            and isinstance(node.target, ast.Tuple)
+            and [item.id for item in node.target.elts if isinstance(item, ast.Name)]
+            == ["i", "ref"]
+        ):
+            selected.append(node)
+            break
+    assert len(selected) == 3
+    return compile(
+        ast.fix_missing_locations(ast.Module(body=selected, type_ignores=[])),
+        "<generated-input-mapping>",
+        "exec",
+    )
+
+
+@pytest.mark.parametrize("arm", ("base", "candidate"))
+def test_generated_setup_executes_the_attached_frozen_bundle_mapping(tmp_path, arm):
+    notebook = build_arm(arm, output_root=tmp_path)
+    bundle_mount = tmp_path / "taaf-src-hybrid"
+    wheelhouse_mount = tmp_path / "arc3-vllm-h100-wheelhouse-v3"
+    model_mount = tmp_path / "vrfai-qwen3-6-27b-fp8-hf-snapshot"
+    mounts = {
+        EXPECTED_GENERATED_DATASET_SOURCES[1]: wheelhouse_mount,
+        EXPECTED_GENERATED_DATASET_SOURCES[2]: model_mount,
+    }
+    runtime = {
+        "BUNDLE_DIR": bundle_mount,
+        "_dataset_mount_candidates": lambda ref: [mounts.get(ref, tmp_path / "obsolete")],
+        "_first_existing": lambda candidates: candidates[0],
+    }
+
+    exec(_generated_input_mapping_program(notebook), runtime)
+
+    assert runtime["DATASET_SOURCES"] == EXPECTED_GENERATED_DATASET_SOURCES
+    assert runtime["kaggle_input_paths"] == {
+        "ahmedmobasher86/taaf-src-hybrid": str(bundle_mount),
+        "driessmit1/arc3-vllm-h100-wheelhouse-v3": str(wheelhouse_mount),
+        "driessmit1/vrfai-qwen3-6-27b-fp8-hf-snapshot": str(model_mount),
+    }
+    assert "jeroencottaar/taaf-kaggle-source-share" not in runtime["kaggle_input_paths"]
 
 
 def _source_map_program(run_source):
