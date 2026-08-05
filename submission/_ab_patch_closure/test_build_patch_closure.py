@@ -190,6 +190,100 @@ def _generated_input_mapping_program(notebook_path):
     )
 
 
+def _generated_status_programs(notebook_path):
+    notebook = json.loads(Path(notebook_path).read_text())
+    bootstrap = None
+    transitions = []
+    for cell in notebook["cells"]:
+        if cell.get("cell_type") != "code":
+            continue
+        source = "".join(cell["source"])
+        tree = ast.parse(source)
+        if any(
+            isinstance(node, ast.FunctionDef)
+            and node.name == "_patch_closure_write_status"
+            for node in tree.body
+        ):
+            bootstrap = compile(tree, "<generated-status-bootstrap>", "exec")
+            continue
+        for node in tree.body:
+            if not (
+                isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "_patch_closure_write_status"
+                and node.value.args
+                and isinstance(node.value.args[0], ast.Constant)
+            ):
+                continue
+            transitions.append(
+                (
+                    node.value.args[0].value,
+                    compile(
+                        ast.fix_missing_locations(
+                            ast.Module(body=[node], type_ignores=[])
+                        ),
+                        "<generated-status-transition>",
+                        "exec",
+                    ),
+                )
+            )
+    assert bootstrap is not None
+    return bootstrap, transitions
+
+
+@pytest.mark.parametrize("arm", ("base", "candidate"))
+def test_generated_guards_persist_every_pre_kernel_stage(tmp_path, arm):
+    notebook = build_arm(arm, output_root=tmp_path / "notebook")
+    bootstrap, transitions = _generated_status_programs(notebook)
+    working_dir = tmp_path / arm
+    working_dir.mkdir()
+    runtime = {"WORKING_DIR": working_dir}
+
+    exec(bootstrap, runtime)
+    result_path = working_dir / "patch_closure_result.json"
+    observed = [json.loads(result_path.read_text())["stage"]]
+    for _, program in transitions:
+        exec(program, runtime)
+        observed.append(json.loads(result_path.read_text())["stage"])
+
+    assert observed == [
+        "install_arc_runtime",
+        "resolve_inputs",
+        "prepare_bundle",
+        "serve_model",
+        "load_benchmark",
+        "apply_hook",
+        "run_kernel",
+    ]
+    early = json.loads(result_path.read_text())
+    assert early["completed"] is False
+    assert "behavior" not in early
+    assert "patch_diagnostics" not in early
+
+
+def test_generated_status_is_durable_before_an_injected_stage_failure(tmp_path):
+    notebook = build_arm("candidate", output_root=tmp_path / "notebook")
+    bootstrap, transitions = _generated_status_programs(notebook)
+    working_dir = tmp_path / "working"
+    working_dir.mkdir()
+    runtime = {"WORKING_DIR": working_dir}
+    exec(bootstrap, runtime)
+
+    def fail_after_write(stage):
+        raise RuntimeError(f"injected failure at {stage}")
+
+    runtime["_patch_closure_after_status_write"] = fail_after_write
+    stage, program = transitions[1]
+    with pytest.raises(RuntimeError, match=f"injected failure at {stage}"):
+        exec(program, runtime)
+
+    persisted = json.loads((working_dir / "patch_closure_result.json").read_text())
+    assert persisted["stage"] == "prepare_bundle"
+    assert persisted["completed"] is False
+    assert persisted["error"] is None
+
+
 @pytest.mark.parametrize("arm", ("base", "candidate"))
 def test_generated_setup_executes_the_attached_frozen_bundle_mapping(tmp_path, arm):
     notebook = build_arm(arm, output_root=tmp_path)
@@ -270,6 +364,65 @@ def _generated_statement_program(run_source, predicate, label):
         label,
         "exec",
     )
+
+
+def _generated_definitions_program(run_source, names, label):
+    tree = ast.parse(run_source)
+    selected = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name in names
+    ]
+    assert {node.name for node in selected} == set(names)
+    return compile(
+        ast.fix_missing_locations(ast.Module(body=selected, type_ignores=[])),
+        label,
+        "exec",
+    )
+
+
+def test_generated_partial_row_collection_is_idempotent_and_ordered(tmp_path):
+    notebook = build_arm("candidate", output_root=tmp_path)
+    run_source = _generated_run_source(notebook)
+    game_runs = [
+        SimpleNamespace(
+            game_id=clone_id,
+            history=[{"action": "ACTION1"}],
+            levels_completed=0,
+            number_of_levels=10,
+            actions_per_level=[],
+            state="gave_up",
+            final_wallclock_seconds=1.0,
+            final_generated_tokens=30,
+        )
+        for clone_id in ("k003", "k001", "k002", "k000")
+    ]
+    runtime = {
+        "_patch_closure_rows": [],
+        "_patch_closure_rig": SimpleNamespace(game_runs=game_runs),
+        "_patch_closure_sources": EXPECTED_NORMALIZED_SOURCE_MAP,
+        "_patch_closure_source_versions": EXPECTED_VERSIONED_SOURCE_MAP,
+    }
+    exec(
+        _generated_definitions_program(
+            run_source,
+            {"_patch_closure_row", "_patch_closure_collect_rows"},
+            "<generated-idempotent-row-collector>",
+        ),
+        runtime,
+    )
+
+    runtime["_patch_closure_collect_rows"]()
+    runtime["_patch_closure_collect_rows"]()
+
+    rows = runtime["_patch_closure_rows"]
+    assert [row["clone_id"] for row in rows] == ["k000", "k001", "k002", "k003"]
+    assert len({row["clone_id"] for row in rows}) == len(rows) == 4
+    assert {row["clone_id"]: row["source_game"] for row in rows} == {
+        clone_id: EXPECTED_NORMALIZED_SOURCE_MAP[clone_id]
+        for clone_id in ("k000", "k001", "k002", "k003")
+    }
 
 
 def test_generated_run_cell_normalizes_realistic_source_tags_and_preserves_versions(tmp_path):
@@ -405,6 +558,29 @@ def test_dry_run_uses_builder_contract_and_production_behavior_schema(tmp_path):
         for game in result["behavior"]["per_game"].values()
     )
     assert all(row["actions_total"] > 0 and row["gen_tokens"] > 0 for row in result["rows"])
+
+
+def test_dry_run_animation_evidence_respects_each_persisted_arm_pin(tmp_path):
+    base_path = tmp_path / "base"
+    candidate_path = tmp_path / "candidate"
+    dry_run_arm("base", base_path)
+    dry_run_arm("candidate", candidate_path)
+
+    base = json.loads((base_path / "patch_closure_result.json").read_text())
+    candidate = json.loads(
+        (candidate_path / "patch_closure_result.json").read_text()
+    )
+
+    assert base["arm_env"]["TAAF_ANIMATION"] == "0"
+    assert base["patch_diagnostics"]["animation"] == {
+        "captured_multi_frame_runs": 0,
+        "queried_runs": 0,
+    }
+    assert candidate["arm_env"]["TAAF_ANIMATION"] == "1"
+    assert candidate["patch_diagnostics"]["animation"] == {
+        "captured_multi_frame_runs": 1,
+        "queried_runs": 1,
+    }
 
 
 def test_built_notebooks_share_base_hash_and_differ_only_in_arm_env(tmp_path):

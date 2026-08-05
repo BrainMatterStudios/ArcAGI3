@@ -17,6 +17,7 @@ from typing import Any, Callable, Mapping, MutableMapping
 
 RUNTIME_SNAPSHOT_SCHEMA_VERSION = 1
 RUNTIME_CAPTURE_PHASES = (
+    "notebook_started",
     "run_cell_started",
     "identity_observed",
     "benchmark_configured",
@@ -547,6 +548,12 @@ def runtime_snapshot_invalid_reasons(
     if phase not in RUNTIME_CAPTURE_PHASES:
         reasons.append("runtime snapshot capture_phase is invalid")
         return reasons
+    if phase == "notebook_started":
+        unavailable = {"analyzer", "bundle", "model", "benchmark"} & set(value)
+        if unavailable:
+            reasons.append(
+                "runtime snapshot runtime evidence is unavailable at notebook_started"
+            )
     if "benchmark" in value and phase != "benchmark_configured":
         reasons.append("runtime snapshot benchmark is unavailable before benchmark_configured")
     if "bundle" in value and "analyzer" not in value:

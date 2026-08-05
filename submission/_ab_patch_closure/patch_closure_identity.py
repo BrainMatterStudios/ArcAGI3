@@ -18,6 +18,7 @@ PATCHES = REPO / "submission/_duck_patched/duck_patches.py"
 PROBE = REPO / "submission/_rig/behav_probe.py"
 DIAGNOSTICS = HERE / "patch_closure_diagnostics.py"
 RUNTIME = HERE / "patch_closure_runtime.py"
+STATUS = HERE / "patch_closure_status.py"
 BUILDER = HERE / "build_patch_closure.py"
 CONFIG = HERE / "patch_closure_config.py"
 IDENTITY = HERE / "patch_closure_identity.py"
@@ -32,6 +33,7 @@ TRACKED_INPUT_PATHS: dict[str, str] = {
     "probe": str(PROBE.relative_to(REPO)),
     "diagnostics": str(DIAGNOSTICS.relative_to(REPO)),
     "runtime": str(RUNTIME.relative_to(REPO)),
+    "status": str(STATUS.relative_to(REPO)),
     "config": str(CONFIG.relative_to(REPO)),
     "identity": str(IDENTITY.relative_to(REPO)),
     "classifier": str(CLASSIFIER.relative_to(REPO)),
@@ -48,7 +50,7 @@ BUNDLE_IDENTITY = {
     "dataset_source": "ahmedmobasher86/taaf-src-hybrid",
     "marker": "taaf-kaggle-bundle.json",
 }
-NOTEBOOK_CONTRACT_VERSION = 3
+NOTEBOOK_CONTRACT_VERSION = 4
 
 
 def resolve_commit(commit: str, *, repo: Path = REPO) -> str:
@@ -145,6 +147,7 @@ def expected_shared_identity(commit: str) -> dict[str, Any]:
                 "probe",
                 "diagnostics",
                 "runtime",
+                "status",
                 "config",
                 "identity",
                 "classifier",

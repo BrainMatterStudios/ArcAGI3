@@ -32,6 +32,7 @@ from patch_closure_identity import (
     PROBE,
     RUNTIME,
     SOURCE_BASE,
+    STATUS,
     load_pair_manifest,
     validate_pair_manifest,
 )
@@ -47,6 +48,10 @@ RIG_HOOK_MARKERS = (
 )
 RIG_RUN_MARKER = "# rig: competition-simulated run. Replaces duck-base's submission cell"
 RIG_DATASET_SOURCES_MARKER = "DATASET_SOURCES ="
+RIG_ENVIRONMENT_MARKER = 'WORKING_DIR = Path("/kaggle/working")'
+RIG_SOURCE_SETUP_MARKER = "def _source_path_entries(bundle_dir: Path)"
+RIG_SERVE_MARKER = "# Solver setup commands (wheels, vLLM server startup, ...)"
+RIG_LOAD_BENCHMARK_MARKER = "# Restore the deployment target and record the real submission state"
 OBSOLETE_BUNDLE_DATASET_SOURCE = "jeroencottaar/taaf-kaggle-source-share"
 GEOMETRY = {"clones": 28, "per_game_s": 7920, "concurrency": 28}
 RESULT_NAME = "patch_closure_result.json"
@@ -83,6 +88,44 @@ def _metadata(arm: str) -> dict[str, Any]:
         "kernel_sources": [],
         "model_sources": [],
     }
+
+
+def _generated_code_cell(source: str, cell_id: str) -> dict[str, Any]:
+    return {
+        "cell_type": "code",
+        "execution_count": None,
+        "id": cell_id,
+        "metadata": {},
+        "outputs": [],
+        "source": source.splitlines(keepends=True),
+    }
+
+
+def _status_bootstrap_cell(contract: Mapping[str, Any]) -> str:
+    return (
+        "# Patch-closure authenticated status bootstrap.\n"
+        f"{_inline_module(STATUS, strip_future=True).rstrip()}\n\n"
+        f"PATCH_CLOSURE_CONTRACT = {dict(contract)!r}\n"
+        "_patch_closure_result_path = (\n"
+        "    Path(WORKING_DIR) / PATCH_CLOSURE_CONTRACT['result_path']\n"
+        ")\n"
+        "_patch_closure_status = initial_status_artifact(\n"
+        "    PATCH_CLOSURE_CONTRACT, 'install_arc_runtime'\n"
+        ")\n\n"
+        "def _patch_closure_after_status_write(stage):\n"
+        "    return None\n\n"
+        "def _patch_closure_write_status(stage, **updates):\n"
+        "    _patch_closure_status.update(copy.deepcopy(updates))\n"
+        "    _patch_closure_status['stage'] = str(stage)\n"
+        "    atomic_write_status(_patch_closure_result_path, _patch_closure_status)\n"
+        "    _patch_closure_after_status_write(str(stage))\n"
+        "    return _patch_closure_status\n\n"
+        "_patch_closure_write_status('install_arc_runtime')\n"
+    )
+
+
+def _status_guard_cell(stage: str) -> str:
+    return f"_patch_closure_write_status({stage!r})\n"
 
 
 def _hook_cell(arm: str, contract: Mapping[str, Any]) -> str:
@@ -247,41 +290,160 @@ _patch_closure_error = None
 _patch_closure_rows = []
 _patch_closure_completed = False
 _patch_closure_server = None
+_patch_closure_rig = None
 _patch_closure_benchmark_exception = None
 _patch_closure_sources = {}
 _patch_closure_source_versions = {}
 _patch_closure_runtime_snapshot = new_runtime_snapshot()
 
 
-def _patch_closure_dump():
-    result = {
-        **PATCH_CLOSURE_CONTRACT,
-        "identity": dict(PATCH_CLOSURE_CONTRACT["identity"]),
+def _patch_closure_core_updates():
+    return {
+        "artifact_kind": "result" if _patch_closure_completed else "status",
+        "identity": copy.deepcopy(PATCH_CLOSURE_CONTRACT["identity"]),
         "source_game_versions": dict(_patch_closure_source_versions),
         "runtime_snapshot": copy.deepcopy(_patch_closure_runtime_snapshot),
         "rows": list(_patch_closure_rows),
-        "behavior": behav_report(),
-        "patch_diagnostics": collect_patch_diagnostics(
-            _patch_closure_rows,
-            _patch_closure_benchmark_exception,
-            _patch_closure_completed,
-        ),
-        "stage": _patch_closure_stage,
         "completed": _patch_closure_completed,
         "error": _patch_closure_error,
         "elapsed_s": round(time.time() - _patch_closure_started, 1),
     }
-    (Path(WORKING_DIR) / PATCH_CLOSURE_CONTRACT["result_path"]).write_text(
-        json.dumps(result, indent=2, sort_keys=True, default=str)
+
+
+def _patch_closure_transition(stage):
+    global _patch_closure_stage
+    _patch_closure_stage = str(stage)
+    return _patch_closure_write_status(
+        _patch_closure_stage, **_patch_closure_core_updates()
     )
 
 
+def _patch_closure_row(game_run):
+    clone_id = getattr(game_run, "game_id", None)
+    history = list(getattr(game_run, "history", []) or [])
+    return {
+        "clone_id": clone_id,
+        "source_game": _patch_closure_sources.get(clone_id),
+        "source_game_versioned": _patch_closure_source_versions.get(clone_id),
+        "levels_completed": getattr(game_run, "levels_completed", None),
+        "levels_total": getattr(game_run, "number_of_levels", None),
+        "actions_per_level": list(
+            getattr(game_run, "actions_per_level", []) or []
+        ),
+        "actions_total": len(history),
+        "state": str(getattr(game_run, "state", None)),
+        "wallclock_s": getattr(game_run, "final_wallclock_seconds", None),
+        "gen_tokens": getattr(game_run, "final_generated_tokens", None),
+    }
+
+
+def _patch_closure_collect_rows():
+    observed = {}
+    game_runs = getattr(_patch_closure_rig, "game_runs", None) or []
+    for game_run in game_runs:
+        row = _patch_closure_row(game_run)
+        clone_id = row.get("clone_id")
+        if clone_id is not None:
+            observed[str(clone_id)] = row
+    _patch_closure_rows[:] = [observed[clone_id] for clone_id in sorted(observed)]
+    return _patch_closure_rows
+
+
+def _patch_closure_enrich_failure():
+    observed = {}
+    try:
+        observed["behavior"] = behav_report()
+    except Exception as error:
+        print(f"[patch-closure] behavior unavailable after failure: {error}", flush=True)
+    try:
+        observed["patch_diagnostics"] = collect_patch_diagnostics(
+            _patch_closure_rows,
+            _patch_closure_benchmark_exception,
+            False,
+        )
+    except Exception as error:
+        print(f"[patch-closure] diagnostics unavailable after failure: {error}", flush=True)
+    if observed:
+        _patch_closure_write_status(
+            _patch_closure_stage,
+            **_patch_closure_core_updates(),
+            **observed,
+        )
+
+
+def _patch_closure_fail(exception):
+    global _patch_closure_benchmark_exception
+    global _patch_closure_completed
+    global _patch_closure_error
+    _patch_closure_completed = False
+    _patch_closure_benchmark_exception = (
+        f"{type(exception).__name__}: {exception}"
+    )
+    _patch_closure_error = "".join(
+        traceback.format_exception(type(exception), exception, exception.__traceback__)
+    )
+    if _patch_closure_rig is not None:
+        _patch_closure_collect_rows()
+    _patch_closure_write_status(
+        _patch_closure_stage, **_patch_closure_core_updates()
+    )
+    _patch_closure_enrich_failure()
+    print(
+        f"[patch-closure] FAILED at {_patch_closure_stage}:\\n{_patch_closure_error}",
+        flush=True,
+    )
+    return False
+
+
+def _patch_closure_complete():
+    global _patch_closure_completed
+    global _patch_closure_stage
+    expected_clones = {f"k{index:03d}" for index in range(RIG_GAMES)}
+    if {row["clone_id"] for row in _patch_closure_rows} != expected_clones:
+        raise RuntimeError("run did not return exactly k000 through k027")
+    if any(row["state"] not in TERMINAL_RUN_STATES for row in _patch_closure_rows):
+        raise RuntimeError("run did not return terminal evidence for every clone")
+    behav_assert()
+    behavior = behav_report()
+    diagnostics = collect_patch_diagnostics(
+        _patch_closure_rows,
+        None,
+        True,
+    )
+    _patch_closure_completed = True
+    _patch_closure_stage = "completed"
+    _patch_closure_write_status(
+        "completed",
+        **_patch_closure_core_updates(),
+        behavior=behavior,
+        patch_diagnostics=diagnostics,
+    )
+    return True
+
+
+async def _patch_closure_run_to_artifact():
+    try:
+        _patch_closure_transition("run_benchmark")
+        await _patch_closure_rig.run(
+            soft_end_time=None,
+            runtime_environment=target,
+            minimal_diagnostics=False,
+        )
+        _patch_closure_transition("collect")
+        _patch_closure_collect_rows()
+        return _patch_closure_complete()
+    except Exception as exception:
+        return _patch_closure_fail(exception)
+
+
+_patch_closure_transition("run_preamble")
+
+
 try:
-    _patch_closure_stage = "preamble"
     print((BUNDLE_DIR / "preamble.txt").read_text())
     os.environ.setdefault("RECORDINGS_DIR", str(Path(WORKING_DIR) / "server_recording"))
 
-    _patch_closure_stage = "config_snapshot"
+    _patch_closure_transition("runtime_identity")
     from inference.agent import tool_agent as _patch_closure_agent
     _patch_closure_config = {
         "temperature": float(_patch_closure_agent._LOCAL_ANALYZER_TEMPERATURE),
@@ -295,7 +457,6 @@ try:
         "n_repeats": RIG_REPEATS,
     }
 
-    _patch_closure_stage = "official_ids"
     import arc_agi
     import taaf.benchmark
     import taaf.competition_arcade as _patch_closure_arcade
@@ -335,7 +496,7 @@ try:
             f"expected 25 official environments, got {len(_patch_closure_official)}"
         )
 
-    _patch_closure_stage = "start_arcade_server"
+    _patch_closure_transition("start_arcade_server")
     _patch_closure_server = _patch_closure_arcade.CompetitionArcadeServer(
         game_ids=tuple(_patch_closure_official),
         total_runs=RIG_GAMES,
@@ -348,7 +509,7 @@ try:
         _patch_closure_server._arcade.available_environments
     )
 
-    _patch_closure_stage = "build_benchmark"
+    _patch_closure_transition("build_benchmark")
     _patch_closure_games = [
         taaf.game_api.GameAPI(env_name=clone, arcade_spec=_patch_closure_server.arcade_spec)
         for clone in _patch_closure_clones
@@ -369,52 +530,10 @@ try:
         per_game_budget_s=RIG_BUDGET,
     )
 
-    _patch_closure_stage = "run"
-    await _patch_closure_rig.run(
-        soft_end_time=None,
-        runtime_environment=target,
-        minimal_diagnostics=False,
-    )
-
-    _patch_closure_stage = "collect"
-    for _patch_closure_game_run in (_patch_closure_rig.game_runs or []):
-        _patch_closure_clone = getattr(_patch_closure_game_run, "game_id", None)
-        _patch_closure_history = list(getattr(_patch_closure_game_run, "history", []) or [])
-        _patch_closure_rows.append(
-            {
-                "clone_id": _patch_closure_clone,
-                "source_game": _patch_closure_sources.get(_patch_closure_clone),
-                "source_game_versioned": _patch_closure_source_versions.get(
-                    _patch_closure_clone
-                ),
-                "levels_completed": getattr(_patch_closure_game_run, "levels_completed", None),
-                "levels_total": getattr(_patch_closure_game_run, "number_of_levels", None),
-                "actions_per_level": list(
-                    getattr(_patch_closure_game_run, "actions_per_level", []) or []
-                ),
-                "actions_total": len(_patch_closure_history),
-                "state": str(getattr(_patch_closure_game_run, "state", None)),
-                "wallclock_s": getattr(_patch_closure_game_run, "final_wallclock_seconds", None),
-                "gen_tokens": getattr(_patch_closure_game_run, "final_generated_tokens", None),
-            }
-        )
-    _patch_closure_expected_clones = {f"k{index:03d}" for index in range(RIG_GAMES)}
-    if {row["clone_id"] for row in _patch_closure_rows} != _patch_closure_expected_clones:
-        raise RuntimeError("run did not return exactly k000 through k027")
-    if any(row["state"] not in TERMINAL_RUN_STATES for row in _patch_closure_rows):
-        raise RuntimeError("run did not return terminal evidence for every clone")
-    behav_assert()
-    _patch_closure_completed = True
-    _patch_closure_stage = "completed"
+    await _patch_closure_run_to_artifact()
 except Exception as _patch_closure_exception:
-    _patch_closure_benchmark_exception = (
-        f"{type(_patch_closure_exception).__name__}: {_patch_closure_exception}"
-    )
-    _patch_closure_error = traceback.format_exc()
-    _patch_closure_stage = "failed"
-    print(f"[patch-closure] FAILED at {_patch_closure_stage}:\\n{_patch_closure_error}", flush=True)
+    _patch_closure_fail(_patch_closure_exception)
 finally:
-    _patch_closure_dump()
     if _patch_closure_server is not None:
         try:
             _patch_closure_server.stop()
@@ -516,12 +635,22 @@ def build_arm(
     pair = load_pair_manifest() if pair_manifest is None else validate_pair_manifest(pair_manifest)
     contract = _contract(arm, source_hash, patch_hash, pair)
     notebook = json.loads(SOURCE_BASE.read_text())
-    seen = {"datasets": False, "hook": False, "run": False}
+    seen = {
+        "datasets": False,
+        "environment": False,
+        "source_setup": False,
+        "serve": False,
+        "load_benchmark": False,
+        "hook": False,
+        "run": False,
+    }
     cells = []
     for cell in notebook["cells"]:
         source = "".join(cell.get("source", []))
         if cell.get("cell_type") == "code":
+            guard_stage = None
             if RIG_DATASET_SOURCES_MARKER in source:
+                guard_stage = "resolve_inputs"
                 if source.count(OBSOLETE_BUNDLE_DATASET_SOURCE) != 1:
                     raise RuntimeError(
                         "rig dataset setup lost the one reviewed obsolete bundle source"
@@ -531,26 +660,56 @@ def build_arm(
                     BUNDLE_DATASET_SOURCE,
                 )
                 seen["datasets"] = True
+            if RIG_SOURCE_SETUP_MARKER in source:
+                guard_stage = "prepare_bundle"
+                if source.count(RIG_SERVE_MARKER) != 1:
+                    raise RuntimeError("rig source setup lost the reviewed serve anchor")
+                source = source.replace(
+                    RIG_SERVE_MARKER,
+                    "_patch_closure_write_status('serve_model')\n\n"
+                    + RIG_SERVE_MARKER,
+                )
+                seen["source_setup"] = True
+                seen["serve"] = True
+            if RIG_LOAD_BENCHMARK_MARKER in source:
+                guard_stage = "load_benchmark"
+                seen["load_benchmark"] = True
             if all(marker in source for marker in RIG_HOOK_MARKERS):
+                guard_stage = "apply_hook"
                 source = _hook_cell(arm, contract)
                 seen["hook"] = True
             elif RIG_RUN_MARKER in source:
+                guard_stage = "run_kernel"
                 source = _run_cell(contract)
                 seen["run"] = True
+            if guard_stage is not None:
+                cells.append(
+                    _generated_code_cell(
+                        _status_guard_cell(guard_stage),
+                        f"patch-closure-status-{guard_stage.replace('_', '-')}",
+                    )
+                )
         emitted = dict(cell)
         emitted["source"] = source.splitlines(keepends=True)
         if emitted.get("cell_type") == "code":
             emitted["execution_count"] = None
             emitted["outputs"] = []
+        lost = set(cell) - set(emitted)
+        if lost:
+            raise RuntimeError(f"source cell lost keys {sorted(lost)}")
         cells.append(emitted)
+        if cell.get("cell_type") == "code" and RIG_ENVIRONMENT_MARKER in source:
+            cells.append(
+                _generated_code_cell(
+                    _status_bootstrap_cell(contract),
+                    "patch-closure-status-bootstrap",
+                )
+            )
+            seen["environment"] = True
 
     missing = [name for name, found in seen.items() if not found]
     if missing:
         raise RuntimeError(f"rig source notebook lost required anchors: {missing}")
-    for index, (before, after) in enumerate(zip(notebook["cells"], cells)):
-        lost = set(before) - set(after)
-        if lost:
-            raise RuntimeError(f"cell {index} lost keys {sorted(lost)}")
     notebook["cells"] = cells
     _compile_notebook(notebook, f"patch-closure-{arm}")
 

@@ -444,7 +444,13 @@ def classify_result(
     captured = _diagnostic(candidate, "animation", "captured_multi_frame_runs")
     queried = _diagnostic(candidate, "animation", "queried_runs")
     animation_query_rate = queried / captured if captured else 0.0
-    grinder_age_engagements = _diagnostic(candidate, "graph", "grinder_age_triggers")
+    vetoes_issued = _diagnostic(candidate, "graph", "vetoes_issued")
+    vetoes_capped = _diagnostic(candidate, "graph", "vetoes_capped")
+    grinder_engagements = _diagnostic(candidate, "graph", "grinder_engagements")
+    grinder_age_triggers = _diagnostic(candidate, "graph", "grinder_age_triggers")
+    grinder_actions = _diagnostic(candidate, "graph", "grinder_actions")
+    grinder_unlocks = _diagnostic(candidate, "graph", "levels_unlocked_by_grinder")
+    grinder_narrations = _diagnostic(candidate, "graph", "narrations_injected")
     scorecard_safety = candidate["patch_diagnostics"]["scorecard"]
 
     first_unlock_pass = len(first_unlocks) >= THRESHOLDS.first_unlocks_required
@@ -454,7 +460,7 @@ def classify_result(
         for regression in protected_regressions.values()
     )
     animation_pass = captured > 0 and animation_query_rate >= THRESHOLDS.animation_query_rate_required
-    grinder_pass = grinder_age_engagements >= THRESHOLDS.grinder_age_engagements_required
+    grinder_pass = grinder_age_triggers >= THRESHOLDS.grinder_age_engagements_required
     scorecard_safety_pass = scorecard_safety["safe"] is True
     performance_pass = first_unlock_pass or levels_pass
     state = "GO" if (
@@ -470,7 +476,7 @@ def classify_result(
         "levels": levels_pass,
         "protected_regressions": protected_pass,
         "animation": animation_pass or levels_pass,
-        "grinder_age_engagement": grinder_pass,
+        "grinder_age_trigger": grinder_pass,
         "scorecard_safety": scorecard_safety_pass,
     }
     reasons = [name for name, passed in criteria.items() if not passed]
@@ -486,7 +492,19 @@ def classify_result(
                 "queried_runs": queried,
                 "query_rate": animation_query_rate,
             },
-            "grinder_age_engagements": grinder_age_engagements,
+            "graph": {
+                "veto": {
+                    "issued": vetoes_issued,
+                    "capped": vetoes_capped,
+                },
+                "grinder": {
+                    "engagements": grinder_engagements,
+                    "age_triggers": grinder_age_triggers,
+                    "actions": grinder_actions,
+                    "levels_unlocked": grinder_unlocks,
+                    "narrations": grinder_narrations,
+                },
+            },
             "scorecard_safety": scorecard_safety,
         },
         "criteria": criteria,

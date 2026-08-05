@@ -141,18 +141,19 @@ def _scorecard_evidence(rows: list[dict[str, Any]], stall_seconds: int) -> dict[
     )
 
 
-def _animation_evidence() -> dict[str, int]:
-    """Capture and query one multi-frame animation through the real observer."""
+def _animation_evidence(enabled: bool) -> dict[str, int]:
+    """Exercise animation capture only for an arm whose treatment enables it."""
     observer = AnimationQueryObserver()
-    frames = [{"grid": [[0]]}, {"grid": [[1]]}]
-    observer.record_capture("k000", frames)
-    observer.observe_sandbox(
-        "k000",
-        "result = len(last_animation)",
-        {"last_animation": frames},
-        frames,
-        frames,
-    )
+    if enabled:
+        frames = [{"grid": [[0]]}, {"grid": [[1]]}]
+        observer.record_capture("k000", frames)
+        observer.observe_sandbox(
+            "k000",
+            "result = len(last_animation)",
+            {"last_animation": frames},
+            frames,
+            frames,
+        )
     return observer.snapshot()
 
 
@@ -162,14 +163,26 @@ def dry_run_arm(arm: str, output_dir: Path) -> dict[str, Any]:
     rows = _rows(int(contract["geometry"]["clones"]))
     result = {
         **contract,
+        "artifact_kind": "result",
+        "status_schema_version": 1,
         "identity": dict(contract["identity"]),
         "source_game_versions": dict(EXPECTED_CLONE_VERSIONED_SOURCE_MAP),
         "runtime_snapshot": synthetic_runtime_snapshot(arm),
         "rows": rows,
         "behavior": _behavior(rows),
         "patch_diagnostics": {
-            "animation": _animation_evidence(),
-            "graph": {"grinder_age_triggers": int(arm == "candidate")},
+            "animation": _animation_evidence(
+                contract["arm_env"]["TAAF_ANIMATION"] == "1"
+            ),
+            "graph": {
+                "vetoes_issued": 0,
+                "vetoes_capped": 0,
+                "grinder_engagements": int(arm == "candidate"),
+                "grinder_age_triggers": int(arm == "candidate"),
+                "grinder_actions": 0,
+                "levels_unlocked_by_grinder": 0,
+                "narrations_injected": 0,
+            },
             "scorecard": _scorecard_evidence(
                 rows, int(contract["arm_env"]["TAAF_WATCHDOG_STALL_S"])
             ),

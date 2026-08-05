@@ -296,6 +296,34 @@ def test_go_on_two_new_target_unlocks_from_complete_clone_evidence(valid_pair):
     assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "GO"
 
 
+def test_verdict_separates_veto_and_grinder_diagnostics(valid_pair):
+    valid_pair.candidate["patch_diagnostics"]["graph"] = {
+        "vetoes_issued": 2,
+        "vetoes_capped": 3,
+        "grinder_engagements": 5,
+        "grinder_age_triggers": 7,
+        "grinder_actions": 11,
+        "levels_unlocked_by_grinder": 13,
+        "narrations_injected": 17,
+    }
+
+    verdict = classify_result(valid_pair.base, valid_pair.candidate)
+
+    assert verdict["metrics"]["graph"] == {
+        "veto": {"issued": 2, "capped": 3},
+        "grinder": {
+            "engagements": 5,
+            "age_triggers": 7,
+            "actions": 11,
+            "levels_unlocked": 13,
+            "narrations": 17,
+        },
+    }
+    assert verdict["criteria"]["grinder_age_trigger"] is True
+    assert "grinder_age_engagement" not in verdict["criteria"]
+    assert "grinder_age_engagements" not in verdict["metrics"]
+
+
 def test_contradictory_aggregate_cannot_override_complete_raw_rows(valid_pair):
     valid_pair.candidate["rows_by_source"] = {
         "dc22": {"levels": 1},
@@ -686,6 +714,34 @@ def test_authenticated_early_runtime_snapshot_can_classify_as_infrastructure(val
         "capture_phase": "run_cell_started",
     }
 
+    assert classify_result(valid_pair.base, failed)["state"] == "INFRA_FAILURE"
+
+
+def test_authenticated_notebook_status_classifies_without_fabricated_evidence(valid_pair):
+    from patch_closure_status import initial_status_artifact
+
+    contract_fields = (
+        "schema_version",
+        "hypothesis",
+        "arm",
+        "arm_hypothesis",
+        "pair_id",
+        "execution_order",
+        "arm_position",
+        "arm_env",
+        "source_base_sha256",
+        "patch_sha256",
+        "geometry",
+        "identity",
+    )
+    contract = {
+        field: copy.deepcopy(valid_pair.candidate[field]) for field in contract_fields
+    }
+    contract["result_path"] = "patch_closure_result.json"
+    failed = initial_status_artifact(contract, "prepare_bundle")
+
+    assert "behavior" not in failed
+    assert "patch_diagnostics" not in failed
     assert classify_result(valid_pair.base, failed)["state"] == "INFRA_FAILURE"
 
 

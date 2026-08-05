@@ -450,6 +450,20 @@ def test_phase_validation_accepts_only_truthful_partial_evidence():
     )
 
 
+def test_notebook_started_phase_is_truthful_only_without_runtime_evidence():
+    snapshot = {"schema_version": 1, "capture_phase": "notebook_started"}
+
+    assert runtime_snapshot_invalid_reasons(snapshot, require_complete=False) == []
+    assert any(
+        "benchmark_configured" in reason
+        for reason in runtime_snapshot_invalid_reasons(snapshot, require_complete=True)
+    )
+
+    snapshot["analyzer"] = {"context_window": 32768}
+    reasons = runtime_snapshot_invalid_reasons(snapshot, require_complete=False)
+    assert any("unavailable at notebook_started" in reason for reason in reasons)
+
+
 def test_stable_identity_normalizes_mounts_process_paths_and_api_timestamps(tmp_path):
     left_tree = _write_runtime_tree(tmp_path, "left")
     right_tree = _write_runtime_tree(tmp_path, "right")
