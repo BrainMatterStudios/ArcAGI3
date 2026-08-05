@@ -148,12 +148,18 @@ Reuse the path/cmdline/logprob checks from `submission/_serve_verify_k3/serving_
     "models_response": models_json,
     "server_cmdline": cmdline,
     "temperature_zero_fingerprint": fingerprint,
-    "completion_tokens": completion_tokens,
-    "elapsed_s": elapsed,
-    "tokens_per_second": completion_tokens / elapsed,
+    "serve_startup_elapsed_s": startup_elapsed,
+    "throughput_probe": {"requested_max_tokens": 400, "completion_tokens": actual_completion_tokens,
+                         "elapsed_s": elapsed, "tokens_per_second": actual_completion_tokens / elapsed},
     "cpu_offload": detect_cpu_offload(server_log),
 }
 ```
+
+`collect_static_identity` persists the raw `config.json` SHA-256 and raw config,
+plus the selected observed `model_type`, `architectures`, and quantization keys;
+`_name_or_path` is recorded only when present. The result carries a stage
+(`identity_observed`, `serve_observed`, or `complete`) so partial infrastructure
+artifacts can be authenticated without inventing unavailable observations.
 
 - [ ] **Step 4: Test with a local fake OpenAI server**
 
@@ -300,6 +306,9 @@ Start AgentWorld with dynamic FP8 only if its config is not already quantized:
 serve_args = ["--quantization", "fp8"] if not config.get("quantization_config") else []
 ```
 
+Its vLLM command must also include `--language-model-only`; static notebook
+tests assert both this flag and the conditional dynamic-FP8 rule.
+
 The serve log must prove that no CPU offload occurred. A failure to fit is `INFRA_FAILURE`, not a behavioral `NO_GO`.
 
 - [ ] **Step 4: Build and statically validate both notebooks**
@@ -334,7 +343,12 @@ Co-Authored-By: Codex <noreply@openai.com>"
 
 **Interfaces:**
 - Consumes: `docs/test-artifacts-2026-08-02/ab_wmr_result.json`, `ab_round2_result.json`, `ab_round3_result.json`, and any matching trace rows under `scratchpad/rl_gate/episodes`.
-- Produces: source-attributed baseline medians for `ft09` and `su15`, plus a CLI accepting one or two candidate result files.
+- Produces: the exact `BASELINE_CONTRACT` envelope used by `classify_candidate`,
+  plus a CLI accepting one or two candidate result files. The artifact records
+  dense-27B raw config SHA/selected observed fields, authenticated v7 pins,
+  exact ordered panel rows, zero-valued target provenance, and for each control
+  `n >= 2`, raw values, deterministic median, and plural source files
+  (`path`, SHA-256, qualifying `dense27b/v7` identity).
 
 - [ ] **Step 1: Write failing provenance tests**
 
@@ -358,7 +372,7 @@ Expected: FAIL because the reconstructor is absent.
 
 - [ ] **Step 3: Implement source-attributed reconstruction**
 
-Use only rows whose model identity is the dense Qwen3.6-27B base and whose patch pins match v7. Store median levels, sample count, every raw value and source file SHA-256. Abort rather than mixing adapter or 30B-coder rows.
+Use only rows whose model identity is the dense Qwen3.6-27B base and whose patch pins match v7. Store the raw config SHA and actually present selected config fields, authenticated v7 patch/config identity, target-zero provenance, and control raw values/source-file hashes. Abort rather than mixing adapter or 30B-coder rows.
 
 - [ ] **Step 4: Generate and inspect the baseline artifact**
 

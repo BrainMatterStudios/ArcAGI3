@@ -69,3 +69,15 @@ Reviewer fix commit: `e9733a76fc2dd0f6fd29b235caa35b26577691c1`.
 - `BASELINE_CONTRACT` defines the future dense-27B Task 5 envelope: exact
   model/config pins, target zeros, and source-attributed control samples whose
   hashes, counts, and medians must match the baseline rows.
+
+## Fix round 2 — composable staged schema
+
+- Replaced duplicate throughput fields with `serve_startup_elapsed_s` and one
+  rate-checked `throughput_probe`; the probe allows a positive completion up to
+  its requested 400-token cap and is the sole selection throughput metric.
+- Added staged partial-result validation: stable observed `/models` and vLLM
+  argv proofs are checked before infrastructure classification at
+  `serve_observed`; completed results require the full fingerprint/probe.
+- Static and baseline identity now retain raw config alongside selected actual
+  fields, without fabricating `_name_or_path`; baseline provenance is unified
+  with the future Task 5 plural-source `dense27b/v7` contract.

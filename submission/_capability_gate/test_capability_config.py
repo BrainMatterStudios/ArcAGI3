@@ -42,6 +42,11 @@ def _as_agentworld(result: dict) -> None:
         "architectures": list(spec.architectures),
         "quantization_config": None,
     }
+    result["identity"]["raw_config"] = {
+        "model_type": spec.model_type,
+        "architectures": list(spec.architectures),
+        "quantization_config": None,
+    }
     result["serve"]["models_response"] = {"data": [{"id": spec.served_name}]}
     result["serve"]["temperature_zero_fingerprint"]["model"] = spec.served_name
     result["serve"]["server_cmdline"][4] = result["identity"]["realpath"]
@@ -52,6 +57,7 @@ def _as_agentworld(result: dict) -> None:
 @pytest.fixture
 def baseline() -> dict:
     return {
+        "stage": "complete",
         "schema_version": BASELINE_CONTRACT["schema_version"],
         "identity": {
             **BASELINE_CONTRACT["identity"],
@@ -71,20 +77,19 @@ def baseline() -> dict:
         "provenance": {
             "controls": {
                 "ft09": {
-                    "source_artifact": "dense27b/ft09-traces.jsonl",
-                    "source_sha256": "b" * 64,
+                    "source_files": [{"path": "dense27b/ft09-traces.jsonl", "sha256": "b" * 64, "identity": "dense27b/v7"}],
                     "raw_values": [2, 3, 3, 4],
-                    "sample_count": 4,
+                    "n": 4,
                     "median": 3,
                 },
                 "su15": {
-                    "source_artifact": "dense27b/su15-traces.jsonl",
-                    "source_sha256": "c" * 64,
+                    "source_files": [{"path": "dense27b/su15-traces.jsonl", "sha256": "c" * 64, "identity": "dense27b/v7"}],
                     "raw_values": [1, 2, 2, 3],
-                    "sample_count": 4,
+                    "n": 4,
                     "median": 2,
                 },
             }
+            ,"targets": {game: {"source_files": [{"path": f"dense27b/{game}-traces.jsonl", "sha256": "f" * 64, "identity": "dense27b/v7"}]} for game in ("dc22", "m0r0", "sk48", "tr87")}
         },
     }
 
@@ -93,6 +98,7 @@ def baseline() -> dict:
 def valid_result() -> dict:
     spec = CANDIDATES["qwen36"]
     return {
+        "stage": "complete",
         "candidate": spec.key,
         "identity": {
             "candidate_key": spec.key,
@@ -104,6 +110,11 @@ def valid_result() -> dict:
             "config_sha256": "d" * 64,
             "config": {
                 "_name_or_path": spec.model_name,
+                "model_type": spec.model_type,
+                "architectures": list(spec.architectures),
+                "quantization_config": dict(spec.config_quantization) if spec.config_quantization else None,
+            },
+            "raw_config": {
                 "model_type": spec.model_type,
                 "architectures": list(spec.architectures),
                 "quantization_config": dict(spec.config_quantization) if spec.config_quantization else None,
@@ -120,7 +131,7 @@ def valid_result() -> dict:
         },
         "serve": {
             "healthy": True,
-            "elapsed_s": 3599.9,
+            "serve_startup_elapsed_s": 3599.9,
             "cpu_offload": False,
             "server_crashed": False,
             "tokens_per_second": 12.5,
@@ -148,6 +159,7 @@ def valid_result() -> dict:
                 "logprobs": [-0.1, -0.2],
             },
             "throughput_probe": {
+                "requested_max_tokens": 400,
                 "completion_tokens": 400,
                 "elapsed_s": 32.0,
                 "tokens_per_second": 12.5,
@@ -183,7 +195,7 @@ def test_canonical_panel_classifies_a_boundary_go(valid_result, baseline):
 
 
 def test_exact_budget_and_protocol_boundaries_pass(valid_result, baseline):
-    valid_result["serve"]["elapsed_s"] = 3600
+    valid_result["serve"]["serve_startup_elapsed_s"] = 3600
     for row in valid_result["rows"]:
         row["wallclock_s"] = 283
 
@@ -196,7 +208,7 @@ def test_exact_budget_and_protocol_boundaries_pass(valid_result, baseline):
         (lambda result: result["protocol"].update(successful_tool_executions=18), "protocol_success"),
         (lambda result: result["rows"][0].update(levels_completed=0), "target_unlocks"),
         (lambda result: result["rows"][0].update(wallclock_s=283.0001), "game_budget"),
-        (lambda result: result["serve"].update(elapsed_s=3600.0001), "serve_timeout"),
+        (lambda result: result["serve"].update(serve_startup_elapsed_s=3600.0001), "serve_timeout"),
     ],
 )
 def test_valid_threshold_misses_are_no_go(valid_result, baseline, mutate, expected_reason):
@@ -268,7 +280,7 @@ def test_offload_or_server_crash_is_infrastructure_failure(valid_result, baselin
         lambda result: result["rows"][0].update(timed_out="no"),
         lambda result: result["protocol"].update(assistant_turns="twenty"),
         lambda result: result["serve"].update(healthy="yes"),
-        lambda result: result["serve"].update(tokens_per_second=0),
+        lambda result: result["serve"]["throughput_probe"].update(tokens_per_second=0),
     ],
 )
 def test_malformed_values_or_incomplete_panel_rows_are_invalid(valid_result, baseline, mutate):
@@ -429,8 +441,8 @@ def test_protocol_counters_must_be_internally_consistent(valid_result, baseline)
         lambda base: base["rows"][0].update(levels_completed=1),
         lambda base: base["rows"].reverse(),
         lambda base: base["provenance"]["controls"]["ft09"].update(median=99),
-        lambda base: base["provenance"]["controls"]["su15"].update(source_sha256="bad"),
-        lambda base: base["provenance"]["controls"]["ft09"].update(sample_count=3),
+        lambda base: base["provenance"]["controls"]["su15"]["source_files"][0].update(sha256="bad"),
+        lambda base: base["provenance"]["controls"]["ft09"].update(n=3),
         lambda base: base["identity"]["config"].update(model_type="other"),
     ],
 )
@@ -478,3 +490,24 @@ def test_select_candidate_rejects_duplicate_embedded_candidates_and_never_raises
 
     assert classify_candidate(malformed, baseline)["state"] == "INVALID"
     assert select_candidate({"qwen36": malformed}, baseline)["state"] == "INVALID"
+
+
+def test_canonical_throughput_probe_allows_short_positive_completion_and_drives_ranking(valid_result, baseline):
+    valid_result["serve"].pop("tokens_per_second")
+    valid_result["serve"]["throughput_probe"].update(completion_tokens=397, elapsed_s=31.76, tokens_per_second=12.5)
+
+    assert classify_candidate(valid_result, baseline)["state"] == "GO"
+
+
+def test_stage_validates_stable_observed_proofs_before_infrastructure(valid_result, baseline):
+    valid_result["stage"] = "serve_observed"
+    valid_result["serve"]["cpu_offload"] = True
+    valid_result["serve"]["models_response"] = {"data": [{"id": "wrong"}]}
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+def test_row_crash_flag_must_be_boolean_when_present(valid_result, baseline):
+    valid_result["rows"][0]["server_crashed"] = "yes"
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"

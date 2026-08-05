@@ -25,6 +25,7 @@ TARGETS = ("dc22", "m0r0", "sk48", "tr87")
 CONTROLS = ("ft09", "su15")
 PANEL = TARGETS + CONTROLS
 TERMINAL_ROW_STATES = frozenset({"won", "gave_up", "cancelled", "crashed"})
+RESULT_STAGES = frozenset({"identity_observed", "serve_observed", "complete"})
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,9 @@ BASELINE_CONTRACT = MappingProxyType(
                             {"method": "compressed-tensors", "format": "float-quantized"}
                         ),
                     }
+                ),
+                "raw_config": MappingProxyType(
+                    {"model_type": "qwen3_5", "architectures": ("Qwen3_5ForConditionalGeneration",), "quantization_config": MappingProxyType({"method": "compressed-tensors", "format": "float-quantized"})}
                 ),
             }
         ),
@@ -180,17 +184,21 @@ def _identity_matches(identity: Any, spec: CandidateSpec) -> bool:
     if not _is_hash(identity.get("weight_index_sha256")) or not _is_hash(identity.get("config_sha256")):
         return False
     config = identity.get("config")
-    if not isinstance(config, Mapping):
+    raw_config = identity.get("raw_config")
+    raw_config = identity.get("raw_config")
+    if not isinstance(config, Mapping) or not isinstance(raw_config, Mapping):
         return False
     expected_quantization = dict(spec.config_quantization) if spec.config_quantization else None
     architectures = config.get("architectures")
+    selected_fields = ("model_type", "architectures", "quantization_config")
     return (
-        config.get("_name_or_path") == spec.model_name
+        ("_name_or_path" not in config or config.get("_name_or_path") == spec.model_name)
         and config.get("model_type") == spec.model_type
         and isinstance(architectures, Sequence)
         and not isinstance(architectures, (str, bytes))
         and tuple(architectures) == spec.architectures
         and config.get("quantization_config") == expected_quantization
+        and all(raw_config.get(field) == config.get(field) for field in selected_fields)
     )
 
 
@@ -209,6 +217,8 @@ def _row_levels(rows: Any, *, require_runtime: bool) -> tuple[dict[str, int], li
             if row.get("state") not in TERMINAL_ROW_STATES or row.get("timed_out") is not False:
                 return None
             if not _is_number(row.get("wallclock_s")):
+                return None
+            if "server_crashed" in row and not isinstance(row["server_crashed"], bool):
                 return None
         levels[game] = value
         normalized.append(row)
@@ -308,15 +318,29 @@ def _serve_proofs_match(serve: Mapping[str, Any], identity: Mapping[str, Any], s
         return False
 
     probe = serve.get("throughput_probe")
-    if not isinstance(probe, Mapping) or probe.get("completion_tokens") != 400:
+    if not isinstance(probe, Mapping) or probe.get("requested_max_tokens") != 400:
+        return False
+    completion_tokens = probe.get("completion_tokens")
+    if not _is_integer(completion_tokens) or not 0 < completion_tokens <= 400:
         return False
     elapsed, rate = probe.get("elapsed_s"), probe.get("tokens_per_second")
     if not _is_number(elapsed, positive=True) or not _is_number(rate, positive=True):
         return False
-    expected_rate = 400 / float(elapsed)
+    expected_rate = completion_tokens / float(elapsed)
     if abs(float(rate) - expected_rate) > 1e-9 * max(1.0, expected_rate):
         return False
     return True
+
+
+def _stable_serve_proofs_match(serve: Mapping[str, Any], identity: Mapping[str, Any], spec: CandidateSpec) -> bool:
+    models = serve.get("models_response")
+    if not isinstance(models, Mapping) or not isinstance(models.get("data"), Sequence) or len(models["data"]) != 1:
+        return False
+    if not isinstance(models["data"][0], Mapping) or models["data"][0].get("id") != spec.served_name:
+        return False
+    flags = _cmdline_flags(serve.get("server_cmdline"))
+    required = {"--model": identity["realpath"], "--served-model-name": spec.served_name, "--host": "127.0.0.1", "--port": "1234", "--max-model-len": str(CONTEXT_WINDOW), "--tensor-parallel-size": "1"}
+    return flags is not None and all(flags.get(key) == value for key, value in required.items())
 
 
 def _infra_reason(result: Mapping[str, Any], serve: Mapping[str, Any]) -> str | None | bool:
@@ -343,12 +367,15 @@ def _baseline_levels(baseline: Any) -> dict[str, int] | None:
     if not isinstance(identity, Mapping) or any(identity.get(key) != value for key, value in expected_identity.items() if key != "config"):
         return None
     config = identity.get("config")
+    raw_config = identity.get("raw_config")
     expected_config = expected_identity["config"]
-    if not isinstance(config, Mapping) or config.get("_name_or_path") != expected_config["_name_or_path"]:
+    if not isinstance(config, Mapping) or not isinstance(raw_config, Mapping) or config.get("_name_or_path") != expected_config["_name_or_path"]:
         return None
     if config.get("model_type") != expected_config["model_type"] or tuple(config.get("architectures", ())) != expected_config["architectures"]:
         return None
     if config.get("quantization_config") != dict(expected_config["quantization_config"]):
+        return None
+    if raw_config.get("model_type") != config.get("model_type") or tuple(raw_config.get("architectures", ())) != tuple(config.get("architectures", ())):
         return None
     panel = baseline.get("panel")
     if not isinstance(panel, Sequence) or isinstance(panel, (str, bytes)) or tuple(panel) != PANEL:
@@ -361,19 +388,28 @@ def _baseline_levels(baseline: Any) -> dict[str, int] | None:
         return None
     provenance = baseline.get("provenance")
     controls = provenance.get("controls") if isinstance(provenance, Mapping) else None
+    targets = provenance.get("targets") if isinstance(provenance, Mapping) else None
     if not isinstance(controls, Mapping) or set(controls) != set(CONTROLS):
         return None
+    if not isinstance(targets, Mapping) or set(targets) != set(TARGETS):
+        return None
+    def source_files_ok(value: Any) -> bool:
+        return isinstance(value, Sequence) and not isinstance(value, (str, bytes)) and bool(value) and all(
+            isinstance(item, Mapping) and isinstance(item.get("path"), str) and bool(item["path"].strip()) and _is_hash(item.get("sha256")) and item.get("identity") == "dense27b/v7" for item in value
+        )
     for game in CONTROLS:
         proof = controls.get(game)
-        if not isinstance(proof, Mapping) or not isinstance(proof.get("source_artifact"), str) or not proof["source_artifact"].strip():
+        if not isinstance(proof, Mapping) or not source_files_ok(proof.get("source_files")):
             return None
         values = proof.get("raw_values")
         if not isinstance(values, Sequence) or isinstance(values, (str, bytes)) or not values:
             return None
-        if not all(_is_integer(value) for value in values) or not _is_hash(proof.get("source_sha256")):
+        if not all(_is_integer(value) for value in values):
             return None
-        if proof.get("sample_count") != len(values) or proof.get("median") != median(values) or proof.get("median") != levels[game]:
+        if proof.get("n") != len(values) or proof.get("n") < 2 or proof.get("median") != median(values) or proof.get("median") != levels[game]:
             return None
+    if any(not isinstance(targets[game], Mapping) or not source_files_ok(targets[game].get("source_files")) for game in TARGETS):
+        return None
     return levels
 
 
@@ -404,6 +440,11 @@ def _classify_candidate(result: Any, baseline: Any) -> dict[str, Any]:
         return _invalid(candidate, "frozen_config")
     if not isinstance(serve, Mapping):
         return _invalid(candidate, "serve_schema")
+    stage = result.get("stage")
+    if stage not in RESULT_STAGES:
+        return _invalid(candidate, "stage_schema")
+    if stage in {"serve_observed", "complete"} and not _stable_serve_proofs_match(serve, identity, spec):
+        return _invalid(candidate, "serve_proofs")
     infra = _infra_reason(result, serve)
     if infra is False:
         return _invalid(candidate, "serve_schema")
@@ -411,7 +452,10 @@ def _classify_candidate(result: Any, baseline: Any) -> dict[str, Any]:
         return _classification(candidate, "INFRA_FAILURE", [infra], protocol_rate=0.0, target_unlocks=0, target_level_gains=0, control_level_regression=0, tokens_per_second=0.0)
     if not _serve_proofs_match(serve, identity, spec):
         return _invalid(candidate, "serve_proofs")
-    elapsed_s, tokens_per_second = serve.get("elapsed_s"), serve.get("tokens_per_second")
+    if stage != "complete":
+        return _invalid(candidate, "incomplete_result")
+    elapsed_s = serve.get("serve_startup_elapsed_s")
+    tokens_per_second = serve["throughput_probe"].get("tokens_per_second")
     if not _is_number(elapsed_s) or not _is_number(tokens_per_second, positive=True):
         return _invalid(candidate, "serve_schema")
     rows_data = _row_levels(result.get("rows"), require_runtime=True)
