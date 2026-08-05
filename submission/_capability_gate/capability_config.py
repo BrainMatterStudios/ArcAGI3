@@ -25,7 +25,7 @@ TARGETS = ("dc22", "m0r0", "sk48", "tr87")
 CONTROLS = ("ft09", "su15")
 PANEL = TARGETS + CONTROLS
 TERMINAL_ROW_STATES = frozenset({"won", "gave_up", "cancelled", "crashed"})
-RESULT_STAGES = frozenset({"identity_observed", "serve_observed", "complete"})
+RESULT_STAGES = frozenset({"identity_observed", "serve_failed", "serve_observed", "complete"})
 
 
 @dataclass(frozen=True)
@@ -190,7 +190,7 @@ def _identity_matches(identity: Any, spec: CandidateSpec) -> bool:
         return False
     expected_quantization = dict(spec.config_quantization) if spec.config_quantization else None
     architectures = config.get("architectures")
-    selected_fields = ("model_type", "architectures", "quantization_config")
+    selected_fields = ("model_type", "architectures")
     return (
         ("_name_or_path" not in config or config.get("_name_or_path") == spec.model_name)
         and config.get("model_type") == spec.model_type
@@ -199,6 +199,10 @@ def _identity_matches(identity: Any, spec: CandidateSpec) -> bool:
         and tuple(architectures) == spec.architectures
         and config.get("quantization_config") == expected_quantization
         and all(raw_config.get(field) == config.get(field) for field in selected_fields)
+        and (
+            (expected_quantization is None and raw_config.get("quantization_config") is None)
+            or (isinstance(raw_config.get("quantization_config"), Mapping) and all(raw_config["quantization_config"].get(key) == value for key, value in expected_quantization.items()))
+        )
     )
 
 
@@ -443,6 +447,13 @@ def _classify_candidate(result: Any, baseline: Any) -> dict[str, Any]:
     stage = result.get("stage")
     if stage not in RESULT_STAGES:
         return _invalid(candidate, "stage_schema")
+    late_serve_fields = {"models_response", "server_cmdline", "temperature_zero_fingerprint", "throughput_probe", "serve_startup_elapsed_s"}
+    if stage == "identity_observed" and (any(field in serve for field in late_serve_fields) or "rows" in result or "protocol" in result):
+        return _invalid(candidate, "stage_downgrade")
+    if stage == "serve_observed" and ("temperature_zero_fingerprint" in serve or "throughput_probe" in serve or "rows" in result or "protocol" in result):
+        return _invalid(candidate, "stage_downgrade")
+    if stage == "serve_failed" and _cmdline_flags(serve.get("server_cmdline")) is None:
+        return _invalid(candidate, "serve_proofs")
     if stage in {"serve_observed", "complete"} and not _stable_serve_proofs_match(serve, identity, spec):
         return _invalid(candidate, "serve_proofs")
     infra = _infra_reason(result, serve)

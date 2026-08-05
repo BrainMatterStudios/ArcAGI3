@@ -146,6 +146,9 @@ Reuse the path/cmdline/logprob checks from `submission/_serve_verify_k3/serving_
 ```python
 {
     "models_response": models_json,
+    "stage": "complete",
+    "healthy": true,
+    "server_crashed": false,
     "server_cmdline": cmdline,
     "temperature_zero_fingerprint": fingerprint,
     "serve_startup_elapsed_s": startup_elapsed,
@@ -160,6 +163,9 @@ plus the selected observed `model_type`, `architectures`, and quantization keys;
 `_name_or_path` is recorded only when present. The result carries a stage
 (`identity_observed`, `serve_observed`, or `complete`) so partial infrastructure
 artifacts can be authenticated without inventing unavailable observations.
+Use `serve_failed` for a startup failure after candidate-specific launcher argv
+has been captured. Earlier stages may not contain later-stage proof fields; a
+later observation cannot be relabelled as an earlier stage.
 
 - [ ] **Step 4: Test with a local fake OpenAI server**
 

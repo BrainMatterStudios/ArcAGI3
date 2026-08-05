@@ -511,3 +511,22 @@ def test_row_crash_flag_must_be_boolean_when_present(valid_result, baseline):
     valid_result["rows"][0]["server_crashed"] = "yes"
 
     assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+def test_stage_cannot_downgrade_complete_evidence_or_hide_bad_agentworld_flags(valid_result, baseline):
+    valid_result["stage"] = "identity_observed"
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+    _as_agentworld(valid_result)
+    valid_result["serve"]["cpu_offload"] = True
+    valid_result["serve"]["server_cmdline"] = valid_result["serve"]["server_cmdline"][:-1]
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+def test_throughput_tie_break_uses_valid_probe_rate_triples(valid_result, baseline):
+    agentworld = deepcopy(valid_result)
+    _as_agentworld(agentworld)
+    agentworld["serve"]["throughput_probe"].update(completion_tokens=300, elapsed_s=20.0, tokens_per_second=15.0)
+    valid_result["serve"]["throughput_probe"].update(completion_tokens=400, elapsed_s=40.0, tokens_per_second=10.0)
+
+    assert select_candidate([valid_result, agentworld], baseline)["selected"] == "agentworld"
