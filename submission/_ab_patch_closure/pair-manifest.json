@@ -38,14 +38,14 @@
     }
   },
   "execution_order": [
-    "base",
-    "candidate"
+    "candidate",
+    "base"
   ],
   "hypothesis": "patch-closure-2026-08-04",
-  "pair_id": "patch-closure-57abd8059f7e0765b48c180d3a2aa062",
+  "pair_id": "patch-closure-8ead1e6c3b9531ad26b7ecc45e09597f",
   "positions": {
-    "base": 1,
-    "candidate": 2
+    "base": 2,
+    "candidate": 1
   },
   "schema_version": 1,
   "shared_identity": {
@@ -56,11 +56,11 @@
     "executables": {
       "builder": {
         "path": "submission/_ab_patch_closure/build_patch_closure.py",
-        "sha256": "2f8c43ba039bb3265b2950d641ddabdd720d4fd77b3bfa3f77c5dfad0407e3e5"
+        "sha256": "331ac34edf9831749e5a5067fbeed71b64897fb8b615938bb8b61ae8928d4b03"
       },
       "classifier": {
         "path": "submission/_ab_patch_closure/classify.py",
-        "sha256": "181d5eb815ff4d55160b9afb04ecbf08e6e0ce32b98a97379c6d66bcc1f3a94f"
+        "sha256": "c59133075508136255001aca657f7bb9816e2468d473b883d0b8904e63417929"
       },
       "config": {
         "path": "submission/_ab_patch_closure/patch_closure_config.py",
@@ -72,7 +72,7 @@
       },
       "identity": {
         "path": "submission/_ab_patch_closure/patch_closure_identity.py",
-        "sha256": "8b562a7ead5b9d68e7622733490714b1323edc9e99f74a97c922633f0b3b00c4"
+        "sha256": "4b06f0e099d0dccf868a5eefac68c049e36721fee970c764518456e064a39961"
       },
       "patch": {
         "path": "submission/_duck_patched/duck_patches.py",
@@ -88,21 +88,25 @@
       },
       "runtime": {
         "path": "submission/_ab_patch_closure/patch_closure_runtime.py",
-        "sha256": "51a53c34fa815e425564106bfba42fa47bbbdfd8f44f6e8b553ba0640626a1f4"
+        "sha256": "68f4888dff267f1c226bb2285ae41a10826155cf2fef42b16b06d992a65e53f0"
+      },
+      "status": {
+        "path": "submission/_ab_patch_closure/patch_closure_status.py",
+        "sha256": "be9ff89c4e558da351e7fce89d4c58a830e9bd8e96903ca79a8e5026887b2e46"
       },
       "verifier": {
         "path": "submission/_ab_patch_closure/verify_pair.py",
         "sha256": "b24d677aa4d96482b265e6a0edba036b4a0ff3a1c7d1861ef96e7d3cb1decea5"
       }
     },
-    "implementation_commit": "a965a2d81d62bce9d53f11f5d461b47f845f8067",
+    "implementation_commit": "90335b06839bac7f1a5b167c2a437a28c9149c98",
     "model": {
       "dataset_source": "driessmit1/vrfai-qwen3-6-27b-fp8-hf-snapshot",
       "max_model_len": 65536,
       "served_model_name": "vrfai/Qwen3.6-27B-FP8"
     },
     "notebook": {
-      "contract_version": 3,
+      "contract_version": 4,
       "source": {
         "path": "submission/_rig/base/rig-base.ipynb",
         "sha256": "1fc7503b310eab8dcdd79c803552e6b428b7d98cacce67c098059ed59030d3c2"
