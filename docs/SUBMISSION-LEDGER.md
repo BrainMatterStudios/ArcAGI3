@@ -1,6 +1,6 @@
 # SUBMISSION LEDGER — arc-prize-2026-arc-agi-3
 
-**Built 2026-08-04** (forensic reconstruction ordered by PLAN-REVIEW-2026-08-04: "submission →
+**Built 2026-08-04; updated at submission birth 2026-08-05** (forensic reconstruction ordered by PLAN-REVIEW-2026-08-04: "submission →
 bytes → patch-set identity is forensic, not ledgered"). Machine-readable twin:
 `docs/submission-ledger.json` (full descriptions, hashes, recovery provenance per row).
 
@@ -23,7 +23,7 @@ that record, not from inference. The kaggle CLI's CSV hides both this and `total
 | version *numbers* | recoverable only where documented (submit commands in docs, submission text, DIAGNOSIS/REVIEW docs). Where not documented they are marked unknown — scriptVersionId is the identity that matters. |
 | never-played fingerprint | 3411-byte duck-era gateway parquet (all three 0.00 COMPLETE subs); genuine duck runs 3642–3728 bytes. **Not valid for the June era** — see Surprises #5. |
 
-Content recovery score: **21 of 45 submissions byte-recovered** (hash from actually-pulled
+Content recovery score: **22 of 46 submissions byte-recovered** (hash from actually-pulled
 notebook bytes; for 12 of these rows the pulled bytes are identical to the repo
 working-tree notebook — duck-base v2 and hybrid-explorer have no exact local twin);
 **24 UNRECOVERABLE**
@@ -37,6 +37,7 @@ Scores: public LB (RHAE %). `nb` = code-cells sha256[:16]; `—` = UNRECOVERABLE
 
 | sub id | date | score | bytes | kernel @ version | scriptVersionId | nb | arm |
 |---|---|---|---|---|---|---|---|
+| 55268487 | 08-05 | PENDING | 0 | duck-patched @ **v7** | 339976750 | `ffb8f677cb5027d7` | exact v7 identity draw #2; gated COMPLETE + 10-minute settle; Kaggle binding recorded at birth |
 | 55224522 | 08-04 | 0.80 | 3686 | duck-patched @ **v7** (doc) | 339976750 | `ffb8f677cb5027d7` | WMR trio + slow-tick HUD fix + anti-freeze; graph/compact/playbook pinned OFF (byte-verified) |
 | 55197631 | 08-03 | **0.00** | **3411** | duck-patched @ **v5** (doc) | 339790398 | — | "WMR on depth-pack v1" — depth claim false; never played (push-race) |
 | 55187670 | 08-02 | 0.78 | 3670 | **duck-depth** @ ? | 339708857 | `a59eabbddd5c6a6a` | depth pack D1a-d |

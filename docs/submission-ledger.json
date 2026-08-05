@@ -1,5 +1,5 @@
 {
- "generated_utc": "2026-08-04T17:42:32+00:00",
+ "generated_utc": "2026-08-05T11:31:44.18+00:00",
  "competition": "arc-prize-2026-arc-agi-3",
  "method": {
   "authoritative_binding": "Kaggle REST /api/v1/competitions/submissions/list rows carry urlNullable with the kernel slug + scriptVersionId each submission bound; this is Kaggle's own record, not an inference.",
@@ -9,11 +9,34 @@
   "never_played_fingerprint": "duck-era gateway parquet: 3411 bytes (three independent 0.00s); genuinely-played duck runs 3642-3728. NOT valid for June-era submissions (legit sizes 3430-3856)."
  },
  "counts": {
-  "submissions": 45,
-  "content_recovered": 21,
+  "submissions": 46,
+  "content_recovered": 22,
   "content_unrecoverable": 24
  },
  "submissions": [
+  {
+   "submission_id": 55268487,
+   "date_utc": "2026-08-05T11:31:44.18Z",
+   "status": "pending",
+   "public_score": null,
+   "total_bytes": 0,
+   "never_played_fingerprint": null,
+   "kernel_slug": "ahmedmobasher86/arc-agi-3-duck-patched",
+   "script_version_id": 339976750,
+   "kernel_version_number": {
+    "n": 7,
+    "basis": "scripts/submit_gated.py --version 7; authoritative Kaggle REST binding confirms scriptVersionId 339976750"
+   },
+   "arm": "byte-identical duck-patched v7 identity draw #2",
+   "notebook_identity": {
+    "code_cells_sha256_16": "ffb8f677cb5027d7",
+    "recovery": "fresh Kaggle pull of the bound latest kernel before submission; full code-cell SHA-256 ffb8f677cb5027d7c8990ae7764c39e731520fefc0ed4bbdff677f9b3831c945"
+   },
+   "patch_set": "byte-identical to submission 55224522: WMR trio + HUD slow-tick fix + anti-freeze; graph/compact/playbook pinned OFF",
+   "hypothesis": "second exact-v7 transfer draw; only a result outside the historical 0.69-1.27 identical-byte band is individually decisive",
+   "notes": "Recorded at birth from Kaggle REST urlNullable. Submitted through scripts/submit_gated.py after a fresh COMPLETE check and mandatory 10-minute settle; pending status and totalBytes=0 are normal at ledger time.",
+   "description": "V7 identity draw #2 [v7-id-ffb8f677-20260805]: exact duck-patched v7 bytes; WMR watchdog + HUD mask + WIN replay; graph/compact/playbook pinned OFF. PURPOSE: second v7 transfer draw versus v7 #1=0.80 and base-v2 n=8 mean=0.929 sd=0.195. No configuration change; only a score outside the historical 0.69-1.27 identical-byte band is individually decisive."
+  },
   {
    "submission_id": 55224522,
    "date_utc": "2026-08-04T00:17:36.777Z",
