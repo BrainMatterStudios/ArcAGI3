@@ -42,7 +42,7 @@
     "base"
   ],
   "hypothesis": "patch-closure-2026-08-04",
-  "pair_id": "patch-closure-2c55eb47b9829aa5ab79346bab9ab964",
+  "pair_id": "patch-closure-df600301e7acb3bc25beb1a553b038b8",
   "positions": {
     "base": 2,
     "candidate": 1
@@ -56,11 +56,11 @@
     "executables": {
       "builder": {
         "path": "submission/_ab_patch_closure/build_patch_closure.py",
-        "sha256": "b96dfa8482884b334cd9ce8defd279ea52476d377272c780ff166d5019c6628f"
+        "sha256": "74f9dc089c090a78be7bd9444b00d0381bd42688f335182d5e0b27e698025dfd"
       },
       "classifier": {
         "path": "submission/_ab_patch_closure/classify.py",
-        "sha256": "35da8ed4487eb9713d4b5d26fc773972695bb98100c65ba8cf0aa4a0b290ce6b"
+        "sha256": "181d5eb815ff4d55160b9afb04ecbf08e6e0ce32b98a97379c6d66bcc1f3a94f"
       },
       "config": {
         "path": "submission/_ab_patch_closure/patch_closure_config.py",
@@ -72,7 +72,7 @@
       },
       "identity": {
         "path": "submission/_ab_patch_closure/patch_closure_identity.py",
-        "sha256": "e8c65bc2e326da15344b792a4a6af207f38883b95b49bcb80894f9d80cdf5000"
+        "sha256": "8b562a7ead5b9d68e7622733490714b1323edc9e99f74a97c922633f0b3b00c4"
       },
       "patch": {
         "path": "submission/_duck_patched/duck_patches.py",
@@ -86,19 +86,23 @@
         "path": "submission/_rig/behav_probe.py",
         "sha256": "b3359c767403aca99f5a3a265142e77062ce6f4e8dfc57c7411a376b74016697"
       },
+      "runtime": {
+        "path": "submission/_ab_patch_closure/patch_closure_runtime.py",
+        "sha256": "0c399f8a70e0fa22784d53b0d906d0ccd42401177d09983eaaa5f13c570a2f4c"
+      },
       "verifier": {
         "path": "submission/_ab_patch_closure/verify_pair.py",
         "sha256": "b24d677aa4d96482b265e6a0edba036b4a0ff3a1c7d1861ef96e7d3cb1decea5"
       }
     },
-    "implementation_commit": "b6b7942b3251d40fa330bc1156148f5b3ae13828",
+    "implementation_commit": "f222151b64af58a7e3de6cfbc2af87e829b9702d",
     "model": {
       "dataset_source": "driessmit1/vrfai-qwen3-6-27b-fp8-hf-snapshot",
       "max_model_len": 65536,
       "served_model_name": "vrfai/Qwen3.6-27B-FP8"
     },
     "notebook": {
-      "contract_version": 2,
+      "contract_version": 3,
       "source": {
         "path": "submission/_rig/base/rig-base.ipynb",
         "sha256": "1fc7503b310eab8dcdd79c803552e6b428b7d98cacce67c098059ed59030d3c2"
