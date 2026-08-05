@@ -31,10 +31,17 @@ EXPECTED_VERSIONED_IDS = (
     "ft09-0d8bbf25",
     "su15-1944f8ab",
 )
+V7_ARTIFACTS = {
+    "patch": ROOT / "submission" / "_duck_patched" / "duck_patches.py",
+    "config": ROOT / "submission" / "_ab_patch_closure" / "patch_closure_config.py",
+    "notebook": ROOT / "submission" / "_rig" / "base" / "rig-base.ipynb",
+}
 
 
 def test_collects_the_exact_runtime_v7_and_source_byte_proof():
-    proof = capability_driver.collect_harness_proof(BUNDLE / "benchmark_initial.pkl")
+    proof = capability_driver.collect_harness_proof(
+        BUNDLE / "benchmark_initial.pkl", v7_artifact_paths=V7_ARTIFACTS
+    )
 
     assert proof == dict(CAPABILITY_HARNESS_PROOF)
 
@@ -49,22 +56,55 @@ def test_prompt_source_byte_drift_stops_before_probe_and_cannot_classify(
     mutated.write_bytes(source.read_bytes() + b"\n# injected prompt drift\n")
     proof = capability_driver.collect_harness_proof(
         BUNDLE / "benchmark_initial.pkl",
+        v7_artifact_paths=V7_ARTIFACTS,
         source_paths={"tool_agent": mutated},
     )
+    assert proof["tool_agent_sha256"] != CAPABILITY_HARNESS_PROOF[
+        "tool_agent_sha256"
+    ]
     probe_calls = []
-    inputs = _stub_inputs(tmp_path)
+    inputs = _stub_inputs(
+        tmp_path,
+        harness_source_paths={"tool_agent": mutated},
+    )
     inputs = CapabilityInputs(
-        **{
-            **vars(inputs),
-            "harness_proof": proof,
-            "probe": lambda spec, path: probe_calls.append((spec, path)),
-        }
+        **{**vars(inputs), "probe": lambda spec, path: probe_calls.append((spec, path))}
     )
 
     result = run_capability_gate(CANDIDATES["qwen36"], tmp_path, inputs=inputs)
 
     assert result["stage"] == "identity_observed"
     assert "harness identity mismatch" in result["harness_error"]
+    assert probe_calls == []
+    assert classify_candidate(result, _baseline())["state"] == "INVALID"
+
+
+@pytest.mark.parametrize("artifact", tuple(V7_ARTIFACTS))
+@pytest.mark.parametrize("failure", ("mutated", "missing"))
+def test_each_actual_v7_artifact_is_hashed_and_rejected_before_probe(
+    tmp_path, artifact, failure
+):
+    copied = {}
+    for name, source in V7_ARTIFACTS.items():
+        target = tmp_path / f"{name}{source.suffix}"
+        target.write_bytes(source.read_bytes())
+        copied[name] = target
+    if failure == "mutated":
+        copied[artifact].write_bytes(
+            copied[artifact].read_bytes() + b"\n# injected v7 drift\n"
+        )
+    else:
+        copied[artifact] = tmp_path / f"missing-{artifact}"
+    probe_calls = []
+    inputs = _stub_inputs(tmp_path, v7_artifact_paths=copied)
+    inputs = CapabilityInputs(
+        **{**vars(inputs), "probe": lambda spec, path: probe_calls.append((spec, path))}
+    )
+
+    result = run_capability_gate(CANDIDATES["qwen36"], tmp_path, inputs=inputs)
+
+    assert result["stage"] == "identity_observed"
+    assert "harness identity" in result["harness_error"]
     assert probe_calls == []
     assert classify_candidate(result, _baseline())["state"] == "INVALID"
 
@@ -179,7 +219,13 @@ def _serve(spec, model_path):
     }
 
 
-def _stub_inputs(tmp_path, *, after_write=None):
+def _stub_inputs(
+    tmp_path,
+    *,
+    after_write=None,
+    v7_artifact_paths=None,
+    harness_source_paths=None,
+):
     template = _ordinary_duck_benchmark()
     template.solver.max_actions_per_game = 1
 
@@ -195,11 +241,11 @@ def _stub_inputs(tmp_path, *, after_write=None):
     model_path.mkdir()
     return CapabilityInputs(
         benchmark_template=template,
+        benchmark_path=BUNDLE / "benchmark_initial.pkl",
         environment_dir=ENVIRONMENTS,
         model_path=model_path,
-        harness_proof=capability_driver.collect_harness_proof(
-            BUNDLE / "benchmark_initial.pkl"
-        ),
+        v7_artifact_paths=v7_artifact_paths or V7_ARTIFACTS,
+        harness_source_paths=harness_source_paths,
         collect_identity=lambda path: _identity(CANDIDATES["qwen36"], path),
         probe=lambda spec, path: _serve(spec, path),
         after_atomic_write=after_write,
@@ -336,6 +382,43 @@ def test_effective_analyzer_runtime_mismatch_hard_fails_before_play(
     assert result["rows"] == []
     assert "effective analyzer runtime mismatch" in result["driver_error"]
     assert classify_candidate(result, _baseline())["state"] == "INFRA_FAILURE"
+
+
+def test_partial_analyzer_setup_failure_restores_environment_and_module_globals(
+    tmp_path, monkeypatch
+):
+    import os
+    from inference.agent import tool_agent
+
+    key = "LOCAL_ANALYZER_TEMPERATURE"
+    monkeypatch.setenv(key, "restore-me")
+    original_globals = {
+        name: getattr(tool_agent, name)
+        for name in (
+            "_LOCAL_ANALYZER_CONTEXT_WINDOW",
+            "_LOCAL_ANALYZER_TEMPERATURE",
+            "_LOCAL_ANALYZER_TOP_P",
+            "_LOCAL_ANALYZER_TOP_K",
+            "_ANALYZER_PASS_DIVERSITY",
+        )
+    }
+
+    def interrupted_update(_values):
+        os.environ[key] = "partially-mutated"
+        raise RuntimeError("injected analyzer setup interruption")
+
+    monkeypatch.setattr(os.environ, "update", interrupted_update)
+
+    result = run_capability_gate(
+        CANDIDATES["qwen36"], tmp_path, inputs=_stub_inputs(tmp_path)
+    )
+
+    assert result["stage"] == "driver_failed"
+    assert "injected analyzer setup interruption" in result["driver_error"]
+    assert os.environ[key] == "restore-me"
+    assert {
+        name: getattr(tool_agent, name) for name in original_globals
+    } == original_globals
 
 
 def test_stub_brain_executes_real_driver_games_and_persists_every_terminal_atomically(

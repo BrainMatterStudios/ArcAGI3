@@ -11,6 +11,7 @@ import os
 import pickle
 import threading
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,7 @@ def _format_error(exc: BaseException) -> str:
 def collect_harness_proof(
     benchmark_path: Path,
     *,
+    v7_artifact_paths: Mapping[str, Path],
     source_paths: Mapping[str, Path] | None = None,
 ) -> dict[str, str]:
     """Hash the exact ordinary benchmark and execution sources used at runtime."""
@@ -73,10 +75,12 @@ def collect_harness_proof(
     }
     if source_paths is not None:
         defaults.update({key: Path(value) for key, value in source_paths.items()})
+    if set(v7_artifact_paths) != {"patch", "config", "notebook"}:
+        raise RuntimeError("v7 artifact paths must name patch, config, and notebook")
     return {
-        "v7_patch_sha256": CAPABILITY_HARNESS_PROOF["v7_patch_sha256"],
-        "v7_config_sha256": CAPABILITY_HARNESS_PROOF["v7_config_sha256"],
-        "v7_notebook_sha256": CAPABILITY_HARNESS_PROOF["v7_notebook_sha256"],
+        "v7_patch_sha256": _sha256_file(Path(v7_artifact_paths["patch"])),
+        "v7_config_sha256": _sha256_file(Path(v7_artifact_paths["config"])),
+        "v7_notebook_sha256": _sha256_file(Path(v7_artifact_paths["notebook"])),
         "benchmark_sha256": _sha256_file(Path(benchmark_path)),
         "tool_agent_sha256": _sha256_file(defaults["tool_agent"]),
         "solver_sha256": _sha256_file(defaults["solver"]),
@@ -89,9 +93,11 @@ class CapabilityInputs:
     """Inject only boundaries that differ between Kaggle and local E2E tests."""
 
     benchmark_template: taaf.benchmark.Benchmark
+    benchmark_path: Path
     environment_dir: Path
     model_path: Path
-    harness_proof: Mapping[str, str]
+    v7_artifact_paths: Mapping[str, Path]
+    harness_source_paths: Mapping[str, Path] | None = None
     collect_identity: Callable[[Path], dict[str, Any]] = collect_static_identity
     probe: Callable[[CandidateSpec, Path], dict[str, Any]] | None = None
     after_atomic_write: Callable[[Path], None] | None = None
@@ -161,6 +167,60 @@ def _attest_effective_analyzer_runtime(analyzer: Any, tool_agent: Any) -> None:
     }
     if observed != ANALYZER_RUNTIME:
         raise RuntimeError(f"effective analyzer runtime mismatch: {observed}")
+
+
+@contextmanager
+def _frozen_analyzer_runtime(candidate: CandidateSpec):
+    analyzer_environment = {
+        "LOCAL_ANALYZER_MODEL_ID": candidate.served_name,
+        "INFERENCE_ANALYZER_MODEL": candidate.served_name,
+        "LOCAL_ANALYZER_BASE_URL": "http://127.0.0.1:1234/v1",
+        "OPENAI_BASE_URL": "http://127.0.0.1:1234/v1",
+        "LOCAL_ANALYZER_PROVIDER": "vllm",
+        "OPENAI_PROVIDER": "vllm",
+        "LOCAL_ANALYZER_CONTEXT_WINDOW": str(CONTEXT_WINDOW),
+        "LOCAL_ANALYZER_TEMPERATURE": str(TEMPERATURE),
+        "LOCAL_ANALYZER_TOP_P": str(TOP_P),
+        "LOCAL_ANALYZER_TOP_K": str(TOP_K),
+        "ANALYZER_PASS_DIVERSITY": "0",
+    }
+    analyzer_globals = {
+        "_LOCAL_ANALYZER_CONTEXT_WINDOW": CONTEXT_WINDOW,
+        "_LOCAL_ANALYZER_TEMPERATURE": TEMPERATURE,
+        "_LOCAL_ANALYZER_TOP_P": TOP_P,
+        "_LOCAL_ANALYZER_TOP_K": TOP_K,
+        "_ANALYZER_PASS_DIVERSITY": False,
+    }
+    original_environment: dict[str, str | None] = {}
+    original_analyzer_globals: dict[str, Any] = {}
+    analyzer_tool_agent = None
+    try:
+        original_environment = {
+            key: os.environ.get(key) for key in analyzer_environment
+        }
+        os.environ.update(analyzer_environment)
+        from inference.agent import tool_agent as analyzer_tool_agent
+
+        for key, value in analyzer_globals.items():
+            original_analyzer_globals[key] = getattr(analyzer_tool_agent, key)
+            setattr(analyzer_tool_agent, key, value)
+        if any(
+            getattr(analyzer_tool_agent, key) != value
+            for key, value in analyzer_globals.items()
+        ):
+            raise RuntimeError("could not enforce frozen analyzer runtime")
+        yield analyzer_tool_agent
+    finally:
+        try:
+            if analyzer_tool_agent is not None:
+                for key, value in original_analyzer_globals.items():
+                    setattr(analyzer_tool_agent, key, value)
+        finally:
+            for key, value in original_environment.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
 
 class _Instrumentation:
@@ -389,9 +449,26 @@ def _default_inputs(candidate: CandidateSpec, working_dir: Path) -> CapabilityIn
 
     return CapabilityInputs(
         benchmark_template=benchmark_template,
+        benchmark_path=benchmark_path,
         environment_dir=environment_dir,
         model_path=model_path,
-        harness_proof=collect_harness_proof(benchmark_path),
+        v7_artifact_paths={
+            "patch": Path(
+                os.environ.get(
+                    "CAPABILITY_V7_PATCH_PATH", bundle / "duck_patches.py"
+                )
+            ),
+            "config": Path(
+                os.environ.get(
+                    "CAPABILITY_V7_CONFIG_PATH", bundle / "patch_closure_config.py"
+                )
+            ),
+            "notebook": Path(
+                os.environ.get(
+                    "CAPABILITY_V7_NOTEBOOK_PATH", bundle / "rig-base.ipynb"
+                )
+            ),
+        },
         probe=production_probe,
         server_crashed=process_crashed,
     )
@@ -475,15 +552,36 @@ def run_capability_gate(
     rows_by_game: dict[str, dict[str, Any]] = {}
     observer = _ProtocolObserver()
 
+    identity = runtime.collect_identity(Path(runtime.model_path))
+    try:
+        harness_proof = collect_harness_proof(
+            runtime.benchmark_path,
+            v7_artifact_paths=runtime.v7_artifact_paths,
+            source_paths=runtime.harness_source_paths,
+        )
+    except Exception as exc:
+        result = {
+            "stage": "identity_observed",
+            "candidate": candidate.key,
+            "identity": identity,
+            "config": _frozen_config({}),
+            "serve": {"healthy": False, "server_crashed": False, "cpu_offload": False},
+            "harness_error": _format_error(
+                RuntimeError(f"harness identity could not be collected: {exc}")
+            ),
+        }
+        _atomic_json(output_path, result, runtime.after_atomic_write)
+        return result
+
     result: dict[str, Any] = {
         "stage": "identity_observed",
         "candidate": candidate.key,
-        "identity": runtime.collect_identity(Path(runtime.model_path)),
-        "config": _frozen_config(runtime.harness_proof),
+        "identity": identity,
+        "config": _frozen_config(harness_proof),
         "serve": {"healthy": False, "server_crashed": False, "cpu_offload": False},
     }
     _atomic_json(output_path, result, runtime.after_atomic_write)
-    if dict(runtime.harness_proof) != dict(CAPABILITY_HARNESS_PROOF):
+    if harness_proof != dict(CAPABILITY_HARNESS_PROOF):
         result["harness_error"] = "RuntimeError: harness identity mismatch"
         _atomic_json(output_path, result, runtime.after_atomic_write)
         return result
@@ -527,41 +625,6 @@ def run_capability_gate(
     from taaf.game import Game
 
     original_finish = Game.finish_game
-    analyzer_environment = {
-        "LOCAL_ANALYZER_MODEL_ID": candidate.served_name,
-        "INFERENCE_ANALYZER_MODEL": candidate.served_name,
-        "LOCAL_ANALYZER_BASE_URL": "http://127.0.0.1:1234/v1",
-        "OPENAI_BASE_URL": "http://127.0.0.1:1234/v1",
-        "LOCAL_ANALYZER_PROVIDER": "vllm",
-        "OPENAI_PROVIDER": "vllm",
-        "LOCAL_ANALYZER_CONTEXT_WINDOW": str(CONTEXT_WINDOW),
-        "LOCAL_ANALYZER_TEMPERATURE": str(TEMPERATURE),
-        "LOCAL_ANALYZER_TOP_P": str(TOP_P),
-        "LOCAL_ANALYZER_TOP_K": str(TOP_K),
-        "ANALYZER_PASS_DIVERSITY": "0",
-    }
-    original_environment = {key: os.environ.get(key) for key in analyzer_environment}
-    os.environ.update(analyzer_environment)
-    from inference.agent import tool_agent as analyzer_tool_agent
-
-    analyzer_globals = {
-        "_LOCAL_ANALYZER_CONTEXT_WINDOW": CONTEXT_WINDOW,
-        "_LOCAL_ANALYZER_TEMPERATURE": TEMPERATURE,
-        "_LOCAL_ANALYZER_TOP_P": TOP_P,
-        "_LOCAL_ANALYZER_TOP_K": TOP_K,
-        "_ANALYZER_PASS_DIVERSITY": False,
-    }
-    original_analyzer_globals = {
-        key: getattr(analyzer_tool_agent, key) for key in analyzer_globals
-    }
-    for key, value in analyzer_globals.items():
-        setattr(analyzer_tool_agent, key, value)
-    if any(
-        getattr(analyzer_tool_agent, key) != value
-        for key, value in analyzer_globals.items()
-    ):
-        raise RuntimeError("could not enforce frozen analyzer runtime")
-
     def persist_terminal(game: Any, *args: Any, **kwargs: Any) -> Any:
         returned = original_finish(game, *args, **kwargs)
         run = getattr(game, "game_run", None)
@@ -579,26 +642,29 @@ def run_capability_gate(
                 _atomic_json(output_path, result, runtime.after_atomic_write)
         return returned
 
-    Game.finish_game = persist_terminal
     try:
-        preflight_analyzer = benchmark.solver._make_analyzer(
-            benchmark.games[0], 0, pass_index=0
-        )
-        _attest_effective_analyzer_runtime(preflight_analyzer, analyzer_tool_agent)
-        with _Instrumentation(observer):
-            runner = runtime.benchmark_runner
-            if runner is None:
-                _run_coroutine(
-                    benchmark.run(
-                        soft_end_time=None,
-                        runtime_environment=None,
-                        minimal_diagnostics=True,
+        with _frozen_analyzer_runtime(candidate) as analyzer_tool_agent:
+            Game.finish_game = persist_terminal
+            preflight_analyzer = benchmark.solver._make_analyzer(
+                benchmark.games[0], 0, pass_index=0
+            )
+            _attest_effective_analyzer_runtime(
+                preflight_analyzer, analyzer_tool_agent
+            )
+            with _Instrumentation(observer):
+                runner = runtime.benchmark_runner
+                if runner is None:
+                    _run_coroutine(
+                        benchmark.run(
+                            soft_end_time=None,
+                            runtime_environment=None,
+                            minimal_diagnostics=True,
+                        )
                     )
-                )
-            else:
-                value = runner(benchmark)
-                if asyncio.iscoroutine(value):
-                    _run_coroutine(value)
+                else:
+                    value = runner(benchmark)
+                    if asyncio.iscoroutine(value):
+                        _run_coroutine(value)
         with lock:
             result["rows"] = [rows_by_game[game] for game in PANEL if game in rows_by_game]
             result["protocol"] = observer.snapshot()
@@ -617,10 +683,3 @@ def run_capability_gate(
         return result
     finally:
         Game.finish_game = original_finish
-        for key, value in original_environment.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-        for key, value in original_analyzer_globals.items():
-            setattr(analyzer_tool_agent, key, value)

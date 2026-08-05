@@ -70,6 +70,45 @@ git diff --check
 exit 0
 ```
 
+## Review hardening — round 2
+
+Round 1 still copied the three canonical v7 hashes from constants while hashing
+only the benchmark and imported execution sources. The revised collector requires
+actual patch, config, and notebook paths and hashes their bytes alongside the
+benchmark, analyzer, solver, and sandbox bytes. Production paths are supplied by
+`CAPABILITY_V7_PATCH_PATH`, `CAPABILITY_V7_CONFIG_PATH`, and
+`CAPABILITY_V7_NOTEBOOK_PATH`, with explicit bundle-local fallbacks; absent bundle
+artifacts therefore fail closed.
+
+The new RED run reported **7 failed**: the collector lacked the real-artifact-path
+interface, and each mutated or missing patch/config/notebook case could not yet be
+enforced. All six path/byte counterexamples now stop at `identity_observed`, record
+a bounded `harness_error`, make zero probe calls, and classify `INVALID`. A prompt
+source mutation remains independently covered. No v7 hash is copied into observed
+proof; every proof hash now comes from `read_bytes()` of the execution input.
+
+Analyzer environment mutation also previously began outside the protected block.
+An injected `os.environ.update` that changed one key and then raised escaped the
+driver and leaked that partial mutation. Runtime setup is now one restoration-safe
+context covering the first environment write, module import, every `getattr` and
+`setattr`, preflight, and play. Safe partial dictionaries restore only state that
+was actually captured, while nested cleanup ensures environment restoration even
+if module cleanup itself fails.
+
+```text
+.venv/bin/python -m pytest submission/_capability_gate/test_capability_driver.py -q
+30 passed, 14 warnings in 4.21s
+
+.venv/bin/python -m pytest submission/_capability_gate -q
+193 passed, 14 warnings in 20.06s
+
+.venv/bin/python -m py_compile <all six capability modules/tests>
+exit 0
+
+git diff --check
+exit 0
+```
+
 The warnings are upstream Matplotlib/PyParsing deprecations. No Kaggle execution,
 notebook generation, or Task 4 work was performed.
 
