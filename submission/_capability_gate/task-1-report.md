@@ -81,3 +81,14 @@ Reviewer fix commit: `e9733a76fc2dd0f6fd29b235caa35b26577691c1`.
 - Static and baseline identity now retain raw config alongside selected actual
   fields, without fabricating `_name_or_path`; baseline provenance is unified
   with the future Task 5 plural-source `dense27b/v7` contract.
+
+## Fix round 3
+
+- Added non-downgradable `identity_observed`, `serve_failed`,
+  `serve_observed`, and `complete` stages, with later evidence rejected at an
+  earlier label and stable served-model/argv proof checked before infra state.
+- Raw config remains SHA-anchored while candidate comparison selects only the
+  model type, architecture, and named quantization keys; extra official raw
+  quantization fields are permitted.
+- Canonical throughput ranking is covered by internally valid requested/actual
+  token, elapsed-time, and rate triples. Focused suite: `70 passed`.
