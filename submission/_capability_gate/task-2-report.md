@@ -24,6 +24,30 @@ Result: **117 passed in 5.17s**.
 `py_compile` passed for the new module and test, and `git diff --check` reported
 no whitespace errors.
 
+## Review hardening — round 1
+
+Fresh reviewer counterexamples initially produced **16 failed / 4 passed** in the
+focused suite. They exposed raw-quantization equality, substring path matching,
+unvalidated `*.index.json` files, best-effort live dependencies, ambiguous CPU
+offload log handling, unchecked chat response models/choices, and raw dependency
+exceptions.
+
+The hardened focused suite is now **25 passed**. It verifies that:
+
+- extra official-like Qwen quantization metadata is retained only in `raw_config`,
+  while the selected projection is Task 1-compatible and classifies as `GO`;
+- roots use exact path components and reject symlink roots/escapes; only one
+  canonical, parsed Hugging Face index with a nonempty string `weight_map` is valid;
+- a complete live proof requires an alive process handle, argv reader, launch time,
+  complete log evidence, successful `/models`, valid chat envelopes, and affirmative
+  zero-offload evidence for a clean result;
+- local fake HTTP tests reject malformed/wrong-model fingerprint and throughput
+  responses, while a real static-plus-live result composes to Task 1 `GO` and its
+  CPU-offload/crash variants classify as `INFRA_FAILURE`.
+
+Final round-1 verification: `.venv/bin/python -m pytest submission/_capability_gate -q`
+reported **135 passed in 10.77s**; `py_compile` and `git diff --check` were also run.
+
 ## Evidence contract
 
 `resolve_model_path` accepts exactly one safe, non-symlinked config root matching

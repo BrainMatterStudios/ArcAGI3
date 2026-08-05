@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -19,7 +20,10 @@ from capability_config import CANDIDATES, CONTEXT_WINDOW, CandidateSpec
 
 
 FINGERPRINT_PROMPT = "Return exactly the word capability."
-_WEIGHT_INDEX_SUFFIX = ".index.json"
+_CANONICAL_WEIGHT_INDEX_NAMES = frozenset(
+    {"model.safetensors.index.json", "pytorch_model.bin.index.json"}
+)
+_ALLOWED_FINISH_REASONS = frozenset({"stop", "length"})
 
 
 class ProbeError(RuntimeError):
@@ -37,13 +41,15 @@ def _read_config(path: Path) -> tuple[bytes, dict[str, Any]]:
     return raw, config
 
 
-def _selected_config(config: Mapping[str, Any]) -> dict[str, Any]:
+def _selected_config(config: Mapping[str, Any], spec: CandidateSpec) -> dict[str, Any]:
     """Select only fields the Task 1 evidence validator understands."""
 
+    quantization = config.get("quantization_config")
+    expected_quantization = dict(spec.config_quantization) if spec.config_quantization else None
     selected = {
         "model_type": config.get("model_type"),
         "architectures": config.get("architectures"),
-        "quantization_config": config.get("quantization_config"),
+        "quantization_config": expected_quantization if expected_quantization is not None else quantization,
     }
     if "_name_or_path" in config:
         selected = {"_name_or_path": config["_name_or_path"], **selected}
@@ -51,7 +57,8 @@ def _selected_config(config: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _path_has_token(path: Path, token: str) -> bool:
-    return token.casefold() in str(path).casefold()
+    normalized_token = token.casefold()
+    return any(component.casefold() == normalized_token for component in path.parts)
 
 
 def _config_matches_spec(config: Mapping[str, Any], path: Path, spec: CandidateSpec) -> bool:
@@ -65,7 +72,13 @@ def _config_matches_spec(config: Mapping[str, Any], path: Path, spec: CandidateS
     if "_name_or_path" in config and config["_name_or_path"] != spec.model_name:
         return False
     expected_quantization = dict(spec.config_quantization) if spec.config_quantization else None
-    return config.get("quantization_config") == expected_quantization
+    observed_quantization = config.get("quantization_config")
+    if expected_quantization is None:
+        return observed_quantization is None
+    return (
+        isinstance(observed_quantization, Mapping)
+        and all(observed_quantization.get(key) == value for key, value in expected_quantization.items())
+    )
 
 
 def _is_within(child: Path, parent: Path) -> bool:
@@ -79,6 +92,8 @@ def _is_within(child: Path, parent: Path) -> bool:
 def _candidate_config_paths(root: Path) -> list[Path]:
     """Find regular config files without descending through symlinked directories."""
 
+    if root.is_symlink():
+        return []
     try:
         root_real = root.resolve(strict=True)
     except OSError:
@@ -113,9 +128,15 @@ def resolve_model_path(spec: CandidateSpec, roots: Sequence[Path]) -> Path:
     ambiguous evidence, while symlinked children outside a supplied root are ignored.
     """
 
+    if not isinstance(spec, CandidateSpec) or isinstance(roots, (str, bytes)) or not isinstance(roots, Sequence):
+        raise RuntimeError("invalid candidate roots")
     matches: set[Path] = set()
     for root in roots:
-        for config_path in _candidate_config_paths(Path(root)):
+        try:
+            root_path = Path(root)
+        except (TypeError, ValueError):
+            continue
+        for config_path in _candidate_config_paths(root_path):
             model_path = config_path.parent.resolve()
             try:
                 _, config = _read_config(config_path)
@@ -140,8 +161,8 @@ def _infer_spec(path: Path, config: Mapping[str, Any]) -> CandidateSpec:
 
 def _weight_index(path: Path) -> Path:
     indices = sorted(
-        candidate for candidate in path.glob(f"*{_WEIGHT_INDEX_SUFFIX}")
-        if candidate.is_file() and not candidate.is_symlink()
+        candidate for candidate in path.iterdir()
+        if candidate.name in _CANONICAL_WEIGHT_INDEX_NAMES and candidate.is_file() and not candidate.is_symlink()
     )
     if len(indices) != 1:
         raise RuntimeError(f"expected exactly one weight index under {path}, found {len(indices)}")
@@ -152,6 +173,17 @@ def _weight_index(path: Path) -> Path:
         raise RuntimeError(f"cannot resolve weight index {index}: {exc}") from exc
     if not _is_within(resolved, path):
         raise RuntimeError(f"weight index escapes model root: {index}")
+    try:
+        parsed = json.loads(index.read_bytes())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"invalid weight index {index}: {exc}") from exc
+    weight_map = parsed.get("weight_map") if isinstance(parsed, Mapping) else None
+    if (
+        not isinstance(weight_map, Mapping)
+        or not weight_map
+        or any(not isinstance(key, str) or not key or not isinstance(value, str) or not value for key, value in weight_map.items())
+    ):
+        raise RuntimeError(f"invalid weight index weight_map at {index}")
     return index
 
 
@@ -159,7 +191,13 @@ def collect_static_identity(path: Path) -> dict[str, Any]:
     """Return the complete Task 1-compatible identity proof for one model root."""
 
     try:
-        model_path = Path(path).resolve(strict=True)
+        supplied_path = Path(path)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"invalid model root {path!r}: {exc}") from exc
+    if supplied_path.is_symlink():
+        raise RuntimeError(f"model root must not be a symlink: {supplied_path}")
+    try:
+        model_path = supplied_path.resolve(strict=True)
     except OSError as exc:
         raise RuntimeError(f"cannot resolve model root {path}: {exc}") from exc
     if not model_path.is_dir():
@@ -178,14 +216,17 @@ def collect_static_identity(path: Path) -> dict[str, Any]:
         "realpath": str(model_path),
         "config_sha256": hashlib.sha256(raw_bytes).hexdigest(),
         "weight_index_sha256": hashlib.sha256(index.read_bytes()).hexdigest(),
-        "config": _selected_config(raw_config),
+        "config": _selected_config(raw_config, spec),
         "raw_config": raw_config,
     }
 
 
 def _normalize_cmdline(argv: Sequence[str] | str) -> list[str]:
     if isinstance(argv, str):
-        argv = shlex.split(argv)
+        try:
+            argv = shlex.split(argv)
+        except ValueError as exc:
+            raise ProbeError(f"server command line is malformed: {exc}") from exc
     if isinstance(argv, (bytes, bytearray)) or not isinstance(argv, Sequence):
         raise ProbeError("server command line is malformed")
     normalized: list[str] = []
@@ -262,25 +303,6 @@ def _authenticated_cmdline(
     return argv
 
 
-def _default_cmdline_reader(process: Any | None) -> Sequence[str] | str:
-    if process is not None and hasattr(process, "pid"):
-        completed = subprocess.run(
-            ["ps", "-ww", "-o", "command=", "-p", str(process.pid)],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if completed.returncode == 0 and completed.stdout.strip():
-            return completed.stdout.strip()
-    completed = subprocess.run(
-        ["ps", "-ww", "-axo", "command="], check=False, capture_output=True, text=True
-    )
-    candidates = [line.strip() for line in completed.stdout.splitlines() if "vllm.entrypoints.openai.api_server" in line]
-    if len(candidates) != 1:
-        raise ProbeError(f"expected one vLLM server process, found {len(candidates)}")
-    return candidates[0]
-
-
 def _json_request(url: str, payload: Mapping[str, Any] | None, timeout_s: float) -> dict[str, Any]:
     try:
         if payload is None:
@@ -302,6 +324,8 @@ def _json_request(url: str, payload: Mapping[str, Any] | None, timeout_s: float)
 
 
 def _models_response(response: Mapping[str, Any], spec: CandidateSpec) -> dict[str, Any]:
+    if not isinstance(response, Mapping):
+        raise ProbeError("malformed /models response")
     data = response.get("data")
     if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], Mapping):
         raise ProbeError("malformed /models response")
@@ -310,11 +334,31 @@ def _models_response(response: Mapping[str, Any], spec: CandidateSpec) -> dict[s
     return dict(response)
 
 
-def _fingerprint(response: Mapping[str, Any], spec: CandidateSpec) -> dict[str, Any]:
+def _validated_chat_choice(response: Mapping[str, Any], spec: CandidateSpec, *, label: str) -> Mapping[str, Any]:
+    if not isinstance(response, Mapping) or response.get("model") != spec.served_name:
+        raise ProbeError(f"malformed {label} response model")
     choices = response.get("choices")
     if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], Mapping):
-        raise ProbeError("malformed fingerprint response")
-    logprobs = choices[0].get("logprobs")
+        raise ProbeError(f"malformed {label} response choices")
+    choice = choices[0]
+    message = choice.get("message")
+    if (
+        choice.get("finish_reason") not in _ALLOWED_FINISH_REASONS
+        or not isinstance(message, Mapping)
+        or message.get("role") != "assistant"
+        or not isinstance(message.get("content"), str)
+    ):
+        raise ProbeError(f"malformed {label} response choice")
+    usage = response.get("usage")
+    completion_tokens = usage.get("completion_tokens") if isinstance(usage, Mapping) else None
+    if isinstance(completion_tokens, bool) or not isinstance(completion_tokens, int) or completion_tokens <= 0:
+        raise ProbeError(f"malformed {label} response usage")
+    return choice
+
+
+def _fingerprint(response: Mapping[str, Any], spec: CandidateSpec) -> dict[str, Any]:
+    choice = _validated_chat_choice(response, spec, label="fingerprint")
+    logprobs = choice.get("logprobs")
     content = logprobs.get("content") if isinstance(logprobs, Mapping) else None
     if not isinstance(content, list) or not content:
         raise ProbeError("fingerprint response lacks token logprobs")
@@ -329,7 +373,7 @@ def _fingerprint(response: Mapping[str, Any], spec: CandidateSpec) -> dict[str, 
         tokens.append(item["token"])
         values.append(float(value))
     return {
-        "model": spec.served_name,
+        "model": response["model"],
         "temperature": 0.0,
         "prompt_sha256": hashlib.sha256(FINGERPRINT_PROMPT.encode()).hexdigest(),
         "tokens": tokens,
@@ -337,7 +381,8 @@ def _fingerprint(response: Mapping[str, Any], spec: CandidateSpec) -> dict[str, 
     }
 
 
-def _completion_tokens(response: Mapping[str, Any]) -> int:
+def _completion_tokens(response: Mapping[str, Any], spec: CandidateSpec) -> int:
+    _validated_chat_choice(response, spec, label="throughput")
     usage = response.get("usage")
     value = usage.get("completion_tokens") if isinstance(usage, Mapping) else None
     if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= 400:
@@ -345,22 +390,52 @@ def _completion_tokens(response: Mapping[str, Any]) -> int:
     return value
 
 
-def detect_cpu_offload(log: str) -> bool:
-    """Identify affirmative CPU-offload evidence without treating ordinary CPU text as proof."""
+def _cpu_offload_evidence(log: str) -> bool | None:
+    """Return True/False only for explicit positive/zero offload evidence."""
 
     normalized = log.casefold()
-    return (
-        "cpu offload" in normalized
-        or "cpu-offload" in normalized
-        or "offloading" in normalized and " to cpu" in normalized
-        or "--cpu-offload-gb" in normalized
-    )
+    flags = re.findall(r"--cpu-offload-gb(?:=|\s+)([0-9]+(?:\.[0-9]+)?)", normalized)
+    if flags:
+        return any(float(value) > 0 for value in flags)
+    if "cpu offload" in normalized or "cpu-offload" in normalized:
+        if re.search(r"(?:disabled|none|0(?:\.0+)?\s*(?:gib|gb)?)", normalized):
+            return False
+        if re.search(r"(?:enabled|[1-9][0-9]*(?:\.[0-9]+)?\s*(?:gib|gb)?)", normalized):
+            return True
+    if "offloading" in normalized and " to cpu" in normalized:
+        return True
+    return None
 
 
-def _process_crashed(process: Any | None) -> bool:
-    if process is None or not hasattr(process, "poll"):
-        return False
-    return process.poll() is not None
+def detect_cpu_offload(log: str) -> bool:
+    """Identify affirmative CPU-offload evidence without treating disabled/zero as positive."""
+
+    if not isinstance(log, str):
+        raise ProbeError("server log is malformed")
+    return _cpu_offload_evidence(log) is True
+
+
+def _process_crashed(process: Any) -> bool:
+    try:
+        return process.poll() is not None
+    except Exception as exc:
+        raise ProbeError(f"cannot read server process status: {type(exc).__name__}: {exc}") from exc
+
+
+def _required_evidence(
+    process: Any | None,
+    cmdline_reader: Callable[[], Sequence[str] | str] | None,
+    log_reader: Callable[[], str] | None,
+    startup_started_at: float | None,
+) -> None:
+    if process is None or not callable(getattr(process, "poll", None)) or not isinstance(getattr(process, "pid", None), int) or process.pid <= 0:
+        raise ProbeError("authenticated process handle/status is required")
+    if not callable(cmdline_reader):
+        raise ProbeError("authenticated server command line reader is required")
+    if not callable(log_reader):
+        raise ProbeError("complete server log reader is required")
+    if isinstance(startup_started_at, bool) or not isinstance(startup_started_at, (int, float)) or not math.isfinite(float(startup_started_at)):
+        raise ProbeError("actual launch timestamp is required")
 
 
 def probe_server(
@@ -382,66 +457,76 @@ def probe_server(
     be exercised against a local fake server without a GPU or external network.
     """
 
-    if timeout_s <= 0:
-        raise ValueError("timeout_s must be positive")
-    if _process_crashed(process):
-        raise ProbeError("server crashed before probe")
-    reader = cmdline_reader or (lambda: _default_cmdline_reader(process))
-    server_cmdline = _authenticated_cmdline(reader(), spec, model_path=model_path)
-    now = clock()
-    startup_elapsed = now - (startup_started_at if startup_started_at is not None else now)
-    if not math.isfinite(startup_elapsed) or startup_elapsed < 0:
-        raise ProbeError("invalid server startup clock")
-    requester = request or _json_request
-    root = base_url.rstrip("/")
-    models = _models_response(requester(root + "/models", None, timeout_s), spec)
-    if _process_crashed(process):
-        raise ProbeError("server crashed during /models probe")
-    fingerprint_response = requester(
-        root + "/chat/completions",
-        {
-            "model": spec.served_name,
-            "messages": [{"role": "user", "content": FINGERPRINT_PROMPT}],
-            "temperature": 0.0,
-            "max_tokens": 16,
-            "logprobs": True,
-            "top_logprobs": 1,
-        },
-        timeout_s,
-    )
-    fingerprint = _fingerprint(fingerprint_response, spec)
-    throughput_started = clock()
-    throughput_response = requester(
-        root + "/chat/completions",
-        {
-            "model": spec.served_name,
-            "messages": [{"role": "user", "content": "Count from one to four hundred."}],
-            "temperature": 0.0,
-            "max_tokens": 400,
-        },
-        timeout_s,
-    )
-    elapsed = clock() - throughput_started
-    if not math.isfinite(elapsed) or elapsed <= 0:
-        raise ProbeError("invalid throughput clock")
-    completion_tokens = _completion_tokens(throughput_response)
-    if _process_crashed(process):
-        raise ProbeError("server crashed during throughput probe")
-    server_log = log_reader() if log_reader is not None else ""
-    if not isinstance(server_log, str):
-        raise ProbeError("server log is malformed")
-    return {
-        "models_response": models,
-        "healthy": True,
-        "server_crashed": False,
-        "server_cmdline": server_cmdline,
-        "temperature_zero_fingerprint": fingerprint,
-        "serve_startup_elapsed_s": startup_elapsed,
-        "throughput_probe": {
-            "requested_max_tokens": 400,
-            "completion_tokens": completion_tokens,
-            "elapsed_s": elapsed,
-            "tokens_per_second": completion_tokens / elapsed,
-        },
-        "cpu_offload": detect_cpu_offload(server_log),
-    }
+    try:
+        if not isinstance(spec, CandidateSpec):
+            raise ProbeError("candidate specification is malformed")
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(float(timeout_s)) or timeout_s <= 0:
+            raise ProbeError("probe timeout is malformed")
+        _required_evidence(process, cmdline_reader, log_reader, startup_started_at)
+        assert process is not None and cmdline_reader is not None and log_reader is not None and startup_started_at is not None
+        if _process_crashed(process):
+            raise ProbeError("server crashed before probe")
+        server_cmdline = _authenticated_cmdline(cmdline_reader(), spec, model_path=model_path)
+        requester = request or _json_request
+        root = base_url.rstrip("/")
+        models = _models_response(requester(root + "/models", None, float(timeout_s)), spec)
+        if _process_crashed(process):
+            raise ProbeError("server crashed during /models probe")
+        startup_elapsed = clock() - float(startup_started_at)
+        if not math.isfinite(startup_elapsed) or startup_elapsed < 0:
+            raise ProbeError("invalid server startup clock")
+        fingerprint_response = requester(
+            root + "/chat/completions",
+            {
+                "model": spec.served_name,
+                "messages": [{"role": "user", "content": FINGERPRINT_PROMPT}],
+                "temperature": 0.0,
+                "max_tokens": 16,
+                "logprobs": True,
+                "top_logprobs": 1,
+            },
+            float(timeout_s),
+        )
+        fingerprint = _fingerprint(fingerprint_response, spec)
+        throughput_started = clock()
+        throughput_response = requester(
+            root + "/chat/completions",
+            {
+                "model": spec.served_name,
+                "messages": [{"role": "user", "content": "Count from one to four hundred."}],
+                "temperature": 0.0,
+                "max_tokens": 400,
+            },
+            float(timeout_s),
+        )
+        elapsed = clock() - throughput_started
+        if not math.isfinite(elapsed) or elapsed <= 0:
+            raise ProbeError("invalid throughput clock")
+        completion_tokens = _completion_tokens(throughput_response, spec)
+        if _process_crashed(process):
+            raise ProbeError("server crashed during throughput probe")
+        server_log = log_reader()
+        if not isinstance(server_log, str):
+            raise ProbeError("server log is malformed")
+        cpu_offload = _cpu_offload_evidence(server_log)
+        if cpu_offload is None:
+            raise ProbeError("complete proof requires affirmative zero-offload log evidence")
+        return {
+            "models_response": models,
+            "healthy": True,
+            "server_crashed": False,
+            "server_cmdline": server_cmdline,
+            "temperature_zero_fingerprint": fingerprint,
+            "serve_startup_elapsed_s": startup_elapsed,
+            "throughput_probe": {
+                "requested_max_tokens": 400,
+                "completion_tokens": completion_tokens,
+                "elapsed_s": elapsed,
+                "tokens_per_second": completion_tokens / elapsed,
+            },
+            "cpu_offload": cpu_offload,
+        }
+    except ProbeError:
+        raise
+    except Exception as exc:
+        raise ProbeError(f"probe failed: {type(exc).__name__}: {exc}") from exc
