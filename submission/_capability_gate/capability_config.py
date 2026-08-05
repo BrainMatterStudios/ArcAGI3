@@ -29,7 +29,17 @@ TARGETS = ("dc22", "m0r0", "sk48", "tr87")
 CONTROLS = ("ft09", "su15")
 PANEL = TARGETS + CONTROLS
 TERMINAL_ROW_STATES = frozenset({"won", "gave_up", "cancelled", "crashed"})
-RESULT_STAGES = frozenset({"identity_observed", "serve_failed", "serve_observed", "complete"})
+RESULT_STAGES = frozenset(
+    {
+        "identity_observed",
+        "serve_failed",
+        "serve_observed",
+        "serve_verified",
+        "driver_running",
+        "driver_failed",
+        "complete",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -195,7 +205,6 @@ def _identity_matches(identity: Any, spec: CandidateSpec) -> bool:
         return False
     config = identity.get("config")
     raw_config = identity.get("raw_config")
-    raw_config = identity.get("raw_config")
     if not isinstance(config, Mapping) or not isinstance(raw_config, Mapping):
         return False
     expected_quantization = dict(spec.config_quantization) if spec.config_quantization else None
@@ -228,15 +237,55 @@ def _row_levels(rows: Any, *, require_runtime: bool) -> tuple[dict[str, int], li
         if not _is_integer(value):
             return None
         if require_runtime:
+            environment_id = row.get("environment_id")
+            if (
+                row.get("game_id") != game
+                or not isinstance(environment_id, str)
+                or not environment_id.startswith(f"{game}-")
+                or not _is_integer(row.get("generated_tokens"))
+            ):
+                return None
             if row.get("state") not in TERMINAL_ROW_STATES or row.get("timed_out") is not False:
                 return None
             if not _is_number(row.get("wallclock_s")):
                 return None
-            if "server_crashed" in row and not isinstance(row["server_crashed"], bool):
+            if not isinstance(row.get("server_crashed"), bool):
                 return None
         levels[game] = value
         normalized.append(row)
     return levels, normalized
+
+
+def _partial_driver_rows(rows: Any) -> bool:
+    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)) or len(rows) > len(PANEL):
+        return False
+    panel_index = {game: index for index, game in enumerate(PANEL)}
+    previous_index = -1
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return False
+        game = row.get("source_game")
+        index = panel_index.get(game) if isinstance(game, str) else None
+        if index is None or index <= previous_index:
+            return False
+        if not _is_integer(row.get("levels_completed")):
+            return False
+        environment_id = row.get("environment_id")
+        if (
+            row.get("game_id") != game
+            or not isinstance(environment_id, str)
+            or not environment_id.startswith(f"{game}-")
+            or not _is_integer(row.get("generated_tokens"))
+        ):
+            return False
+        if row.get("state") not in TERMINAL_ROW_STATES or row.get("timed_out") is not False:
+            return False
+        if not _is_number(row.get("wallclock_s")) or float(row["wallclock_s"]) > GAME_BUDGET_S:
+            return False
+        if not isinstance(row.get("server_crashed"), bool):
+            return False
+        previous_index = index
+    return True
 
 
 def _protocol_metrics(protocol: Any) -> tuple[float, int, int] | None:
@@ -500,7 +549,9 @@ def _classify_candidate(result: Any, baseline: Any) -> dict[str, Any]:
             return _invalid(candidate, "stage_downgrade")
         if not _stable_serve_proofs_match(serve, identity, spec):
             return _invalid(candidate, "serve_proofs")
-    if stage == "complete" and not _serve_proofs_match(serve, identity, spec):
+    if stage == "serve_verified" and any(field in result for field in ("rows", "protocol", "driver_error")):
+        return _invalid(candidate, "stage_downgrade")
+    if stage in {"serve_verified", "driver_running", "driver_failed", "complete"} and not _serve_proofs_match(serve, identity, spec):
         return _invalid(candidate, "serve_proofs")
     if stage != "identity_observed" and not _is_number(serve.get("serve_startup_elapsed_s")):
         return _invalid(candidate, "serve_schema")
@@ -509,6 +560,21 @@ def _classify_candidate(result: Any, baseline: Any) -> dict[str, Any]:
         return _invalid(candidate, "serve_schema")
     if infra is not None:
         return _classification(candidate, "INFRA_FAILURE", [infra], protocol_rate=0.0, target_unlocks=0, target_level_gains=0, control_level_regression=0, tokens_per_second=0.0)
+    if stage == "driver_running":
+        if "driver_error" in result or not _partial_driver_rows(result.get("rows")):
+            return _invalid(candidate, "panel_rows")
+        if _protocol_metrics(result.get("protocol")) is None:
+            return _invalid(candidate, "protocol_schema")
+        return _invalid(candidate, "incomplete_result")
+    if stage == "driver_failed":
+        driver_error = result.get("driver_error")
+        if not isinstance(driver_error, str) or not driver_error.strip() or len(driver_error) > 4096:
+            return _invalid(candidate, "driver_error")
+        if not _partial_driver_rows(result.get("rows")):
+            return _invalid(candidate, "panel_rows")
+        if _protocol_metrics(result.get("protocol")) is None:
+            return _invalid(candidate, "protocol_schema")
+        return _classification(candidate, "INFRA_FAILURE", ["driver_failure"], protocol_rate=0.0, target_unlocks=0, target_level_gains=0, control_level_regression=0, tokens_per_second=0.0)
     if stage != "complete":
         return _invalid(candidate, "incomplete_result")
     elapsed_s = serve.get("serve_startup_elapsed_s")

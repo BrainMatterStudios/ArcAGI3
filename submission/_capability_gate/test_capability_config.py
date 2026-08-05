@@ -40,10 +40,14 @@ def _rows(levels: dict[str, int], *, wallclock_s: float = 283.0) -> list[dict]:
     return [
         {
             "source_game": game,
+            "game_id": game,
+            "environment_id": f"{game}-test-version",
             "levels_completed": levels[game],
+            "generated_tokens": 0,
             "wallclock_s": wallclock_s,
             "state": "gave_up",
             "timed_out": False,
+            "server_crashed": False,
         }
         for game in PANEL
     ]
@@ -399,7 +403,10 @@ def test_offload_or_server_crash_is_infrastructure_failure(valid_result, baselin
         lambda result: result["rows"].append(deepcopy(result["rows"][0])),
         lambda result: result["rows"].pop(),
         lambda result: result["rows"][0].update(source_game="not-a-panel-game"),
+        lambda result: result["rows"][0].update(game_id="not-the-source-game"),
+        lambda result: result["rows"][0].update(environment_id="wrong-version"),
         lambda result: result["rows"][0].update(levels_completed="one"),
+        lambda result: result["rows"][0].update(generated_tokens=True),
         lambda result: result["rows"][0].update(wallclock_s=float("nan")),
         lambda result: result["rows"][0].update(timed_out="no"),
         lambda result: result["protocol"].update(assistant_turns="twenty"),
@@ -648,6 +655,70 @@ def test_stage_cannot_downgrade_complete_evidence_or_hide_bad_agentworld_flags(v
     valid_result["serve"]["server_cmdline"] = valid_result["serve"]["server_cmdline"][:-1]
     assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
 
+
+def test_driver_failed_preserves_full_serve_proof_and_partial_driver_evidence(valid_result, baseline):
+    valid_result["stage"] = "driver_failed"
+    valid_result["driver_error"] = "RuntimeError: benchmark worker failed"
+    valid_result["rows"] = valid_result["rows"][:3]
+
+    classified = classify_candidate(valid_result, baseline)
+
+    assert classified["state"] == "INFRA_FAILURE"
+    assert classified["reasons"] == ["driver_failure"]
+
+
+def test_serve_verified_authenticates_full_probe_without_driver_evidence(valid_result, baseline):
+    valid_result["stage"] = "serve_verified"
+    valid_result.pop("rows")
+    valid_result.pop("protocol")
+
+    classified = classify_candidate(valid_result, baseline)
+
+    assert classified["state"] == "INVALID"
+    assert classified["reasons"] == ["incomplete_result"]
+
+
+@pytest.mark.parametrize("later_field", ["rows", "protocol", "driver_error"])
+def test_serve_verified_rejects_driver_evidence(valid_result, baseline, later_field):
+    valid_result["stage"] = "serve_verified"
+    saved = deepcopy(valid_result.get(later_field, "premature"))
+    valid_result.pop("rows")
+    valid_result.pop("protocol")
+    valid_result[later_field] = saved
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+def test_driver_running_authenticates_partial_rows_without_claiming_completion(valid_result, baseline):
+    valid_result["stage"] = "driver_running"
+    valid_result["rows"] = valid_result["rows"][:2]
+
+    classified = classify_candidate(valid_result, baseline)
+
+    assert classified["state"] == "INVALID"
+    assert classified["reasons"] == ["incomplete_result"]
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda result: result.pop("driver_error"),
+        lambda result: result.update(driver_error=""),
+        lambda result: result["serve"].pop("throughput_probe"),
+        lambda result: result["rows"].reverse(),
+        lambda result: result["rows"][0].update(state="playing"),
+        lambda result: result["protocol"].update(successful_tool_executions=21),
+    ],
+)
+def test_driver_failed_rejects_unauthenticated_or_invalid_partial_evidence(
+    valid_result, baseline, mutation
+):
+    valid_result["stage"] = "driver_failed"
+    valid_result["driver_error"] = "RuntimeError: benchmark worker failed"
+    valid_result["rows"] = valid_result["rows"][:3]
+    mutation(valid_result)
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
 
 def test_throughput_tie_break_uses_valid_probe_rate_triples(valid_result, baseline):
     agentworld = deepcopy(valid_result)

@@ -1,0 +1,523 @@
+"""Production-equivalent six-game driver for the sparse capability gate."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import os
+import pickle
+import threading
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import arc_agi
+import taaf.benchmark
+import taaf.game_api
+
+from capability_config import (
+    CONTEXT_WINDOW,
+    GAME_BUDGET_S,
+    PANEL,
+    SERVE_TIMEOUT_S,
+    TEMPERATURE,
+    TOP_K,
+    TOP_P,
+    CandidateSpec,
+)
+from serving_probe import collect_static_identity, probe_server, resolve_model_path
+
+
+RUNTIME_ATTRIBUTE_NAMES = ("max_runtime_s_per_game", "max_runtime_s")
+CAPABILITY_CONCURRENCY = 6
+
+
+def _server_not_crashed() -> bool:
+    return False
+
+
+@dataclass(frozen=True)
+class CapabilityInputs:
+    """Inject only boundaries that differ between Kaggle and local E2E tests."""
+
+    benchmark_template: taaf.benchmark.Benchmark
+    environment_dir: Path
+    model_path: Path
+    collect_identity: Callable[[Path], dict[str, Any]] = collect_static_identity
+    probe: Callable[[CandidateSpec, Path], dict[str, Any]] | None = None
+    after_atomic_write: Callable[[Path], None] | None = None
+    benchmark_runner: Callable[[taaf.benchmark.Benchmark], Any] | None = None
+    server_crashed: Callable[[], bool] = _server_not_crashed
+
+
+class _ProtocolObserver:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._values = {
+            "assistant_turns": 0,
+            "parseable_tool_attempts": 0,
+            "successful_tool_executions": 0,
+            "rejected_actions": 0,
+            "timeouts": 0,
+        }
+
+    def add(self, key: str) -> None:
+        with self._lock:
+            self._values[key] += 1
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            values = dict(self._values)
+        if not (
+            values["successful_tool_executions"] <= values["parseable_tool_attempts"] <= values["assistant_turns"]
+            and values["successful_tool_executions"] + values["rejected_actions"] <= values["parseable_tool_attempts"]
+            and values["timeouts"] <= values["assistant_turns"]
+        ):
+            raise RuntimeError(f"protocol counter invariant failed: {values}")
+        return values
+
+
+def _sandbox_rejected(result: Any) -> bool:
+    if not isinstance(result, Mapping):
+        return False
+    action_results = result.get("action_results")
+    if not isinstance(action_results, list):
+        return False
+    for action_result in action_results:
+        if not isinstance(action_result, Mapping):
+            continue
+        if not bool(action_result.get("executed")):
+            return True
+        requested = action_result.get("requested_count")
+        executed = action_result.get("executed_count")
+        if isinstance(requested, int) and isinstance(executed, int) and executed < requested:
+            return True
+    return False
+
+
+class _Instrumentation:
+    """Observe the real analyzer/tool/sandbox calls and restore them exactly."""
+
+    def __init__(self, observer: _ProtocolObserver) -> None:
+        self.observer = observer
+        self._originals: tuple[Any, ...] | None = None
+
+    def __enter__(self) -> "_Instrumentation":
+        from inference.agent import python_tool_sandbox, tool_agent
+
+        agent_cls = tool_agent.ToolAgent
+        original_chat = agent_cls._chat_completion
+        original_python = agent_cls._run_python_tool
+        original_sandbox_module = python_tool_sandbox.run_sandboxed_python
+        original_sandbox_alias = tool_agent.run_sandboxed_python
+        observer = self.observer
+
+        def observed_chat(instance: Any, *args: Any, **kwargs: Any) -> Any:
+            observer.add("assistant_turns")
+            try:
+                result = original_chat(instance, *args, **kwargs)
+            except Exception as exc:
+                if "timeout" in type(exc).__name__.casefold() or "timed out" in str(exc).casefold():
+                    observer.add("timeouts")
+                raise
+            return result
+
+        def observed_python(instance: Any, *args: Any, **kwargs: Any) -> Any:
+            observer.add("parseable_tool_attempts")
+            return original_python(instance, *args, **kwargs)
+
+        def observed_sandbox(*args: Any, **kwargs: Any) -> Any:
+            result = original_sandbox_module(*args, **kwargs)
+            error = str(result.get("error", "") if isinstance(result, Mapping) else "")
+            if "timed out" in error.casefold():
+                observer.add("timeouts")
+            elif _sandbox_rejected(result):
+                observer.add("rejected_actions")
+            elif isinstance(result, Mapping) and not error:
+                observer.add("successful_tool_executions")
+            return result
+
+        agent_cls._chat_completion = observed_chat
+        agent_cls._run_python_tool = observed_python
+        python_tool_sandbox.run_sandboxed_python = observed_sandbox
+        tool_agent.run_sandboxed_python = observed_sandbox
+        self._originals = (
+            agent_cls,
+            original_chat,
+            original_python,
+            python_tool_sandbox,
+            original_sandbox_module,
+            tool_agent,
+            original_sandbox_alias,
+        )
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        assert self._originals is not None
+        agent_cls, original_chat, original_python, sandbox_module, original_sandbox_module, tool_agent, original_sandbox_alias = self._originals
+        agent_cls._chat_completion = original_chat
+        agent_cls._run_python_tool = original_python
+        sandbox_module.run_sandboxed_python = original_sandbox_module
+        tool_agent.run_sandboxed_python = original_sandbox_alias
+
+
+def _atomic_json(path: Path, value: Mapping[str, Any], after_write: Callable[[Path], None] | None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp")
+    payload = json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    with temporary.open("w", encoding="utf-8") as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+    temporary.replace(path)
+    if after_write is not None:
+        after_write(path)
+
+
+def _frozen_config() -> dict[str, Any]:
+    return {
+        "panel": list(PANEL),
+        "game_budget_s": GAME_BUDGET_S,
+        "serve_timeout_s": SERVE_TIMEOUT_S,
+        "context_window": CONTEXT_WINDOW,
+        "temperature": TEMPERATURE,
+        "top_p": TOP_P,
+        "top_k": TOP_K,
+    }
+
+
+def _versioned_panel_ids(environment_dir: Path) -> dict[str, str]:
+    root = Path(environment_dir).resolve()
+    arcade = arc_agi.Arcade(
+        operation_mode=arc_agi.OperationMode.OFFLINE,
+        environments_dir=str(root),
+    )
+    resolved: dict[str, list[str]] = {game: [] for game in PANEL}
+    for environment in arcade.available_environments:
+        versioned_id = str(environment.game_id)
+        for game in PANEL:
+            if versioned_id.startswith(f"{game}-"):
+                resolved[game].append(versioned_id)
+    bad = {game: ids for game, ids in resolved.items() if len(ids) != 1}
+    if bad:
+        raise RuntimeError(f"panel environments must resolve exactly once: {bad}")
+    return {game: resolved[game][0] for game in PANEL}
+
+
+def _runtime_attestation(solver: Any) -> dict[str, Any]:
+    attributes = {
+        name: float(getattr(solver, name))
+        for name in RUNTIME_ATTRIBUTE_NAMES
+        if hasattr(solver, name)
+    }
+    if not attributes or any(value != float(GAME_BUDGET_S) for value in attributes.values()):
+        raise RuntimeError(f"per-game runtime attestation failed: {attributes}")
+    if getattr(solver, "concurrency", None) != CAPABILITY_CONCURRENCY:
+        raise RuntimeError("capability concurrency attestation failed")
+    return {
+        "solver_class": type(solver).__name__,
+        "concurrency": CAPABILITY_CONCURRENCY,
+        "per_game_runtime_attributes": attributes,
+    }
+
+
+def build_capability_benchmark(
+    template: taaf.benchmark.Benchmark,
+    environment_dir: Path,
+) -> tuple[taaf.benchmark.Benchmark, Mapping[str, Any]]:
+    """Clone only the ordinary duck solver and replace its run geometry."""
+
+    versioned_ids = _versioned_panel_ids(Path(environment_dir))
+    spec = taaf.game_api.ArcadeSpec(
+        operation_mode=arc_agi.OperationMode.OFFLINE,
+        environments_dir=str(Path(environment_dir).resolve()),
+    )
+    games = [
+        taaf.game_api.GameAPI(
+            env_name=versioned_ids[game],
+            external_game_id=game,
+            arcade_spec=spec,
+        )
+        for game in PANEL
+    ]
+    solver = copy.deepcopy(template.solver)
+    if solver is None:
+        raise RuntimeError("ordinary duck benchmark has no solver")
+    solver.concurrency = CAPABILITY_CONCURRENCY
+    for name in RUNTIME_ATTRIBUTE_NAMES:
+        if hasattr(solver, name):
+            setattr(solver, name, GAME_BUDGET_S)
+    attestation = _runtime_attestation(solver)
+    benchmark = taaf.benchmark.Benchmark(
+        label="capability-gate",
+        games=games,
+        solver=solver,
+        n_passes=1,
+        game_weights=None,
+    )
+    return benchmark, attestation
+
+
+def _default_inputs(candidate: CandidateSpec, working_dir: Path) -> CapabilityInputs:
+    bundle = Path(os.environ.get("TAAF_KAGGLE_BUNDLE_DIR", "")).resolve()
+    benchmark_path = bundle / "benchmark_initial.pkl"
+    if not benchmark_path.is_file():
+        raise RuntimeError("TAAF_KAGGLE_BUNDLE_DIR has no benchmark_initial.pkl")
+    with benchmark_path.open("rb") as handle:
+        benchmark_template = pickle.load(handle)
+    environment_dir = Path(
+        os.environ.get(
+            "ARC_ENVIRONMENTS_DIR",
+            "/kaggle/input/arc-prize-2026-arc-agi-3/environment_files",
+        )
+    )
+    roots = [Path(item) for item in os.environ.get("CAPABILITY_MODEL_ROOTS", "/kaggle/input").split(os.pathsep) if item]
+    model_path = resolve_model_path(candidate, roots)
+
+    pid_path = working_dir / "vllm-openai-server.pid"
+
+    def process_crashed() -> bool:
+        try:
+            pid = int(pid_path.read_text().strip())
+            os.kill(pid, 0)
+        except (OSError, ValueError):
+            return True
+        return False
+
+    def production_probe(spec: CandidateSpec, resolved_path: Path) -> dict[str, Any]:
+        pid = int(pid_path.read_text().strip())
+
+        class Process:
+            def __init__(self, process_id: int) -> None:
+                self.pid = process_id
+
+            def poll(self) -> int | None:
+                try:
+                    os.kill(self.pid, 0)
+                except OSError:
+                    return 1
+                return None
+
+        process = Process(pid)
+        cmdline_path = Path("/proc") / str(pid) / "cmdline"
+        log_path = working_dir / "vllm-openai-server.log"
+        launch_timestamp = float(os.environ["CAPABILITY_SERVE_STARTED_MONOTONIC"])
+        return probe_server(
+            "http://127.0.0.1:1234/v1",
+            spec,
+            process=process,
+            cmdline_reader=lambda: [
+                item.decode("utf-8", errors="replace")
+                for item in cmdline_path.read_bytes().split(b"\0")
+                if item
+            ],
+            log_reader=lambda: log_path.read_text(encoding="utf-8", errors="replace"),
+            startup_started_at=launch_timestamp,
+            timeout_s=30.0,
+            model_path=resolved_path,
+        )
+
+    return CapabilityInputs(
+        benchmark_template=benchmark_template,
+        environment_dir=environment_dir,
+        model_path=model_path,
+        probe=production_probe,
+        server_crashed=process_crashed,
+    )
+
+
+def _row_from_run(run: Any, environment_id: str, *, server_crashed: bool) -> dict[str, Any]:
+    levels = getattr(run, "levels_completed", None)
+    final_tokens = getattr(run, "final_generated_tokens", None)
+    history = getattr(run, "history", None)
+    wallclock = getattr(run, "final_wallclock_seconds", None)
+    state = getattr(run, "state", None)
+    if type(levels) is not int or levels < 0:
+        raise RuntimeError("game row has non-integer levels_completed")
+    if type(final_tokens) is not int or final_tokens < 0 or not isinstance(history, list):
+        raise RuntimeError("game row has invalid token evidence")
+    tokens = final_tokens
+    for record in history:
+        value = getattr(record, "generated_tokens", None)
+        if type(value) is not int or value < 0:
+            raise RuntimeError("game row has non-integer generated tokens")
+        tokens += value
+    if isinstance(wallclock, bool) or not isinstance(wallclock, (int, float)):
+        raise RuntimeError("game row has invalid wallclock")
+    wallclock = float(wallclock)
+    if not 0 <= wallclock <= GAME_BUDGET_S:
+        raise RuntimeError(f"game row exceeded {GAME_BUDGET_S}s budget")
+    if state not in {"won", "gave_up", "cancelled", "crashed"}:
+        raise RuntimeError(f"game row is not terminal: {state!r}")
+    game_id = str(getattr(run, "game_id", ""))
+    if game_id not in PANEL:
+        raise RuntimeError(f"game row has unexpected base id: {game_id!r}")
+    return {
+        "source_game": game_id,
+        "game_id": game_id,
+        "environment_id": environment_id,
+        "levels_completed": levels,
+        "generated_tokens": tokens,
+        "wallclock_s": wallclock,
+        "state": state,
+        "timed_out": False,
+        "server_crashed": server_crashed,
+    }
+
+
+def _run_coroutine(coroutine: Any) -> Any:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coroutine)
+    output: list[Any] = []
+    failure: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            output.append(asyncio.run(coroutine))
+        except BaseException as exc:  # propagate into the notebook thread
+            failure.append(exc)
+
+    thread = threading.Thread(target=target, daemon=False)
+    thread.start()
+    thread.join()
+    if failure:
+        raise failure[0]
+    return output[0] if output else None
+
+
+def run_capability_gate(
+    candidate: CandidateSpec,
+    working_dir: Path,
+    *,
+    inputs: CapabilityInputs | None = None,
+) -> dict[str, Any]:
+    """Run the authenticated ordinary-duck capability panel and persist evidence."""
+
+    if not isinstance(candidate, CandidateSpec):
+        raise TypeError("candidate must be a CandidateSpec")
+    working_path = Path(working_dir).resolve()
+    output_path = working_path / "capability_result.json"
+    runtime = inputs or _default_inputs(candidate, working_path)
+    lock = threading.RLock()
+    rows_by_game: dict[str, dict[str, Any]] = {}
+    observer = _ProtocolObserver()
+
+    result: dict[str, Any] = {
+        "stage": "identity_observed",
+        "candidate": candidate.key,
+        "identity": runtime.collect_identity(Path(runtime.model_path)),
+        "config": _frozen_config(),
+        "serve": {"healthy": False, "server_crashed": False, "cpu_offload": False},
+    }
+    _atomic_json(output_path, result, runtime.after_atomic_write)
+
+    try:
+        if runtime.probe is None:
+            raise RuntimeError("authenticated serve probe is required")
+        result["serve"] = runtime.probe(candidate, Path(runtime.model_path))
+        result["stage"] = "serve_verified"
+        _atomic_json(output_path, result, runtime.after_atomic_write)
+    except Exception as exc:
+        crashed = runtime.server_crashed()
+        if not isinstance(crashed, bool):
+            raise RuntimeError("server crash observer did not return bool") from exc
+        result["serve"] = {
+            "healthy": False,
+            "server_crashed": crashed,
+            "cpu_offload": False,
+        }
+        result["probe_error"] = f"{type(exc).__name__}: {exc}"
+        _atomic_json(output_path, result, runtime.after_atomic_write)
+        return result
+
+    try:
+        benchmark, attestation = build_capability_benchmark(
+            runtime.benchmark_template, Path(runtime.environment_dir)
+        )
+    except BaseException as exc:
+        result["rows"] = []
+        result["protocol"] = observer.snapshot()
+        result["driver_error"] = f"{type(exc).__name__}: {exc}"
+        result["stage"] = "driver_failed"
+        _atomic_json(output_path, result, runtime.after_atomic_write)
+        return result
+    benchmark.job_dir = working_path
+    result["config"]["benchmark"] = attestation
+    environment_ids = {
+        str(game.external_game_id): str(game.env_name) for game in benchmark.games
+    }
+
+    from taaf.game import Game
+
+    original_finish = Game.finish_game
+    analyzer_environment = {
+        "LOCAL_ANALYZER_MODEL_ID": candidate.served_name,
+        "INFERENCE_ANALYZER_MODEL": candidate.served_name,
+        "LOCAL_ANALYZER_BASE_URL": "http://127.0.0.1:1234/v1",
+        "OPENAI_BASE_URL": "http://127.0.0.1:1234/v1",
+        "LOCAL_ANALYZER_PROVIDER": "vllm",
+        "OPENAI_PROVIDER": "vllm",
+    }
+    original_environment = {key: os.environ.get(key) for key in analyzer_environment}
+    os.environ.update(analyzer_environment)
+
+    def persist_terminal(game: Any, *args: Any, **kwargs: Any) -> Any:
+        returned = original_finish(game, *args, **kwargs)
+        run = getattr(game, "game_run", None)
+        game_id = str(getattr(run, "game_id", ""))
+        if game_id in environment_ids:
+            crashed = runtime.server_crashed()
+            if not isinstance(crashed, bool):
+                raise RuntimeError("server crash observer did not return bool")
+            row = _row_from_run(run, environment_ids[game_id], server_crashed=crashed)
+            with lock:
+                rows_by_game[game_id] = row
+                result["rows"] = [rows_by_game[panel_game] for panel_game in PANEL if panel_game in rows_by_game]
+                result["protocol"] = observer.snapshot()
+                result["stage"] = "driver_running"
+                _atomic_json(output_path, result, runtime.after_atomic_write)
+        return returned
+
+    Game.finish_game = persist_terminal
+    try:
+        with _Instrumentation(observer):
+            runner = runtime.benchmark_runner
+            if runner is None:
+                _run_coroutine(
+                    benchmark.run(
+                        soft_end_time=None,
+                        runtime_environment=None,
+                        minimal_diagnostics=True,
+                    )
+                )
+            else:
+                value = runner(benchmark)
+                if asyncio.iscoroutine(value):
+                    _run_coroutine(value)
+        with lock:
+            result["rows"] = [rows_by_game[game] for game in PANEL if game in rows_by_game]
+            result["protocol"] = observer.snapshot()
+            if len(result["rows"]) != len(PANEL):
+                raise RuntimeError(f"benchmark produced {len(result['rows'])}/{len(PANEL)} terminal rows")
+            result["stage"] = "complete"
+            _atomic_json(output_path, result, runtime.after_atomic_write)
+        return result
+    except BaseException as exc:
+        with lock:
+            result["rows"] = [rows_by_game[game] for game in PANEL if game in rows_by_game]
+            result["protocol"] = observer.snapshot()
+            result["driver_error"] = f"{type(exc).__name__}: {exc}"
+            result["stage"] = "driver_failed"
+            _atomic_json(output_path, result, runtime.after_atomic_write)
+        return result
+    finally:
+        Game.finish_game = original_finish
+        for key, value in original_environment.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value

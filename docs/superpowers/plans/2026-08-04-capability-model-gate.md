@@ -183,6 +183,17 @@ result["protocol"] = protocol
 result["stage"] = "complete"
 ```
 
+Task 3 persists the fully proved serve object as `serve_verified` before any
+driver evidence exists. That stage authenticates the complete probe and forbids
+rows, protocol counters, or driver errors. Task 3 may then promote from it to
+`driver_running` while atomic terminal-game snapshots accumulate strict partial
+rows and protocol counters, then to `complete`; or to `driver_failed` when the
+ordinary duck benchmark or its post-serve driver fails.
+That stage retains the full authenticated serve proof, an explicit non-empty
+`driver_error`, strict protocol counters, and any terminal rows already observed
+in panel order. It is always `INFRA_FAILURE`; it must never be relabelled as an
+earlier serve stage or as `complete`.
+
 An identity-stage failure keeps only common status booleans in `serve`.
 `serve_failed` is legal only after the candidate-specific launcher argv is
 captured and may not contain `/models`, fingerprint, throughput, rows, or
@@ -225,7 +236,7 @@ Co-Authored-By: Codex <noreply@openai.com>"
 - Consumes: a healthy served model alias, `PANEL`, normal duck benchmark objects and `probe_server` output.
 - Produces: `run_capability_gate(candidate: CandidateSpec, working_dir: Path) -> dict` and `capability_result.json`.
 
-- [ ] **Step 1: Write failing protocol-accounting tests**
+- [x] **Step 1: Write failing protocol-accounting tests**
 
 ```python
 def test_protocol_rate_counts_parseable_attempts_not_assistant_turns(fake_sessions):
@@ -242,13 +253,13 @@ def test_every_panel_game_has_a_row(fake_benchmark):
     assert tuple(row["source_game"] for row in result["rows"]) == PANEL
 ```
 
-- [ ] **Step 2: Run the tests and verify the red state**
+- [x] **Step 2: Run the tests and verify the red state**
 
 Run: `.venv/bin/python -m pytest submission/_capability_gate/test_capability_driver.py -q`
 
 Expected: FAIL because the driver is absent.
 
-- [ ] **Step 3: Implement the driver using the ordinary duck harness**
+- [x] **Step 3: Implement the driver using the ordinary duck harness**
 
 Construct six offline `GameAPI` objects in the frozen order, set concurrency to six, set both supported per-game runtime attributes to 283, and leave prompts/patches at the byte-reconstructed v7 pins. Wrap the existing analyzer and sandbox call sites only to observe:
 
@@ -263,14 +274,19 @@ PROTOCOL_COUNTERS = {
 ```
 
 Write the result incrementally after serve probe and after every game so a partial infrastructure failure remains diagnosable.
+Writes are atomic. Persist `identity_observed` before the live probe, persist the
+authenticated serve proof before benchmark execution, and then persist after
+each terminal game. A generic benchmark/driver exception uses the authenticated
+`driver_failed` stage defined above, including partial rows and the explicit
+error instead of inventing a complete result.
 
-- [ ] **Step 4: Run stub-brain end-to-end tests**
+- [x] **Step 4: Run stub-brain end-to-end tests**
 
 Run: `.venv/bin/python -m pytest submission/_capability_gate/test_capability_driver.py -q`
 
 Expected: PASS for a valid action sequence, malformed Python, rejected action, timeout and partial-write case.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add submission/_capability_gate/capability_driver.py submission/_capability_gate/test_capability_driver.py
