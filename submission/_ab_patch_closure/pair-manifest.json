@@ -42,7 +42,7 @@
     "base"
   ],
   "hypothesis": "patch-closure-2026-08-04",
-  "pair_id": "patch-closure-c7558433fd2fd552c5c3956ee8bf5f66",
+  "pair_id": "patch-closure-2c55eb47b9829aa5ab79346bab9ab964",
   "positions": {
     "base": 2,
     "candidate": 1
@@ -56,15 +56,15 @@
     "executables": {
       "builder": {
         "path": "submission/_ab_patch_closure/build_patch_closure.py",
-        "sha256": "3f0b12adc14b77dfd5eb633d92fb10bc8a592ff81f9039e161ceeff3a74cbaca"
+        "sha256": "b96dfa8482884b334cd9ce8defd279ea52476d377272c780ff166d5019c6628f"
       },
       "classifier": {
         "path": "submission/_ab_patch_closure/classify.py",
-        "sha256": "a8f1e5f72954521ee0a9a6b3512b67250565249440d9b1dee7a91effc19a1e90"
+        "sha256": "35da8ed4487eb9713d4b5d26fc773972695bb98100c65ba8cf0aa4a0b290ce6b"
       },
       "config": {
         "path": "submission/_ab_patch_closure/patch_closure_config.py",
-        "sha256": "936626f19398e87897acc0270ab8319762dc8804b206a0b848f75813706eb97c"
+        "sha256": "8657ef9b7584427d5071341c2c950db963fbb5bbf3d233f9629b4c83817b71ac"
       },
       "diagnostics": {
         "path": "submission/_ab_patch_closure/patch_closure_diagnostics.py",
@@ -91,7 +91,7 @@
         "sha256": "b24d677aa4d96482b265e6a0edba036b4a0ff3a1c7d1861ef96e7d3cb1decea5"
       }
     },
-    "implementation_commit": "03eb77116a4efe6e4a48095051503602768e6ada",
+    "implementation_commit": "b6b7942b3251d40fa330bc1156148f5b3ae13828",
     "model": {
       "dataset_source": "driessmit1/vrfai-qwen3-6-27b-fp8-hf-snapshot",
       "max_model_len": 65536,
