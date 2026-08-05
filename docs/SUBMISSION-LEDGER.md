@@ -37,7 +37,7 @@ Scores: public LB (RHAE %). `nb` = code-cells sha256[:16]; `—` = UNRECOVERABLE
 
 | sub id | date | score | bytes | kernel @ version | scriptVersionId | nb | arm |
 |---|---|---|---|---|---|---|---|
-| 55268487 | 08-05 | PENDING | 0 | duck-patched @ **v7** | 339976750 | `ffb8f677cb5027d7` | exact v7 identity draw #2; gated COMPLETE + 10-minute settle; Kaggle binding recorded at birth |
+| 55268487 | 08-05 | 0.93 | 3722 | duck-patched @ **v7** | 339976750 | `ffb8f677cb5027d7` | exact v7 identity draw #2; genuine run; inside pre-registered 0.69-1.27 variance band |
 | 55224522 | 08-04 | 0.80 | 3686 | duck-patched @ **v7** (doc) | 339976750 | `ffb8f677cb5027d7` | WMR trio + slow-tick HUD fix + anti-freeze; graph/compact/playbook pinned OFF (byte-verified) |
 | 55197631 | 08-03 | **0.00** | **3411** | duck-patched @ **v5** (doc) | 339790398 | — | "WMR on depth-pack v1" — depth claim false; never played (push-race) |
 | 55187670 | 08-02 | 0.78 | 3670 | **duck-depth** @ ? | 339708857 | `a59eabbddd5c6a6a` | depth pack D1a-d |
