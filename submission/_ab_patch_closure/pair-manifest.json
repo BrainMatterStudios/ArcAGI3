@@ -42,7 +42,7 @@
     "base"
   ],
   "hypothesis": "patch-closure-2026-08-04",
-  "pair_id": "patch-closure-8ead1e6c3b9531ad26b7ecc45e09597f",
+  "pair_id": "patch-closure-008a3c1c456d770affe37cbf3e56a981",
   "positions": {
     "base": 2,
     "candidate": 1
@@ -60,7 +60,7 @@
       },
       "classifier": {
         "path": "submission/_ab_patch_closure/classify.py",
-        "sha256": "c59133075508136255001aca657f7bb9816e2468d473b883d0b8904e63417929"
+        "sha256": "35ffc2acf2023d936177586d6cecd828918f4faf0e718e2ea105401b698ce1ad"
       },
       "config": {
         "path": "submission/_ab_patch_closure/patch_closure_config.py",
@@ -99,7 +99,7 @@
         "sha256": "b24d677aa4d96482b265e6a0edba036b4a0ff3a1c7d1861ef96e7d3cb1decea5"
       }
     },
-    "implementation_commit": "90335b06839bac7f1a5b167c2a437a28c9149c98",
+    "implementation_commit": "98c877f7e092959e61cc35e9805b0db06157c63c",
     "model": {
       "dataset_source": "driessmit1/vrfai-qwen3-6-27b-fp8-hf-snapshot",
       "max_model_len": 65536,
