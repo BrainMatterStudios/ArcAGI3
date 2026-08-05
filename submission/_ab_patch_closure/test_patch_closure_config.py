@@ -29,6 +29,155 @@ EXPECTED_VERSIONED_SOURCES = OFFICIAL_VERSIONED_SOURCES + OFFICIAL_VERSIONED_SOU
 EXPECTED_VERSIONED_SOURCE_MAP = dict(zip(CLONE_IDS, EXPECTED_VERSIONED_SOURCES, strict=True))
 
 
+def _runtime_snapshot(path_token):
+    model_root = f"/kaggle/input/{path_token}-model"
+    bundle_root = f"/kaggle/input/{path_token}-bundle"
+    return {
+        "schema_version": 1,
+        "capture_phase": "benchmark_configured",
+        "analyzer": {
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "seed": -1,
+            "context_window": 32768,
+            "declared_environment": {
+                "LOCAL_ANALYZER_BASE_URL": "http://127.0.0.1:1234/v1",
+                "OPENAI_BASE_URL": "http://127.0.0.1:1234/v1",
+                "LOCAL_ANALYZER_PROVIDER": "vllm",
+                "OPENAI_PROVIDER": "vllm",
+                "LOCAL_ANALYZER_MODEL_ID": "vrfai/Qwen3.6-27B-FP8",
+                "INFERENCE_ANALYZER_MODEL": "vrfai/Qwen3.6-27B-FP8",
+                "LOCAL_ANALYZER_CONTEXT_WINDOW": "32768",
+                "LOCAL_ANALYZER_TEMPERATURE": "0.6",
+                "LOCAL_ANALYZER_TOP_P": "0.95",
+                "LOCAL_ANALYZER_TOP_K": "20",
+                "LOCAL_ANALYZER_SEED": None,
+            },
+            "resolved": {
+                "selector": "local",
+                "provider": "vllm",
+                "base_url": "http://127.0.0.1:1234/v1",
+                "model_id": "vrfai/Qwen3.6-27B-FP8",
+            },
+        },
+        "benchmark": {
+            "solver_class": "HarnessSolver",
+            "concurrency": 28,
+            "per_game_runtime_attributes": {"max_runtime_s_per_game": 7920.0},
+            "n_games": 28,
+            "n_repeats": 1,
+            "per_game_budget_s": 7920.0,
+        },
+        "model": {
+            "dataset_source": "driessmit1/vrfai-qwen3-6-27b-fp8-hf-snapshot",
+            "mount_path": model_root,
+            "real_path": model_root,
+            "config_path": f"{model_root}/config.json",
+            "config_sha256": "6122cae6a3eb778c512277fed9feba16fc81f00e8d1f1c599fe973a1b07674f7",
+            "config_identity": {
+                "architectures": ["Qwen3_5ForConditionalGeneration"],
+                "model_type": "qwen3_5",
+                "quantization": {
+                    "method": "compressed-tensors",
+                    "format": "float-quantized",
+                },
+            },
+            "server_process": {
+                "pid_file": "/kaggle/working/vllm-openai-server.pid",
+                "alive": True,
+                "argv": [
+                    "/usr/bin/python3",
+                    "-m",
+                    "vllm.entrypoints.openai.api_server",
+                    "--model",
+                    model_root,
+                    "--served-model-name",
+                    "vrfai/Qwen3.6-27B-FP8",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "1234",
+                    "--tensor-parallel-size",
+                    "1",
+                    "--enable-auto-tool-choice",
+                    "--tool-call-parser",
+                    "qwen3_coder",
+                    "--generation-config",
+                    "vllm",
+                    "--enable-prefix-caching",
+                    "--default-chat-template-kwargs",
+                    '{"preserve_thinking": true}',
+                    "--reasoning-parser",
+                    "qwen3",
+                    "--max-model-len",
+                    "65536",
+                ],
+                "parsed_flags": {
+                    "--model": model_root,
+                    "--served-model-name": "vrfai/Qwen3.6-27B-FP8",
+                    "--host": "127.0.0.1",
+                    "--port": "1234",
+                    "--tensor-parallel-size": "1",
+                    "--enable-auto-tool-choice": True,
+                    "--tool-call-parser": "qwen3_coder",
+                    "--generation-config": "vllm",
+                    "--enable-prefix-caching": True,
+                    "--default-chat-template-kwargs": '{"preserve_thinking": true}',
+                    "--reasoning-parser": "qwen3",
+                    "--max-model-len": "65536",
+                },
+            },
+            "models_api": {
+                "object": "list",
+                "cards": [
+                    {
+                        "id": "vrfai/Qwen3.6-27B-FP8",
+                        "object": "model",
+                        "owned_by": "vllm",
+                        "root": model_root,
+                        "parent": None,
+                        "max_model_len": 65536,
+                    }
+                ],
+            },
+        },
+        "bundle": {
+            "dataset_source": "ahmedmobasher86/taaf-src-hybrid",
+            "dataset_mount_path": bundle_root,
+            "path": bundle_root,
+            "real_path": bundle_root,
+            "marker_path": f"{bundle_root}/taaf-kaggle-bundle.json",
+            "marker_sha256": "52f844965b2b80de6e6ef759dfc9ffa3258f42407e0ed1788ec28ff250a7a8cb",
+            "marker": {
+                "schema_version": 1,
+                "created_at": "2026-06-12T09:57:04.082789",
+                "benchmark_label": "duck-harness-kaggle",
+                "notebook": "taaf_kaggle_run_share.ipynb",
+            },
+            "setup_commands_path": f"{bundle_root}/setup_commands.json",
+            "setup_commands_sha256": "650c2cfe94b972c38883861a2c648e4e32f35d7eefb6af43afaa5b844d0a6bf6",
+            "loaded_modules": {
+                "inference.agent.tool_agent": {
+                    "path": f"{bundle_root}/src/ARC3-Inference/inference/agent/tool_agent.py",
+                    "real_path": f"{bundle_root}/src/ARC3-Inference/inference/agent/tool_agent.py",
+                    "sha256": "535ee88b81b262fa5aedb785466ade9f3183a6417656fb6733427242baac7c9d",
+                },
+                "inference.framework.solver": {
+                    "path": f"{bundle_root}/src/ARC3-Inference/inference/framework/solver.py",
+                    "real_path": f"{bundle_root}/src/ARC3-Inference/inference/framework/solver.py",
+                    "sha256": "be99d87b20c325a0cfe9045ba616ceb2f12dd30ca22da5cb78fa5ede24cece0e",
+                },
+                "taaf.benchmark": {
+                    "path": f"{bundle_root}/src/tufa-arc-agi-framework/src/taaf/benchmark.py",
+                    "real_path": f"{bundle_root}/src/tufa-arc-agi-framework/src/taaf/benchmark.py",
+                    "sha256": "d273e8056f83a3d1557d31c50c9716ed205258c8b1ba31747367a743d51c9497",
+                },
+            },
+        },
+    }
+
+
 def _scorecard_safety(arm):
     return {
         "observation_mode": "local-competition-terminal-heartbeat-v1",
@@ -90,6 +239,7 @@ def _result(arm):
         "source_base_sha256": source_hash,
         "patch_sha256": patch_hash,
         "geometry": {"clones": 28, "per_game_s": 7920, "concurrency": 28},
+        "runtime_snapshot": _runtime_snapshot(arm),
         "identity": {
             "pair_id": pair_id,
             "execution_order": order,
@@ -472,6 +622,82 @@ def test_infra_failure_when_a_run_does_not_finish(valid_pair):
     valid_pair.candidate["completed"] = False
 
     assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "INFRA_FAILURE"
+
+
+def test_completed_result_requires_full_runtime_snapshot(valid_pair):
+    valid_pair.candidate["runtime_snapshot"]["capture_phase"] = "identity_observed"
+    valid_pair.candidate["runtime_snapshot"].pop("benchmark")
+
+    result = classify_result(valid_pair.base, valid_pair.candidate)
+
+    assert result["state"] == "INVALID"
+    assert any("runtime snapshot" in reason for reason in result["reasons"])
+
+
+def test_observed_runtime_mismatch_precedes_infrastructure_classification(valid_pair):
+    failed = valid_pair.candidate
+    failed["stage"] = "failed"
+    failed["completed"] = False
+    failed["error"] = "RuntimeError: benchmark setup failed"
+    failed["rows"] = []
+    failed.pop("patch_diagnostics")
+    failed["runtime_snapshot"]["analyzer"]["context_window"] = 65536
+
+    result = classify_result(valid_pair.base, failed)
+
+    assert result["state"] == "INVALID"
+    assert any("context_window" in reason for reason in result["reasons"])
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "reason_fragment"),
+    (
+        (("analyzer", "declared_environment", "LOCAL_ANALYZER_TEMPERATURE"), "0.7", "declared_environment"),
+        (("benchmark", "per_game_runtime_attributes"), {"max_runtime_s": 7920.0}, "per_game_runtime_attributes"),
+        (("model", "config_sha256"), "0" * 64, "config_sha256"),
+        (("model", "server_process", "alive"), False, "server process"),
+        (("model", "server_process", "parsed_flags", "--model"), "/wrong/model", "--model"),
+        (("bundle", "setup_commands_sha256"), "0" * 64, "setup_commands_sha256"),
+    ),
+)
+def test_runtime_contamination_is_invalid(valid_pair, path, value, reason_fragment):
+    target = valid_pair.candidate["runtime_snapshot"]
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+
+    result = classify_result(valid_pair.base, valid_pair.candidate)
+
+    assert result["state"] == "INVALID"
+    assert any(reason_fragment in reason for reason in result["reasons"])
+
+
+def test_authenticated_early_runtime_snapshot_can_classify_as_infrastructure(valid_pair):
+    failed = valid_pair.candidate
+    failed["stage"] = "failed"
+    failed["completed"] = False
+    failed["error"] = "RuntimeError: preamble failed"
+    failed["rows"] = []
+    failed.pop("patch_diagnostics")
+    failed["runtime_snapshot"] = {
+        "schema_version": 1,
+        "capture_phase": "run_cell_started",
+    }
+
+    assert classify_result(valid_pair.base, failed)["state"] == "INFRA_FAILURE"
+
+
+def test_cross_arm_runtime_identity_ignores_mount_roots_but_not_stable_drift(valid_pair):
+    assert valid_pair.base["runtime_snapshot"] != valid_pair.candidate["runtime_snapshot"]
+    assert classify_result(valid_pair.base, valid_pair.candidate)["state"] == "NO_GO"
+
+    valid_pair.candidate["runtime_snapshot"]["model"]["models_api"]["cards"][0][
+        "id"
+    ] = "wrong/served-alias"
+    result = classify_result(valid_pair.base, valid_pair.candidate)
+
+    assert result["state"] == "INVALID"
+    assert any("runtime" in reason for reason in result["reasons"])
 
 
 def test_zero_row_setup_error_is_infra_failure_after_envelope_authentication(valid_pair):

@@ -30,6 +30,7 @@ from patch_closure_identity import (
     DIAGNOSTICS,
     PATCHES,
     PROBE,
+    RUNTIME,
     SOURCE_BASE,
     load_pair_manifest,
     validate_pair_manifest,
@@ -221,6 +222,8 @@ import time
 import traceback
 from pathlib import Path
 
+__PATCH_CLOSURE_RUNTIME__
+
 PATCH_CLOSURE_CONTRACT = __PATCH_CLOSURE_CONTRACT__
 OFFICIAL_SOURCE_VERSION_MAP = __OFFICIAL_SOURCE_VERSION_MAP__
 EXPECTED_CLONE_SOURCE_MAP = __EXPECTED_CLONE_SOURCE_MAP__
@@ -244,6 +247,7 @@ _patch_closure_server = None
 _patch_closure_benchmark_exception = None
 _patch_closure_sources = {}
 _patch_closure_source_versions = {}
+_patch_closure_runtime_snapshot = new_runtime_snapshot()
 
 
 def _patch_closure_dump():
@@ -251,6 +255,7 @@ def _patch_closure_dump():
         **PATCH_CLOSURE_CONTRACT,
         "identity": dict(PATCH_CLOSURE_CONTRACT["identity"]),
         "source_game_versions": dict(_patch_closure_source_versions),
+        "runtime_snapshot": copy.deepcopy(_patch_closure_runtime_snapshot),
         "rows": list(_patch_closure_rows),
         "behavior": behav_report(),
         "patch_diagnostics": collect_patch_diagnostics(
@@ -292,6 +297,25 @@ try:
     import taaf.benchmark
     import taaf.competition_arcade as _patch_closure_arcade
     import taaf.game_api
+    from inference.framework import solver as _patch_closure_solver_module
+    _patch_closure_benchmark_module = taaf.benchmark
+    capture_runtime_identity(
+        _patch_closure_runtime_snapshot,
+        analyzer_module=_patch_closure_agent,
+        solver=bm.solver,
+        bundle_dir=BUNDLE_DIR,
+        input_paths=kaggle_input_paths,
+        loaded_modules={
+            "inference.agent.tool_agent": _patch_closure_agent,
+            "inference.framework.solver": _patch_closure_solver_module,
+            "taaf.benchmark": _patch_closure_benchmark_module,
+        },
+        environ=os.environ,
+        working_dir=WORKING_DIR,
+        proc_root=_runtime_proc_root,
+        process_alive=_runtime_process_alive,
+        request_json=_runtime_request_json,
+    )
     _patch_closure_env_dir = os.environ.get(
         "ARC_ENVIRONMENTS_DIR",
         "/kaggle/input/arc-prize-2026-arc-agi-3/environment_files",
@@ -336,6 +360,11 @@ try:
     for _patch_closure_attr in ("max_runtime_s_per_game", "max_runtime_s"):
         if hasattr(_patch_closure_rig.solver, _patch_closure_attr):
             setattr(_patch_closure_rig.solver, _patch_closure_attr, RIG_BUDGET)
+    capture_benchmark_runtime(
+        _patch_closure_runtime_snapshot,
+        benchmark=_patch_closure_rig,
+        per_game_budget_s=RIG_BUDGET,
+    )
 
     _patch_closure_stage = "run"
     await _patch_closure_rig.run(
@@ -390,7 +419,11 @@ finally:
             pass
 '''
     return (
-        template.replace("__PATCH_CLOSURE_CONTRACT__", repr(dict(contract)))
+        template.replace(
+            "__PATCH_CLOSURE_RUNTIME__",
+            _inline_module(RUNTIME, strip_future=True).rstrip(),
+        )
+        .replace("__PATCH_CLOSURE_CONTRACT__", repr(dict(contract)))
         .replace(
             "__OFFICIAL_SOURCE_VERSION_MAP__",
             repr(dict(OFFICIAL_SOURCE_VERSION_MAP)),

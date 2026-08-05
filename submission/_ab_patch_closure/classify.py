@@ -17,6 +17,10 @@ from patch_closure_config import (
     normalize_versioned_source_game_id,
 )
 from patch_closure_identity import DEFAULT_PAIR_MANIFEST, load_pair_manifest, validate_pair_manifest
+from patch_closure_runtime import (
+    cross_arm_runtime_invalid_reasons,
+    runtime_snapshot_invalid_reasons,
+)
 
 
 @dataclass(frozen=True)
@@ -364,6 +368,18 @@ def _cross_arm_identity_reasons(base: Any, candidate: Any) -> list[str]:
     return reasons
 
 
+def _runtime_reasons(
+    result: Mapping[str, Any], arm: str, *, require_complete: bool
+) -> list[str]:
+    return [
+        f"{arm} {reason}"
+        for reason in runtime_snapshot_invalid_reasons(
+            result.get("runtime_snapshot"),
+            require_complete=require_complete,
+        )
+    ]
+
+
 def classify_result(
     base: dict,
     candidate: dict,
@@ -384,15 +400,27 @@ def classify_result(
         return {"state": "INVALID", "reasons": invalid}
 
     assert isinstance(base, Mapping) and isinstance(candidate, Mapping)
+    invalid = (
+        _runtime_reasons(base, "base", require_complete=False)
+        + _runtime_reasons(candidate, "candidate", require_complete=False)
+        + cross_arm_runtime_invalid_reasons(
+            base.get("runtime_snapshot"), candidate.get("runtime_snapshot")
+        )
+    )
+    if invalid:
+        return {"state": "INVALID", "reasons": invalid}
+
     infra = _infra_reasons(base) + _infra_reasons(candidate)
     if infra:
         return {"state": "INFRA_FAILURE", "reasons": infra}
 
-    invalid = _completed_evidence_invalid_reasons(
-        base, "base"
-    ) + _completed_evidence_invalid_reasons(
-        candidate, "candidate"
-    ) + _cross_arm_completed_evidence_reasons(base, candidate)
+    invalid = (
+        _runtime_reasons(base, "base", require_complete=True)
+        + _runtime_reasons(candidate, "candidate", require_complete=True)
+        + _completed_evidence_invalid_reasons(base, "base")
+        + _completed_evidence_invalid_reasons(candidate, "candidate")
+        + _cross_arm_completed_evidence_reasons(base, candidate)
+    )
     if invalid:
         return {"state": "INVALID", "reasons": invalid}
 

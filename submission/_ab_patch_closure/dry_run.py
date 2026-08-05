@@ -26,6 +26,7 @@ from patch_closure_diagnostics import (
     build_scorecard_safety_evidence,
     install_scorecard_close_observer,
 )
+from patch_closure_runtime import synthetic_runtime_snapshot
 
 
 HERE = Path(__file__).resolve().parent
@@ -163,6 +164,7 @@ def dry_run_arm(arm: str, output_dir: Path) -> dict[str, Any]:
         **contract,
         "identity": dict(contract["identity"]),
         "source_game_versions": dict(EXPECTED_CLONE_VERSIONED_SOURCE_MAP),
+        "runtime_snapshot": synthetic_runtime_snapshot(arm),
         "rows": rows,
         "behavior": _behavior(rows),
         "patch_diagnostics": {

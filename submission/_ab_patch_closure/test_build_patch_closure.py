@@ -1,4 +1,5 @@
 import ast
+import copy
 import json
 import os
 import re
@@ -261,7 +262,12 @@ def test_generated_run_cell_normalizes_realistic_source_tags_and_preserves_versi
             "behav_report": lambda: {},
             "collect_patch_diagnostics": lambda *args: {},
             "json": json,
+            "copy": copy,
             "time": time,
+            "_patch_closure_runtime_snapshot": {
+                "schema_version": 1,
+                "capture_phase": "benchmark_configured",
+            },
             "_patch_closure_started": time.time(),
             "_patch_closure_benchmark_exception": None,
             "_patch_closure_completed": True,
@@ -281,6 +287,10 @@ def test_generated_run_cell_normalizes_realistic_source_tags_and_preserves_versi
     runtime["_patch_closure_dump"]()
     emitted = json.loads((tmp_path / "patch_closure_result.json").read_text())
     assert emitted["source_game_versions"] == EXPECTED_VERSIONED_SOURCE_MAP
+    assert emitted["runtime_snapshot"] == {
+        "schema_version": 1,
+        "capture_phase": "benchmark_configured",
+    }
 
 
 def test_dry_run_uses_builder_contract_and_production_behavior_schema(tmp_path):
