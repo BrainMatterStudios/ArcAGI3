@@ -27,16 +27,16 @@ Payload-review prepared-artifact commit (superseded by Fix B):
 `78622ada0cc117e97c383e1bf29f7ba43ccb39ca`
 
 Current implementation commit:
-`f222151b64af58a7e3de6cfbc2af87e829b9702d`
+`a965a2d81d62bce9d53f11f5d461b47f845f8067`
 
 Current canonical prepared-artifact commit:
-`ebdd9e0ec39241da7347b1a4739e744a63f935ff`
+`86e1cc123ca88655721e6c5fb57fa13ecadf4c02`
 
 Final local preregistration:
 
-- pair ID: `patch-closure-df600301e7acb3bc25beb1a553b038b8`
-- randomized execution order: candidate (position 1), base (position 2)
-- bound implementation commit: `f222151b64af58a7e3de6cfbc2af87e829b9702d`
+- pair ID: `patch-closure-57abd8059f7e0765b48c180d3a2aa062`
+- randomized execution order: base (position 1), candidate (position 2)
+- bound implementation commit: `a965a2d81d62bce9d53f11f5d461b47f845f8067`
 - no Kaggle command or other shared-state action was executed
 
 ### RED evidence
@@ -704,3 +704,112 @@ No Kaggle, push, merge, deployment, production database, or shared-state action
 was executed. No early setup status writer or broader failure harness was
 added; cells before the generated run cell remain outside C1's observable
 result boundary.
+
+## C1 review round 1 — attached bundle mapping
+
+Implementation commit: `a965a2d81d62bce9d53f11f5d461b47f845f8067`
+
+Canonical prepared-artifact commit:
+`86e1cc123ca88655721e6c5fb57fa13ecadf4c02`
+
+### Root cause and bounded correction
+
+The checked-in source rig still names
+`jeroencottaar/taaf-kaggle-source-share` as `DATASET_SOURCES[0]`, while both
+generated kernel metadata files attach the frozen authoritative bundle
+`ahmedmobasher86/taaf-src-hybrid`. The generated `kaggle_input_paths` therefore
+published the obsolete key even though its value came from the new bundle's
+marker-discovered mount. Runtime capture then used
+`Path(input_paths.get(BUNDLE_DATASET_SOURCE, "")).absolute()`, so a missing
+authoritative key silently became the working directory. Completed validation
+accepted a forged self-consistent `bundle.path == bundle.real_path` without
+proving either path belonged to the mapped bundle mount.
+
+The builder now replaces exactly the one reviewed obsolete bundle source in
+the setup cell of both emitted arms and refuses to build if that source anchor
+drifts. The wheelhouse and model dataset mappings are unchanged. Runtime
+capture requires a nonempty absolute mapping for
+`ahmedmobasher86/taaf-src-hybrid`, records its resolved mount, and requires the
+bundle path and bundle realpath to be contained by the mapped mount and mapped
+mount realpath. Completed validation independently requires those nonempty
+absolute mount fields and the same two containment relationships.
+
+### RED evidence
+
+The generated setup execution attack initially produced:
+
+```text
+1 failed, 18 deselected
+```
+
+It observed the obsolete `jeroencottaar/taaf-kaggle-source-share` key in the
+actual emitted setup program. The refined collector attacks produced:
+
+```text
+3 failed, 13 deselected
+```
+
+Missing, empty, and unrelated bundle mappings were all accepted. The
+classifier contamination attack produced:
+
+```text
+1 failed, 6 passed, 68 deselected
+```
+
+A completed result with an unrelated `dataset_mount_path` incorrectly
+classified `NO_GO` rather than `INVALID`.
+
+### GREEN evidence
+
+The pair identity gate was kept intact. Generated-code GREEN used real
+implementation commit `a965a2d81d62bce9d53f11f5d461b47f845f8067` and disposable
+pair `patch-closure-7204faa500f999448b7420d550d77607`. The exact review slice
+then covered both emitted arms, missing/empty/unrelated capture mappings,
+completed mount forgeries, and classifier contamination:
+
+```text
+17 passed, 94 deselected in 4.72s
+```
+
+The three directly affected modules passed before canonicalization:
+
+```text
+111 passed, 14 warnings in 50.82s
+```
+
+After committing the fresh canonical pair, final combined verification
+produced:
+
+```text
+.venv/bin/python -m pytest \
+  submission/_ab_patch_closure submission/_duck_patched -q
+260 passed, 26 skipped, 15 warnings in 130.95s
+```
+
+### Canonical pair verification
+
+The fresh preregistration is
+`patch-closure-57abd8059f7e0765b48c180d3a2aa062`, order base then candidate,
+bound to `a965a2d81d62bce9d53f11f5d461b47f845f8067`. Reload-driven regeneration
+preserved exact bytes:
+
+```text
+manifest_sha256=433750dba360ec39268ae04b3c5505fde64b6be7882199c5768bb6a99d3290fe
+base_notebook_sha256=09ef93c916a86e40a77db36f15ddbdf2b8d7f87af03e36ab95209becae667dec
+candidate_notebook_sha256=797ac9937d87a25c91abd7866b6a4874307b0a45f5c3a61c7e2532d943974552
+regeneration_byte_stable=yes
+```
+
+Derived and pinned verification both emitted:
+
+```text
+canonical_artifact_commit=86e1cc123ca88655721e6c5fb57fa13ecadf4c02
+pair_id=patch-closure-57abd8059f7e0765b48c180d3a2aa062
+execution_order=base,candidate
+tracked_drift=0
+```
+
+`git diff --check` and syntax checks exited zero. No Kaggle, push, merge,
+deployment, production database, or other shared-state action was executed.
+The model mapping remained
+`driessmit1/vrfai-qwen3-6-27b-fp8-hf-snapshot` throughout.
