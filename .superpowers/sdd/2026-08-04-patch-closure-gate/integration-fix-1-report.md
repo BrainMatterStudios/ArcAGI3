@@ -27,16 +27,16 @@ Payload-review prepared-artifact commit (superseded by Fix B):
 `78622ada0cc117e97c383e1bf29f7ba43ccb39ca`
 
 Current implementation commit:
-`b6b7942b3251d40fa330bc1156148f5b3ae13828`
+`f222151b64af58a7e3de6cfbc2af87e829b9702d`
 
 Current canonical prepared-artifact commit:
-`99cd12f0817786323a67fdaec5e00829cbd027ab`
+`ebdd9e0ec39241da7347b1a4739e744a63f935ff`
 
 Final local preregistration:
 
-- pair ID: `patch-closure-2c55eb47b9829aa5ab79346bab9ab964`
+- pair ID: `patch-closure-df600301e7acb3bc25beb1a553b038b8`
 - randomized execution order: candidate (position 1), base (position 2)
-- bound implementation commit: `b6b7942b3251d40fa330bc1156148f5b3ae13828`
+- bound implementation commit: `f222151b64af58a7e3de6cfbc2af87e829b9702d`
 - no Kaggle command or other shared-state action was executed
 
 ### RED evidence
@@ -552,3 +552,155 @@ The preparer, builder, and classifier parser checks and `git diff --check`
 exited zero. No Kaggle, push, merge, production database, or other shared-state
 action was executed. The existing offline ruling remains
 `stale_close_count=null`.
+
+## Critical fix C1 — effective runtime attestation
+
+Design commit: `f48fa60bedac4d74e94ce28fa943071bffed9bf3`
+
+Implementation-plan commit: `93ca0c9b0845c1bb16d972a099fbb2a7050e0091`
+
+Implementation commit: `f222151b64af58a7e3de6cfbc2af87e829b9702d`
+
+Canonical prepared-artifact commit:
+`ebdd9e0ec39241da7347b1a4739e744a63f935ff`
+
+### Authoritative provenance
+
+Runtime pins came only from the reviewed scored notebook/bundle and read-only
+checked Kaggle artifacts. Model dataset
+`driessmit1/vrfai-qwen3-6-27b-fp8-hf-snapshot` supplied `config.json` SHA-256
+`6122cae6a3eb778c512277fed9feba16fc81f00e8d1f1c599fe973a1b07674f7` and the
+selected Qwen 3.5 compressed-tensors/float-quantized config identity. Bundle
+dataset `ahmedmobasher86/taaf-src-hybrid` supplied marker SHA-256
+`52f844965b2b80de6e6ef759dfc9ffa3258f42407e0ed1788ec28ff250a7a8cb`, setup
+commands SHA-256
+`650c2cfe94b972c38883861a2c648e4e32f35d7eefb6af43afaa5b844d0a6bf6`, and
+loaded module hashes:
+
+```text
+inference.agent.tool_agent 535ee88b81b262fa5aedb785466ade9f3183a6417656fb6733427242baac7c9d
+inference.framework.solver be99d87b20c325a0cfe9045ba616ceb2f12dd30ca22da5cb78fa5ede24cece0e
+taaf.benchmark             d273e8056f83a3d1557d31c50c9716ed205258c8b1ba31747367a743d51c9497
+```
+
+The newer untracked `submission/_adopt` bytes were not used as authoritative
+pins. Analyzer context `32768` is intentionally distinct from the served vLLM
+`--max-model-len 65536`.
+
+### RED evidence
+
+The first classifier-order slice produced:
+
+```text
+.venv/bin/python -m pytest -q \
+  submission/_ab_patch_closure/test_patch_closure_config.py \
+  -k 'runtime_snapshot or runtime_mismatch or runtime_identity or runtime_contamination'
+9 failed, 1 passed, 64 deselected
+```
+
+Completed partial evidence incorrectly classified `NO_GO`, an observed analyzer
+context mismatch incorrectly classified `INFRA_FAILURE`, and declared
+environment, solver-attribute, config hash, process, model path, bundle hash,
+and cross-arm served-alias contamination were ignored. The collector test
+module separately failed collection with the expected
+`ModuleNotFoundError: No module named 'patch_closure_runtime'` before its
+implementation existed.
+
+Adversarial self-review added three further counterexamples after initial
+GREEN. All failed before their fixes: nonnumeric solver runtime contamination
+raised before being recorded, analyzer declarations disappeared when
+resolution raised, and a valid process/API link to a recorded model realpath
+was rejected.
+
+### GREEN evidence
+
+The immutable-byte gate used real temporary implementation commit
+`724322a8857a077e054e07c630672cebfaf42d31` and ephemeral pair
+`patch-closure-7d47340aca6244c13dac1de413605f3d`. This made actual generated
+notebook code executable during TDD without weakening pair validation:
+
+```text
+# Injected collectors plus AST-executed generated capture statements
+5 passed
+
+# Classifier ordering and contamination attacks
+10 passed, 64 deselected
+
+# Adversarial self-review counterexamples after fixes
+3 passed, 5 deselected
+```
+
+The first package run found one integration-fixture omission while executing
+the generated result dump (`1 failed, 106 passed`). After the fixture provided
+and asserted the new snapshot, the package passed `107 passed, 14 warnings`.
+Three later self-review regressions bring the current package total to 110.
+
+Final committed verification produced:
+
+```text
+.venv/bin/python -m pytest -q \
+  submission/_ab_patch_closure submission/_duck_patched
+249 passed, 26 skipped, 15 warnings in 130.06s
+
+# Focused final runtime/generated-code module
+8 passed
+
+# Focused final classifier runtime slice
+10 passed, 64 deselected
+```
+
+The production-shaped dry run wrote complete snapshots for both arms and
+returned `state=NO_GO`. Preparer, builder, and classifier parser checks and
+`git diff --check` exited zero.
+
+### Implemented runtime contract
+
+- The generated run cell creates `runtime_snapshot` before its existing run
+  `try`, progressively captures effective analyzer declarations/constants,
+  actual resolver output, scored bundle files/modules, model config, live PID
+  process argv, normalized flags, and a fresh `/v1/models` response, then
+  captures the solver/benchmark after every supported runtime assignment.
+- The three phases permit only truthful prefix evidence. Every observed field
+  is validated before infrastructure classification; authenticated earlier
+  failures may be phase-partial, while completed artifacts require full
+  `benchmark_configured` evidence.
+- The classifier requires exact effective analyzer values, `HarnessSolver`
+  geometry and sole `max_runtime_s_per_game=7920.0` support, authoritative
+  hashes/config, live process and exact launcher flag set, served alias, and
+  model-path linkage. A mismatch is `INVALID`, including with an infrastructure
+  marker.
+- Absolute mounts, realpaths, PID-file locations, and API timestamps are
+  recorded but excluded from cross-arm invariants. Process/API model roots
+  normalize only after each arm proves linkage to its own mount/realpath.
+  Stable analyzer, solver, model, config, and bundle identity must agree.
+- The runtime collector is a separately hashed pair executable. Tests inject
+  filesystem/process/API boundaries and execute AST-extracted actual capture
+  calls from a generated notebook rather than inspecting decorative text.
+
+### Canonical pair verification
+
+The fresh preregistration is
+`patch-closure-df600301e7acb3bc25beb1a553b038b8`, order candidate then base,
+bound to `f222151b64af58a7e3de6cfbc2af87e829b9702d`. Reload-driven regeneration
+preserved exact bytes:
+
+```text
+manifest_sha256=043bfc466bfac339bec09d79021e424196a59f78f7c261c11909892febbdb422
+base_notebook_sha256=b4f27786421af3e68332d24e01c70c3620d4e8d1d17ee2d5befb020971c2cbd9
+candidate_notebook_sha256=51242cad9b44fb6f1ac35411b1bacef3c3218fbb448e385b8912e581accc6440
+regeneration_byte_stable=yes
+```
+
+Derived and pinned verification both emitted:
+
+```text
+canonical_artifact_commit=ebdd9e0ec39241da7347b1a4739e744a63f935ff
+pair_id=patch-closure-df600301e7acb3bc25beb1a553b038b8
+execution_order=candidate,base
+tracked_drift=0
+```
+
+No Kaggle, push, merge, deployment, production database, or shared-state action
+was executed. No early setup status writer or broader failure harness was
+added; cells before the generated run cell remain outside C1's observable
+result boundary.
