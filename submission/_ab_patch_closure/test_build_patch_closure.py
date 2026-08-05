@@ -1,7 +1,10 @@
+import ast
 import json
 import os
+import re
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier, Event, Lock
@@ -12,6 +15,7 @@ import pytest
 from build_patch_closure import build_arm, notebook_contract
 from classify import classify_result
 from dry_run import dry_run_arm
+import patch_closure_config
 from patch_closure_config import BASE_ENV, CANDIDATE_ENV
 from patch_closure_identity import load_pair_manifest
 from patch_closure_diagnostics import (
@@ -32,6 +36,44 @@ if str(DUCK_PATCHED) not in sys.path:
     sys.path.insert(0, str(DUCK_PATCHED))
 
 
+OFFICIAL_VERSIONED_SOURCES = (
+    "ar25-0c556536",
+    "bp35-0a0ad940",
+    "cd82-fb555c5d",
+    "cn04-2fe56bfb",
+    "dc22-fdcac232",
+    "ft09-0d8bbf25",
+    "g50t-5849a774",
+    "ka59-38d34dbb",
+    "lf52-271a04aa",
+    "lp85-305b61c3",
+    "ls20-9607627b",
+    "m0r0-492f87ba",
+    "r11l-495a7899",
+    "re86-8af5384d",
+    "s5i5-18d95033",
+    "sb26-7fbdac44",
+    "sc25-635fd71a",
+    "sk48-d8078629",
+    "sp80-589a99af",
+    "su15-1944f8ab",
+    "tn36-ef4dde99",
+    "tr87-cd924810",
+    "tu93-0768757b",
+    "vc33-5430563c",
+    "wa30-ee6fef47",
+)
+EXPECTED_VERSIONED_SOURCES = OFFICIAL_VERSIONED_SOURCES + OFFICIAL_VERSIONED_SOURCES[:3]
+EXPECTED_VERSIONED_SOURCE_MAP = {
+    f"k{index:03d}": source
+    for index, source in enumerate(EXPECTED_VERSIONED_SOURCES)
+}
+EXPECTED_NORMALIZED_SOURCE_MAP = {
+    clone_id: source[:4]
+    for clone_id, source in EXPECTED_VERSIONED_SOURCE_MAP.items()
+}
+
+
 def test_dry_run_emits_classifiable_pair(tmp_path):
     """A complete dry-run pair is a valid, neutral closure result."""
     base_dir = tmp_path / "base"
@@ -42,7 +84,203 @@ def test_dry_run_emits_classifiable_pair(tmp_path):
     candidate = json.loads((candidate_dir / "patch_closure_result.json").read_text())
 
     assert base["schema_version"] == candidate["schema_version"] == 1
+    assert base["source_game_versions"] == EXPECTED_VERSIONED_SOURCE_MAP
+    assert {
+        row["clone_id"]: row["source_game_versioned"] for row in base["rows"]
+    } == EXPECTED_VERSIONED_SOURCE_MAP
     assert classify_result(base, candidate)["state"] == "NO_GO"
+
+
+def _clone_environments(versioned_sources=EXPECTED_VERSIONED_SOURCES):
+    return [
+        SimpleNamespace(
+            game_id=f"k{index:03d}",
+            private_tags=[f"taaf_source_game:{source}"],
+        )
+        for index, source in enumerate(versioned_sources)
+    ]
+
+
+def test_production_source_tag_normalizer_accepts_only_reviewed_version_ids():
+    normalize = patch_closure_config.normalize_versioned_source_game_id
+
+    assert tuple(normalize(source) for source in OFFICIAL_VERSIONED_SOURCES) == tuple(
+        source[:4] for source in OFFICIAL_VERSIONED_SOURCES
+    )
+    for rejected in (
+        "ar25",
+        "ar25-0C556536",
+        "zz99-12345678",
+        "ar25-00000000",
+        None,
+    ):
+        with pytest.raises(ValueError):
+            normalize(rejected)
+
+
+@pytest.mark.parametrize(
+    "private_tags",
+    (
+        [],
+        ["taaf_source_game:ar25-0c556536", "taaf_source_game:ar25-0c556536"],
+        ["taaf_source_game:zz99-12345678"],
+    ),
+)
+def test_production_source_tag_mapping_rejects_missing_duplicate_or_unknown_tags(
+    private_tags,
+):
+    environments = _clone_environments()
+    environments[0].private_tags = private_tags
+
+    with pytest.raises(ValueError):
+        patch_closure_config.normalized_clone_source_maps(environments)
+
+
+def _generated_run_source(notebook_path):
+    notebook = json.loads(Path(notebook_path).read_text())
+    return next(
+        "".join(cell["source"])
+        for cell in notebook["cells"]
+        if cell.get("cell_type") == "code"
+        and "# Patch-closure rig run." in "".join(cell["source"])
+    )
+
+
+def _source_map_program(run_source):
+    tree = ast.parse(run_source)
+    selected = []
+    mapping_assignment = None
+    helper_names = {
+        "normalize_versioned_source_game_id",
+        "normalized_clone_source_maps",
+    }
+    constant_names = {
+        "OFFICIAL_SOURCE_VERSION_MAP",
+        "EXPECTED_CLONE_SOURCE_MAP",
+        "EXPECTED_CLONE_VERSIONED_SOURCE_MAP",
+    }
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in helper_names:
+            selected.append(node)
+        elif isinstance(node, ast.Assign):
+            target_names = {
+                name.id
+                for target in node.targets
+                for name in ast.walk(target)
+                if isinstance(name, ast.Name)
+            }
+            if target_names & constant_names:
+                selected.append(node)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        target_names = {
+            name.id
+            for target in node.targets
+            for name in ast.walk(target)
+            if isinstance(name, ast.Name)
+        }
+        if {
+            "_patch_closure_sources",
+            "_patch_closure_source_versions",
+        } <= target_names:
+            mapping_assignment = node
+            break
+    assert mapping_assignment is not None
+    selected.append(mapping_assignment)
+    return compile(ast.fix_missing_locations(ast.Module(body=selected, type_ignores=[])), "<generated-source-map>", "exec")
+
+
+def _generated_statement_program(run_source, predicate, label):
+    tree = ast.parse(run_source)
+    statement = next(node for node in ast.walk(tree) if predicate(node))
+    return compile(
+        ast.fix_missing_locations(ast.Module(body=[statement], type_ignores=[])),
+        label,
+        "exec",
+    )
+
+
+def test_generated_run_cell_normalizes_realistic_source_tags_and_preserves_versions(tmp_path):
+    notebook = build_arm("candidate", output_root=tmp_path)
+    run_source = _generated_run_source(notebook)
+    runtime = {
+        "re": re,
+        "_patch_closure_server": SimpleNamespace(
+            _arcade=SimpleNamespace(available_environments=_clone_environments())
+        ),
+    }
+
+    exec(_source_map_program(run_source), runtime)
+
+    assert runtime["_patch_closure_sources"] == EXPECTED_NORMALIZED_SOURCE_MAP
+    assert runtime["_patch_closure_source_versions"] == EXPECTED_VERSIONED_SOURCE_MAP
+
+    runtime["_patch_closure_rows"] = []
+    runtime["_patch_closure_rig"] = SimpleNamespace(
+        game_runs=[
+            SimpleNamespace(
+                game_id=clone_id,
+                history=[{"action": "ACTION1"}],
+                levels_completed=0,
+                number_of_levels=10,
+                actions_per_level=[],
+                state="gave_up",
+                final_wallclock_seconds=1.0,
+                final_generated_tokens=30,
+            )
+            for clone_id in EXPECTED_VERSIONED_SOURCE_MAP
+        ]
+    )
+    exec(
+        _generated_statement_program(
+            run_source,
+            lambda node: isinstance(node, ast.For)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "_patch_closure_game_run",
+            "<generated-row-collection>",
+        ),
+        runtime,
+    )
+    assert {
+        row["clone_id"]: row["source_game"] for row in runtime["_patch_closure_rows"]
+    } == EXPECTED_NORMALIZED_SOURCE_MAP
+    assert {
+        row["clone_id"]: row["source_game_versioned"]
+        for row in runtime["_patch_closure_rows"]
+    } == EXPECTED_VERSIONED_SOURCE_MAP
+
+    runtime.update(
+        {
+            "PATCH_CLOSURE_CONTRACT": {
+                "identity": {},
+                "result_path": "patch_closure_result.json",
+            },
+            "Path": Path,
+            "WORKING_DIR": str(tmp_path),
+            "behav_report": lambda: {},
+            "collect_patch_diagnostics": lambda *args: {},
+            "json": json,
+            "time": time,
+            "_patch_closure_started": time.time(),
+            "_patch_closure_benchmark_exception": None,
+            "_patch_closure_completed": True,
+            "_patch_closure_stage": "completed",
+            "_patch_closure_error": None,
+        }
+    )
+    exec(
+        _generated_statement_program(
+            run_source,
+            lambda node: isinstance(node, ast.FunctionDef)
+            and node.name == "_patch_closure_dump",
+            "<generated-result-dump>",
+        ),
+        runtime,
+    )
+    runtime["_patch_closure_dump"]()
+    emitted = json.loads((tmp_path / "patch_closure_result.json").read_text())
+    assert emitted["source_game_versions"] == EXPECTED_VERSIONED_SOURCE_MAP
 
 
 def test_dry_run_uses_builder_contract_and_production_behavior_schema(tmp_path):

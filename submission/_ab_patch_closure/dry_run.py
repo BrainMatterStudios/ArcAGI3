@@ -16,7 +16,10 @@ from typing import Any
 
 from build_patch_closure import build_arm, notebook_contract
 from classify import classify_result
-from patch_closure_config import EXPECTED_CLONE_SOURCE_MAP
+from patch_closure_config import (
+    EXPECTED_CLONE_SOURCE_MAP,
+    EXPECTED_CLONE_VERSIONED_SOURCE_MAP,
+)
 from patch_closure_diagnostics import (
     AnimationQueryObserver,
     ScorecardCloseObserver,
@@ -43,6 +46,7 @@ def _rows(clones: int) -> list[dict[str, Any]]:
         {
             "clone_id": clone_id,
             "source_game": source,
+            "source_game_versioned": EXPECTED_CLONE_VERSIONED_SOURCE_MAP[clone_id],
             "levels_completed": 1,
             "levels_total": 1,
             "actions_per_level": [2],
@@ -158,6 +162,7 @@ def dry_run_arm(arm: str, output_dir: Path) -> dict[str, Any]:
     result = {
         **contract,
         "identity": dict(contract["identity"]),
+        "source_game_versions": dict(EXPECTED_CLONE_VERSIONED_SOURCE_MAP),
         "rows": rows,
         "behavior": _behavior(rows),
         "patch_diagnostics": {

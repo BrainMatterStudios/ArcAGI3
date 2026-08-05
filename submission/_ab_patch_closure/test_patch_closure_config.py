@@ -14,8 +14,19 @@ OFFICIAL_SOURCES = (
     "lp85", "ls20", "m0r0", "r11l", "re86", "s5i5", "sb26", "sc25", "sk48",
     "sp80", "su15", "tn36", "tr87", "tu93", "vc33", "wa30",
 )
+OFFICIAL_VERSIONED_SOURCES = (
+    "ar25-0c556536", "bp35-0a0ad940", "cd82-fb555c5d", "cn04-2fe56bfb",
+    "dc22-fdcac232", "ft09-0d8bbf25", "g50t-5849a774", "ka59-38d34dbb",
+    "lf52-271a04aa", "lp85-305b61c3", "ls20-9607627b", "m0r0-492f87ba",
+    "r11l-495a7899", "re86-8af5384d", "s5i5-18d95033", "sb26-7fbdac44",
+    "sc25-635fd71a", "sk48-d8078629", "sp80-589a99af", "su15-1944f8ab",
+    "tn36-ef4dde99", "tr87-cd924810", "tu93-0768757b", "vc33-5430563c",
+    "wa30-ee6fef47",
+)
 CLONE_IDS = [f"k{index:03d}" for index in range(28)]
 EXPECTED_SOURCES = OFFICIAL_SOURCES + OFFICIAL_SOURCES[:3]
+EXPECTED_VERSIONED_SOURCES = OFFICIAL_VERSIONED_SOURCES + OFFICIAL_VERSIONED_SOURCES[:3]
+EXPECTED_VERSIONED_SOURCE_MAP = dict(zip(CLONE_IDS, EXPECTED_VERSIONED_SOURCES, strict=True))
 
 
 def _scorecard_safety(arm):
@@ -94,10 +105,12 @@ def _result(arm):
         "stage": "done",
         "completed": True,
         "error": None,
+        "source_game_versions": copy.deepcopy(EXPECTED_VERSIONED_SOURCE_MAP),
         "rows": [
             {
                 "clone_id": f"k{index:03d}",
                 "source_game": source,
+                "source_game_versioned": EXPECTED_VERSIONED_SOURCES[index],
                 "levels_completed": 0,
                 "levels_total": 10,
                 "state": "gave_up",
@@ -208,6 +221,41 @@ def test_wrong_source_mapping_and_cross_arm_difference_are_invalid(valid_pair):
     assert any("clone/source mapping" in reason for reason in result["reasons"])
     assert any(
         "base and candidate clone/source mappings differ" in reason
+        for reason in result["reasons"]
+    )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ("row_missing", "row_mismatch", "map_missing", "map_mismatch"),
+)
+def test_completed_results_require_exact_versioned_source_provenance(valid_pair, mutation):
+    candidate = valid_pair.candidate
+    if mutation == "row_missing":
+        candidate["rows"][0].pop("source_game_versioned")
+    elif mutation == "row_mismatch":
+        candidate["rows"][0]["source_game_versioned"] = "bp35-0a0ad940"
+    elif mutation == "map_missing":
+        candidate.pop("source_game_versions")
+    else:
+        candidate["source_game_versions"]["k000"] = "bp35-0a0ad940"
+
+    result = classify_result(valid_pair.base, candidate)
+
+    assert result["state"] == "INVALID"
+    assert any("versioned source" in reason for reason in result["reasons"])
+
+
+def test_cross_arm_versioned_source_provenance_must_match(valid_pair):
+    candidate = valid_pair.candidate
+    candidate["rows"][0]["source_game_versioned"] = "bp35-0a0ad940"
+    candidate["source_game_versions"]["k000"] = "bp35-0a0ad940"
+
+    result = classify_result(valid_pair.base, candidate)
+
+    assert result["state"] == "INVALID"
+    assert any(
+        "base and candidate versioned source provenance differs" in reason
         for reason in result["reasons"]
     )
 

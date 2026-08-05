@@ -12,7 +12,9 @@ from patch_closure_config import (
     ARM_HYPOTHESIS,
     EXPECTED_CLONE_IDS,
     EXPECTED_CLONE_SOURCE_MAP,
+    EXPECTED_CLONE_VERSIONED_SOURCE_MAP,
     HYPOTHESIS,
+    normalize_versioned_source_game_id,
 )
 from patch_closure_identity import DEFAULT_PAIR_MANIFEST, load_pair_manifest, validate_pair_manifest
 
@@ -247,6 +249,33 @@ def _completed_evidence_invalid_reasons(
     )
     if clone_source_mapping != tuple(EXPECTED_CLONE_SOURCE_MAP.items()):
         reasons.append("clone/source mapping must match the frozen 28-clone source map")
+    source_game_versions = result.get("source_game_versions")
+    if source_game_versions != EXPECTED_CLONE_VERSIONED_SOURCE_MAP:
+        reasons.append("versioned source map must match the frozen 28-clone source map")
+    clone_versioned_source_mapping = tuple(
+        (row.get("clone_id"), row.get("source_game_versioned")) for row in rows
+    )
+    if clone_versioned_source_mapping != tuple(
+        EXPECTED_CLONE_VERSIONED_SOURCE_MAP.items()
+    ):
+        reasons.append(
+            "row versioned source mapping must match the frozen 28-clone source map"
+        )
+    for row in rows:
+        try:
+            normalized_source = normalize_versioned_source_game_id(
+                row.get("source_game_versioned")
+            )
+        except ValueError:
+            reasons.append(
+                f"clone {row.get('clone_id')!r} has invalid versioned source provenance"
+            )
+            continue
+        if normalized_source != row.get("source_game"):
+            reasons.append(
+                f"clone {row.get('clone_id')!r} versioned source does not normalize "
+                "to source_game"
+            )
     if any(str(row.get("state")) not in TERMINAL_RUN_STATES for row in rows):
         reasons.append("every clone row requires a terminal state")
     for field in ("levels_completed", "levels_total"):
@@ -268,16 +297,27 @@ def _cross_arm_completed_evidence_reasons(
     base: Mapping[str, Any], candidate: Mapping[str, Any]
 ) -> list[str]:
     mappings = []
+    versioned_provenance = []
     for result in (base, candidate):
         rows = result.get("rows")
         if not isinstance(rows, list) or any(not isinstance(row, Mapping) for row in rows):
             return []
         mappings.append(tuple((row.get("clone_id"), row.get("source_game")) for row in rows))
-    return (
-        ["base and candidate clone/source mappings differ"]
-        if mappings[0] != mappings[1]
-        else []
-    )
+        versioned_provenance.append(
+            (
+                result.get("source_game_versions"),
+                tuple(
+                    (row.get("clone_id"), row.get("source_game_versioned"))
+                    for row in rows
+                ),
+            )
+        )
+    reasons = []
+    if mappings[0] != mappings[1]:
+        reasons.append("base and candidate clone/source mappings differ")
+    if versioned_provenance[0] != versioned_provenance[1]:
+        reasons.append("base and candidate versioned source provenance differs")
+    return reasons
 
 
 def _infra_reasons(result: Mapping[str, Any]) -> list[str]:

@@ -10,11 +10,21 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import inspect
 import json
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
-from patch_closure_config import ARM_ENV, ARM_HYPOTHESIS, HYPOTHESIS
+from patch_closure_config import (
+    ARM_ENV,
+    ARM_HYPOTHESIS,
+    EXPECTED_CLONE_SOURCE_MAP,
+    EXPECTED_CLONE_VERSIONED_SOURCE_MAP,
+    HYPOTHESIS,
+    OFFICIAL_SOURCE_VERSION_MAP,
+    normalize_versioned_source_game_id,
+    normalized_clone_source_maps,
+)
 from patch_closure_identity import (
     DEFAULT_PAIR_MANIFEST,
     DIAGNOSTICS,
@@ -206,11 +216,20 @@ def _run_cell(contract: Mapping[str, Any]) -> str:
 # success and error so the closure classifier can distinguish invalid runs from NO_GO.
 import json
 import os
+import re
 import time
 import traceback
 from pathlib import Path
 
 PATCH_CLOSURE_CONTRACT = __PATCH_CLOSURE_CONTRACT__
+OFFICIAL_SOURCE_VERSION_MAP = __OFFICIAL_SOURCE_VERSION_MAP__
+EXPECTED_CLONE_SOURCE_MAP = __EXPECTED_CLONE_SOURCE_MAP__
+EXPECTED_CLONE_VERSIONED_SOURCE_MAP = __EXPECTED_CLONE_VERSIONED_SOURCE_MAP__
+
+__NORMALIZE_VERSIONED_SOURCE_GAME_ID__
+
+__NORMALIZED_CLONE_SOURCE_MAPS__
+
 RIG_GAMES = 28
 RIG_BUDGET = 7920
 RIG_REPEATS = 1
@@ -223,12 +242,15 @@ _patch_closure_rows = []
 _patch_closure_completed = False
 _patch_closure_server = None
 _patch_closure_benchmark_exception = None
+_patch_closure_sources = {}
+_patch_closure_source_versions = {}
 
 
 def _patch_closure_dump():
     result = {
         **PATCH_CLOSURE_CONTRACT,
         "identity": dict(PATCH_CLOSURE_CONTRACT["identity"]),
+        "source_game_versions": dict(_patch_closure_source_versions),
         "rows": list(_patch_closure_rows),
         "behavior": behav_report(),
         "patch_diagnostics": collect_patch_diagnostics(
@@ -295,19 +317,9 @@ try:
     _patch_closure_clones = _patch_closure_server.exposed_game_ids
     if len(_patch_closure_clones) != RIG_GAMES:
         raise RuntimeError(f"expected {RIG_GAMES} clones, got {len(_patch_closure_clones)}")
-    _patch_closure_sources = {}
-    for _patch_closure_environment in _patch_closure_server._arcade.available_environments:
-        _patch_closure_source = next(
-            (
-                str(tag).split(":", 1)[1]
-                for tag in (_patch_closure_environment.private_tags or [])
-                if str(tag).startswith("taaf_source_game:")
-            ),
-            None,
-        )
-        _patch_closure_sources[_patch_closure_environment.game_id] = _patch_closure_source
-    if any(source is None for source in _patch_closure_sources.values()):
-        raise RuntimeError(f"incomplete clone source map: {_patch_closure_sources}")
+    _patch_closure_sources, _patch_closure_source_versions = normalized_clone_source_maps(
+        _patch_closure_server._arcade.available_environments
+    )
 
     _patch_closure_stage = "build_benchmark"
     _patch_closure_games = [
@@ -340,6 +352,9 @@ try:
             {
                 "clone_id": _patch_closure_clone,
                 "source_game": _patch_closure_sources.get(_patch_closure_clone),
+                "source_game_versioned": _patch_closure_source_versions.get(
+                    _patch_closure_clone
+                ),
                 "levels_completed": getattr(_patch_closure_game_run, "levels_completed", None),
                 "levels_total": getattr(_patch_closure_game_run, "number_of_levels", None),
                 "actions_per_level": list(
@@ -374,7 +389,29 @@ finally:
         except Exception:
             pass
 '''
-    return template.replace("__PATCH_CLOSURE_CONTRACT__", repr(dict(contract)))
+    return (
+        template.replace("__PATCH_CLOSURE_CONTRACT__", repr(dict(contract)))
+        .replace(
+            "__OFFICIAL_SOURCE_VERSION_MAP__",
+            repr(dict(OFFICIAL_SOURCE_VERSION_MAP)),
+        )
+        .replace(
+            "__EXPECTED_CLONE_SOURCE_MAP__",
+            repr(dict(EXPECTED_CLONE_SOURCE_MAP)),
+        )
+        .replace(
+            "__EXPECTED_CLONE_VERSIONED_SOURCE_MAP__",
+            repr(dict(EXPECTED_CLONE_VERSIONED_SOURCE_MAP)),
+        )
+        .replace(
+            "__NORMALIZE_VERSIONED_SOURCE_GAME_ID__",
+            inspect.getsource(normalize_versioned_source_game_id).rstrip(),
+        )
+        .replace(
+            "__NORMALIZED_CLONE_SOURCE_MAPS__",
+            inspect.getsource(normalized_clone_source_maps).rstrip(),
+        )
+    )
 
 
 def _compile_notebook(notebook: Mapping[str, Any], label: str) -> None:
