@@ -813,3 +813,120 @@ tracked_drift=0
 deployment, production database, or other shared-state action was executed.
 The model mapping remained
 `driessmit1/vrfai-qwen3-6-27b-fp8-hf-snapshot` throughout.
+
+## C2 — authenticated early status and emitted failure closure
+
+Current implementation commits:
+
+- `3919eae1d896e0b32ab1e8427c2d357f819ea9c7` — bootstrap, guards, durable
+  status writer, run orchestration, dry-run/verdict changes, and initial tests.
+- `90335b06839bac7f1a5b167c2a437a28c9149c98` — real emitted serve-loop
+  subprocess execution, completed-envelope enforcement, and the live-transfer
+  README boundary.
+- `98c877f7e092959e61cc35e9805b0db06157c63c` — explicit incomplete
+  artifact-kind matrix without relaxing immutable identity or runtime checks.
+
+Current canonical prepared-artifact commit:
+`e86dda45e776fda31b0c131b55f33d59004f7d55`
+
+### Implemented contract
+
+- The generated bootstrap atomically writes an authenticated `status` envelope
+  immediately after `WORKING_DIR` exists. Guards write the truthful next stage
+  before install, input resolution, bundle preparation, serving, benchmark
+  loading, hook installation, and kernel execution.
+- Every early envelope has `status_schema_version=1`, immutable contract and
+  identity fields, `runtime_snapshot.capture_phase="notebook_started"`, empty
+  rows/source versions, `completed=false`, and no fabricated `behavior` or
+  `patch_diagnostics` fields.
+- The emitted run cell persists each transition, replaces rather than appends
+  collected rows in frozen clone order, first writes its core partial artifact
+  on an exception, and only then independently tries real behavior/diagnostic
+  enrichment. Completed artifacts are `artifact_kind="result"`; generated
+  incomplete ones remain `artifact_kind="status"`.
+- Classifier validation now requires `artifact_kind` and
+  `status_schema_version`. Completed `status` artifacts and missing kinds are
+  `INVALID`; authenticated incomplete `status` and partial `result` envelopes
+  are both `INFRA_FAILURE` after immutable/runtime validation. Thus prior
+  partial-result compatibility cannot turn an incomplete run into a verdict.
+- The dry-run uses each persisted arm pin: base animation evidence is literal
+  `0/0`, candidate is `1/1`; verdict output exposes separate
+  `metrics.graph.veto` and `metrics.graph.grinder` fields, with the sole graph
+  criterion reading `grinder_age_trigger`.
+- README now states that offline `GO` leaves `stale_close_count=null`, does not
+  observe the live Kaggle gateway or authorize transfer, and still requires an
+  attribution ablation plus separately approved live transfer probe.
+
+### RED evidence
+
+The four persisted subprocess scenarios were first run against the emitted
+notebooks:
+
+```text
+.venv/bin/python -m pytest -q \
+  submission/_ab_patch_closure/test_patch_closure_orchestration.py::test_emitted_orchestration_persists_and_classifies_from_disk --tb=short
+4 passed in 4.80s
+```
+
+They covered zero-row setup, actual setup-command/vLLM serve failure, partial
+benchmark failure, and normal completion; all reload their JSON from disk
+before classification. Review then found an untested classifier hole: mutating
+a complete candidate to `artifact_kind="status"` returned `NO_GO`.
+
+```text
+AssertionError: assert 'NO_GO' == 'INVALID'
+```
+
+After enforcing the completed-result rule, the full package exposed seven
+honest compatibility failures: previously valid partial/error fixtures start
+as `result` then set `completed=false`, while the generated C2 writer uses
+`status`. The final explicit matrix records both as truthful incomplete
+envelopes, keeps status-completed and missing-kind envelopes invalid, and does
+not weaken the identity/runtime checks that precede `INFRA_FAILURE`.
+
+### GREEN evidence
+
+```text
+# Artifact kind/status/real emitted orchestration slice
+11 passed, 77 deselected in 8.46s
+
+.venv/bin/python -m pytest -q submission/_ab_patch_closure
+140 passed, 14 warnings in 81.00s
+
+.venv/bin/python -m pytest -q \
+  submission/_ab_patch_closure submission/_duck_patched
+279 passed, 26 skipped, 15 warnings in 149.55s
+
+.venv/bin/python -m pytest -q \
+  submission/_ab_patch_closure/test_prepare_pair.py::test_prepared_notebooks_byte_match_a_reload_regeneration
+1 passed in 2.07s
+```
+
+### Canonical pair verification
+
+Fresh preregistration:
+
+- pair ID: `patch-closure-008a3c1c456d770affe37cbf3e56a981`
+- randomized execution order: candidate (position 1), base (position 2)
+- bound implementation commit: `98c877f7e092959e61cc35e9805b0db06157c63c`
+
+Reload-driven generation was byte-stable. Committed artifact bytes:
+
+```text
+manifest_sha256=62ee0a5ba843e588c4aac37215983f97ef616b6d9274e2c6b50019dd9eda2408
+base_notebook_sha256=c65f30dd80ebb6ec7b8f487317a39392469cdb36b20cdcc09fb9d65fe0347092
+candidate_notebook_sha256=546a166b159f828e7c569756a6cc8ab529b1a02d74d1978db90d011c9723e1af
+regeneration_byte_stable=yes
+```
+
+Derived and explicitly pinned verifier runs both produced:
+
+```text
+canonical_artifact_commit=e86dda45e776fda31b0c131b55f33d59004f7d55
+pair_id=patch-closure-008a3c1c456d770affe37cbf3e56a981
+execution_order=candidate,base
+tracked_drift=0
+```
+
+`git diff --check` exited zero. No Kaggle command, push, merge, deployment,
+production-database write, or other shared-state action was executed.
