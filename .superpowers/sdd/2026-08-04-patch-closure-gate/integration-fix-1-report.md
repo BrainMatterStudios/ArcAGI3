@@ -27,16 +27,16 @@ Payload-review prepared-artifact commit (superseded by Fix B):
 `78622ada0cc117e97c383e1bf29f7ba43ccb39ca`
 
 Current implementation commit:
-`03eb77116a4efe6e4a48095051503602768e6ada`
+`b6b7942b3251d40fa330bc1156148f5b3ae13828`
 
 Current canonical prepared-artifact commit:
-`c1111b587a0a3f56ccb1149ddd5f494516251c68`
+`99cd12f0817786323a67fdaec5e00829cbd027ab`
 
 Final local preregistration:
 
-- pair ID: `patch-closure-c7558433fd2fd552c5c3956ee8bf5f66`
+- pair ID: `patch-closure-2c55eb47b9829aa5ab79346bab9ab964`
 - randomized execution order: candidate (position 1), base (position 2)
-- bound implementation commit: `03eb77116a4efe6e4a48095051503602768e6ada`
+- bound implementation commit: `b6b7942b3251d40fa330bc1156148f5b3ae13828`
 - no Kaggle command or other shared-state action was executed
 
 ### RED evidence
@@ -446,3 +446,109 @@ The classifier parser check exited zero, `git diff --check` exited zero, and
 the offline scorecard ruling remains `stale_close_count=null`. No setup status
 writer, runtime snapshot validator, emitted-run-cell harness, Kaggle command,
 or other shared-state action was added or executed.
+
+## Critical fix B review round 1 — production source-tag normalization
+
+Design commit: `1c17e6f4ac912c83ba1c0288d6e61a52288986a5`
+
+Implementation-plan commit: `d58a1aaf35064b6d037dd3e13aff3f94b79498ba`
+
+Implementation commit: `b6b7942b3251d40fa330bc1156148f5b3ae13828`
+
+Canonical prepared-artifact commit:
+`99cd12f0817786323a67fdaec5e00829cbd027ab`
+
+### RED evidence
+
+The production-emitter and completed-provenance slice initially produced:
+
+```text
+.venv/bin/python -m pytest -q \
+  submission/_ab_patch_closure/test_build_patch_closure.py \
+  submission/_ab_patch_closure/test_patch_closure_config.py \
+  -k 'source_tag or versioned_source or source_game_versions'
+10 failed, 72 deselected in 3.08s
+```
+
+The shared normalizer and clone-map helper did not exist, the generated run
+cell retained the full version tag in `source_game`, and completed results
+accepted missing or changed version provenance. The generated-code regression
+builds a real notebook, executes its embedded definitions and actual producer
+assignment against all 28 production-shaped clone environments, and then
+executes the generated row collector and JSON dump. It does not assert emitted
+source text.
+
+### GREEN evidence
+
+```text
+# Focused source boundary and provenance regressions
+10 passed, 72 deselected in 2.91s
+
+# Complete builder module
+18 passed, 14 pre-existing warnings
+
+.venv/bin/python -m pytest -q submission/_ab_patch_closure
+92 passed, 14 pre-existing warnings
+
+.venv/bin/python -m pytest -q \
+  submission/_ab_patch_closure submission/_duck_patched
+231 passed, 26 skipped, 15 pre-existing warnings
+```
+
+The exact frozen version map is:
+
+```text
+k000 ar25-0c556536   k001 bp35-0a0ad940   k002 cd82-fb555c5d
+k003 cn04-2fe56bfb   k004 dc22-fdcac232   k005 ft09-0d8bbf25
+k006 g50t-5849a774   k007 ka59-38d34dbb   k008 lf52-271a04aa
+k009 lp85-305b61c3   k010 ls20-9607627b   k011 m0r0-492f87ba
+k012 r11l-495a7899   k013 re86-8af5384d   k014 s5i5-18d95033
+k015 sb26-7fbdac44   k016 sc25-635fd71a   k017 sk48-d8078629
+k018 sp80-589a99af   k019 su15-1944f8ab   k020 tn36-ef4dde99
+k021 tr87-cd924810   k022 tu93-0768757b   k023 vc33-5430563c
+k024 wa30-ee6fef47   k025 ar25-0c556536   k026 bp35-0a0ad940
+k027 cd82-fb555c5d
+```
+
+The shared normalizer requires exact lowercase
+`<four-alphanumeric>-<eight-hex>` syntax, official base membership, and the
+reviewed full version for that base. Tests reject bare IDs, uppercase hex,
+unknown bases, unreviewed hashes, non-string values, and missing, duplicate,
+or unknown clone tags. The helper requires both the normalized 28-clone map
+and preserved 28-clone map to equal their frozen contracts.
+
+Production rows now write the normalized four-character ID to `source_game`
+and the exact full ID to `source_game_versioned`; the result envelope writes
+the complete `source_game_versions` map. Completed-result classification
+validates both maps, normalizes every preserved row ID back to `source_game`,
+and requires equal provenance across arms. Authenticated infrastructure
+failures remain exempt from completed evidence, and the local dry run emits
+the same production-shaped provenance.
+
+### Canonical pair verification
+
+The fresh local preregistration is
+`patch-closure-2c55eb47b9829aa5ab79346bab9ab964`, with randomized execution
+order candidate then base and implementation binding
+`b6b7942b3251d40fa330bc1156148f5b3ae13828`. Reload-driven regeneration from
+the persisted manifest was byte-stable:
+
+```text
+base_notebook_sha256=53e0788287fa168208cf25c06f4d9c0bacabcae8da47a3abbde669bf250cacd9
+candidate_notebook_sha256=6cf50a7f3baa2103d1aa61963c5f96e159920243174eb228688bd190599dba56
+regeneration_byte_stable=yes
+```
+
+Derived and explicitly pinned canonical verification both emitted:
+
+```text
+canonical_artifact_commit=99cd12f0817786323a67fdaec5e00829cbd027ab
+pair_id=patch-closure-2c55eb47b9829aa5ab79346bab9ab964
+execution_order=candidate,base
+tracked_drift=0
+```
+
+The preparer, builder, and classifier parser checks and `git diff --check`
+exited zero. No Kaggle, push, merge, production database, or other shared-state
+action was executed. The existing offline ruling remains
+`stale_close_count=null`.
