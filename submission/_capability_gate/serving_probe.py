@@ -442,19 +442,22 @@ def _cpu_offload_evidence(log: str) -> bool | None:
         else:
             saw_zero = True
     for occurrence in re.split(r"[;\n]+", normalized):
-        if "offloading" in occurrence and " to cpu" in occurrence:
-            saw_positive = True
-        if "cpu offload" not in occurrence and "cpu-offload" not in occurrence:
+        generic_offloading = "offloading" in occurrence and " to cpu" in occurrence
+        if "cpu offload" not in occurrence and "cpu-offload" not in occurrence and not generic_offloading:
             continue
+        quantities = re.findall(r"\b([0-9]+(?:\.[0-9]+)?)\s*(?:layers?|gib|gb)\b", occurrence)
+        if quantities:
+            for quantity in quantities:
+                if float(quantity) > 0:
+                    saw_positive = True
+                else:
+                    saw_zero = True
         if re.search(r"\b(?:disabled|none)\b", occurrence):
             saw_zero = True
         if re.search(r"\benabled\b", occurrence):
             saw_positive = True
-        for quantity in re.findall(r"\b([0-9]+(?:\.[0-9]+)?)\s*(?:layers?|gib|gb)\b", occurrence):
-            if float(quantity) > 0:
-                saw_positive = True
-            else:
-                saw_zero = True
+        if generic_offloading and not quantities and not re.search(r"\b(?:disabled|none)\b", occurrence):
+            saw_positive = True
     if saw_positive:
         return True
     if saw_zero:

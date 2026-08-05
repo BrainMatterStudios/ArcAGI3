@@ -457,6 +457,9 @@ def test_live_probe_requires_affirmative_zero_offload_and_parses_disabled_zero_a
     assert detect_cpu_offload("CPU offload disabled; CPU offload enabled for 2 GiB") is True
     assert detect_cpu_offload("CPU offload enabled for 2 GiB; CPU offload disabled") is True
     assert detect_cpu_offload("CPU offload 0 layers; CPU offload disabled") is False
+    assert detect_cpu_offload("Offloading 0 layers to CPU") is False
+    assert detect_cpu_offload("Offloading 0 GiB to CPU") is False
+    assert detect_cpu_offload("Offloading 2 layers to CPU") is True
     spec = CANDIDATES["qwen36"]
     with _FakeOpenAI(model=spec.served_name) as server:
         with pytest.raises(ProbeError, match="zero-offload"):

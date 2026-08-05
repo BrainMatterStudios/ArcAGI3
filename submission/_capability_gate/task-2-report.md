@@ -66,6 +66,13 @@ integer completion usage, and one logprob entry per completion token.
 
 Focused verification: **30 passed in 15.81s**.
 
+## Review hardening — round 3
+
+Explicit zero-quantity phrases are parsed before the generic `offloading … to CPU`
+fallback. `Offloading 0 layers to CPU` and `Offloading 0 GiB to CPU` now record
+clean zero-offload evidence; a positive quantity remains affirmative offload.
+The focused regression suite reported **30 passed in 15.83s**.
+
 ## Evidence contract
 
 `resolve_model_path` accepts exactly one safe, non-symlinked config root matching
