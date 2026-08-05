@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+import inspect
 import pickle
 from pathlib import Path
+import threading
 import pytest
 
+import capability_driver
 from capability_config import (
     BASELINE_CONTRACT,
+    CAPABILITY_HARNESS_PROOF,
     CANDIDATES,
     CONTEXT_WINDOW,
     GAME_BUDGET_S,
@@ -27,6 +31,42 @@ EXPECTED_VERSIONED_IDS = (
     "ft09-0d8bbf25",
     "su15-1944f8ab",
 )
+
+
+def test_collects_the_exact_runtime_v7_and_source_byte_proof():
+    proof = capability_driver.collect_harness_proof(BUNDLE / "benchmark_initial.pkl")
+
+    assert proof == dict(CAPABILITY_HARNESS_PROOF)
+
+
+def test_prompt_source_byte_drift_stops_before_probe_and_cannot_classify(
+    tmp_path
+):
+    from inference.agent import tool_agent
+
+    source = Path(inspect.getsourcefile(tool_agent) or "")
+    mutated = tmp_path / "tool_agent.py"
+    mutated.write_bytes(source.read_bytes() + b"\n# injected prompt drift\n")
+    proof = capability_driver.collect_harness_proof(
+        BUNDLE / "benchmark_initial.pkl",
+        source_paths={"tool_agent": mutated},
+    )
+    probe_calls = []
+    inputs = _stub_inputs(tmp_path)
+    inputs = CapabilityInputs(
+        **{
+            **vars(inputs),
+            "harness_proof": proof,
+            "probe": lambda spec, path: probe_calls.append((spec, path)),
+        }
+    )
+
+    result = run_capability_gate(CANDIDATES["qwen36"], tmp_path, inputs=inputs)
+
+    assert result["stage"] == "identity_observed"
+    assert "harness identity mismatch" in result["harness_error"]
+    assert probe_calls == []
+    assert classify_candidate(result, _baseline())["state"] == "INVALID"
 
 
 def _ordinary_duck_benchmark():
@@ -157,6 +197,9 @@ def _stub_inputs(tmp_path, *, after_write=None):
         benchmark_template=template,
         environment_dir=ENVIRONMENTS,
         model_path=model_path,
+        harness_proof=capability_driver.collect_harness_proof(
+            BUNDLE / "benchmark_initial.pkl"
+        ),
         collect_identity=lambda path: _identity(CANDIDATES["qwen36"], path),
         probe=lambda spec, path: _serve(spec, path),
         after_atomic_write=after_write,
@@ -178,6 +221,121 @@ def _completion(code, *, tokens=3):
         finish_reason="tool_calls",
         usage={"completion_tokens": tokens, "total_tokens": tokens + 10},
     )
+
+
+def test_real_analyzer_requests_use_the_frozen_effective_runtime(
+    tmp_path, monkeypatch
+):
+    from inference.agent import tool_agent
+
+    observed_instances = []
+    observed_requests = []
+    observation_lock = threading.Lock()
+    original_init = tool_agent.ToolAgent.__init__
+    original_globals = {
+        name: getattr(tool_agent, name)
+        for name in (
+            "_LOCAL_ANALYZER_CONTEXT_WINDOW",
+            "_LOCAL_ANALYZER_TEMPERATURE",
+            "_LOCAL_ANALYZER_TOP_P",
+            "_LOCAL_ANALYZER_TOP_K",
+            "_ANALYZER_PASS_DIVERSITY",
+        )
+    }
+
+    def observed_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        with observation_lock:
+            observed_instances.append(
+                {
+                    "temperature": self._temperature,
+                    "top_p": self._top_p,
+                    "context_window": (
+                        self._context_budget_tokens
+                        + self._reply_reserve_tokens
+                        + self._request_safety_margin_tokens
+                    ),
+                }
+            )
+
+    class Response:
+        status_code = 200
+        text = ""
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": _completion("action(['RESET'])").message,
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"completion_tokens": 3, "total_tokens": 13},
+            }
+
+    def post(_url, *, json, **_kwargs):
+        with observation_lock:
+            observed_requests.append(dict(json))
+        return Response()
+
+    monkeypatch.setenv("LOCAL_ANALYZER_TEMPERATURE", "9.0")
+    monkeypatch.setenv("LOCAL_ANALYZER_TOP_P", "0.1")
+    monkeypatch.setenv("LOCAL_ANALYZER_TOP_K", "1")
+    monkeypatch.setenv("LOCAL_ANALYZER_CONTEXT_WINDOW", "1024")
+    monkeypatch.setenv("ANALYZER_PASS_DIVERSITY", "true")
+    monkeypatch.setattr(tool_agent.ToolAgent, "__init__", observed_init)
+    monkeypatch.setattr(tool_agent.requests, "post", post)
+
+    result = run_capability_gate(
+        CANDIDATES["qwen36"], tmp_path, inputs=_stub_inputs(tmp_path)
+    )
+
+    assert result["stage"] == "complete"
+    assert len(observed_instances) >= len(PANEL)
+    assert observed_instances == [
+        {"temperature": 0.6, "top_p": 0.95, "context_window": 65536}
+    ] * len(observed_instances)
+    assert len(observed_requests) == len(PANEL)
+    assert all(request["temperature"] == 0.6 for request in observed_requests)
+    assert all(request["top_p"] == 0.95 for request in observed_requests)
+    assert all(request["top_k"] == 20 for request in observed_requests)
+    assert result["config"]["analyzer_runtime"] == {
+        "context_window": 65536,
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "pass_diversity": False,
+    }
+    assert __import__("os").environ["LOCAL_ANALYZER_TEMPERATURE"] == "9.0"
+    assert __import__("os").environ["ANALYZER_PASS_DIVERSITY"] == "true"
+    assert {
+        name: getattr(tool_agent, name) for name in original_globals
+    } == original_globals
+
+
+def test_effective_analyzer_runtime_mismatch_hard_fails_before_play(
+    tmp_path, monkeypatch
+):
+    from inference.agent import tool_agent
+
+    monkeypatch.setattr(tool_agent, "_pass_sampling", lambda _pass_index: (0.3, 0.9))
+    monkeypatch.setattr(
+        tool_agent.ToolAgent,
+        "_chat_completion",
+        lambda self, messages, **kwargs: _completion("action(['RESET'])"),
+    )
+
+    result = run_capability_gate(
+        CANDIDATES["qwen36"], tmp_path, inputs=_stub_inputs(tmp_path)
+    )
+
+    assert result["stage"] == "driver_failed"
+    assert result["rows"] == []
+    assert "effective analyzer runtime mismatch" in result["driver_error"]
+    assert classify_candidate(result, _baseline())["state"] == "INFRA_FAILURE"
 
 
 def test_stub_brain_executes_real_driver_games_and_persists_every_terminal_atomically(
@@ -434,6 +592,70 @@ def test_post_serve_driver_setup_failure_is_persisted_without_stage_downgrade(tm
     }
     assert "panel environments" in result["driver_error"]
     assert classify_candidate(result, _baseline())["state"] == "INFRA_FAILURE"
+
+
+def test_oversized_setup_error_is_bounded_and_still_classifies_infrastructure(
+    tmp_path
+):
+    class ExplodingSolver:
+        def __deepcopy__(self, _memo):
+            raise RuntimeError("setup detail " + "s" * 6000)
+
+    inputs = _stub_inputs(tmp_path)
+    inputs.benchmark_template.solver = ExplodingSolver()
+
+    result = run_capability_gate(CANDIDATES["qwen36"], tmp_path, inputs=inputs)
+
+    assert result["stage"] == "driver_failed"
+    assert 0 < len(result["driver_error"]) <= 4096
+    assert result["driver_error"].startswith("RuntimeError: setup detail ")
+    assert result["driver_error"].endswith("...[truncated]")
+    assert classify_candidate(result, _baseline())["state"] == "INFRA_FAILURE"
+
+
+def test_oversized_mid_benchmark_error_keeps_rows_and_classifies_infrastructure(
+    tmp_path, monkeypatch
+):
+    from inference.agent import tool_agent
+
+    monkeypatch.setattr(
+        tool_agent.ToolAgent,
+        "_chat_completion",
+        lambda self, messages, **kwargs: _completion("action(['RESET'])"),
+    )
+    inputs = _stub_inputs(tmp_path)
+
+    async def partial_runner(benchmark):
+        benchmark.games = benchmark.games[:3]
+        await benchmark.run(minimal_diagnostics=True)
+        raise RuntimeError("worker detail " + "w" * 6000)
+
+    inputs = CapabilityInputs(**{**vars(inputs), "benchmark_runner": partial_runner})
+
+    result = run_capability_gate(CANDIDATES["qwen36"], tmp_path, inputs=inputs)
+
+    assert result["stage"] == "driver_failed"
+    assert tuple(row["source_game"] for row in result["rows"]) == PANEL[:3]
+    assert 0 < len(result["driver_error"]) <= 4096
+    assert result["driver_error"].startswith("RuntimeError: worker detail ")
+    assert result["driver_error"].endswith("...[truncated]")
+    assert classify_candidate(result, _baseline())["state"] == "INFRA_FAILURE"
+
+
+@pytest.mark.parametrize("signal", [KeyboardInterrupt, SystemExit])
+def test_process_control_exceptions_are_restored_and_re_raised(tmp_path, signal):
+    inputs = _stub_inputs(tmp_path)
+
+    def interrupt(_benchmark):
+        raise signal("stop now")
+
+    inputs = CapabilityInputs(**{**vars(inputs), "benchmark_runner": interrupt})
+
+    with pytest.raises(signal, match="stop now"):
+        run_capability_gate(CANDIDATES["qwen36"], tmp_path, inputs=inputs)
+
+    persisted = json.loads((tmp_path / "capability_result.json").read_text())
+    assert persisted["stage"] == "serve_verified"
 
 
 def test_normal_real_driver_output_composes_with_task1_classifier(tmp_path, monkeypatch):

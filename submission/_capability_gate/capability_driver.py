@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
+import inspect
 import json
 import os
 import pickle
@@ -18,6 +20,8 @@ import taaf.benchmark
 import taaf.game_api
 
 from capability_config import (
+    CAPABILITY_ANALYZER_RUNTIME,
+    CAPABILITY_HARNESS_PROOF,
     CONTEXT_WINDOW,
     GAME_BUDGET_S,
     PANEL,
@@ -32,10 +36,52 @@ from serving_probe import collect_static_identity, probe_server, resolve_model_p
 
 RUNTIME_ATTRIBUTE_NAMES = ("max_runtime_s_per_game", "max_runtime_s")
 CAPABILITY_CONCURRENCY = 6
+MAX_DRIVER_ERROR_CHARS = 4096
+ANALYZER_RUNTIME = dict(CAPABILITY_ANALYZER_RUNTIME)
 
 
 def _server_not_crashed() -> bool:
     return False
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _format_error(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {exc}"
+    suffix = "...[truncated]"
+    if len(text) > MAX_DRIVER_ERROR_CHARS:
+        return text[: MAX_DRIVER_ERROR_CHARS - len(suffix)] + suffix
+    return text
+
+
+def collect_harness_proof(
+    benchmark_path: Path,
+    *,
+    source_paths: Mapping[str, Path] | None = None,
+) -> dict[str, str]:
+    """Hash the exact ordinary benchmark and execution sources used at runtime."""
+
+    from inference.agent import python_tool_sandbox, tool_agent
+    from inference.framework import solver
+
+    defaults = {
+        "tool_agent": Path(inspect.getsourcefile(tool_agent) or ""),
+        "solver": Path(inspect.getsourcefile(solver) or ""),
+        "sandbox": Path(inspect.getsourcefile(python_tool_sandbox) or ""),
+    }
+    if source_paths is not None:
+        defaults.update({key: Path(value) for key, value in source_paths.items()})
+    return {
+        "v7_patch_sha256": CAPABILITY_HARNESS_PROOF["v7_patch_sha256"],
+        "v7_config_sha256": CAPABILITY_HARNESS_PROOF["v7_config_sha256"],
+        "v7_notebook_sha256": CAPABILITY_HARNESS_PROOF["v7_notebook_sha256"],
+        "benchmark_sha256": _sha256_file(Path(benchmark_path)),
+        "tool_agent_sha256": _sha256_file(defaults["tool_agent"]),
+        "solver_sha256": _sha256_file(defaults["solver"]),
+        "sandbox_sha256": _sha256_file(defaults["sandbox"]),
+    }
 
 
 @dataclass(frozen=True)
@@ -45,6 +91,7 @@ class CapabilityInputs:
     benchmark_template: taaf.benchmark.Benchmark
     environment_dir: Path
     model_path: Path
+    harness_proof: Mapping[str, str]
     collect_identity: Callable[[Path], dict[str, Any]] = collect_static_identity
     probe: Callable[[CandidateSpec, Path], dict[str, Any]] | None = None
     after_atomic_write: Callable[[Path], None] | None = None
@@ -95,6 +142,25 @@ def _sandbox_rejected(result: Any) -> bool:
         if isinstance(requested, int) and isinstance(executed, int) and executed < requested:
             return True
     return False
+
+
+def _attest_effective_analyzer_runtime(analyzer: Any, tool_agent: Any) -> None:
+    context_parts = (
+        getattr(analyzer, "_context_budget_tokens", None),
+        getattr(analyzer, "_reply_reserve_tokens", None),
+        getattr(analyzer, "_request_safety_margin_tokens", None),
+    )
+    observed = {
+        "context_window": sum(context_parts)
+        if all(type(value) is int for value in context_parts)
+        else None,
+        "temperature": getattr(analyzer, "_temperature", None),
+        "top_p": getattr(analyzer, "_top_p", None),
+        "top_k": getattr(tool_agent, "_LOCAL_ANALYZER_TOP_K", None),
+        "pass_diversity": getattr(tool_agent, "_ANALYZER_PASS_DIVERSITY", None),
+    }
+    if observed != ANALYZER_RUNTIME:
+        raise RuntimeError(f"effective analyzer runtime mismatch: {observed}")
 
 
 class _Instrumentation:
@@ -176,7 +242,7 @@ def _atomic_json(path: Path, value: Mapping[str, Any], after_write: Callable[[Pa
         after_write(path)
 
 
-def _frozen_config() -> dict[str, Any]:
+def _frozen_config(harness_proof: Mapping[str, str]) -> dict[str, Any]:
     return {
         "panel": list(PANEL),
         "game_budget_s": GAME_BUDGET_S,
@@ -185,6 +251,8 @@ def _frozen_config() -> dict[str, Any]:
         "temperature": TEMPERATURE,
         "top_p": TOP_P,
         "top_k": TOP_K,
+        "analyzer_runtime": dict(ANALYZER_RUNTIME),
+        "harness_proof": dict(harness_proof),
     }
 
 
@@ -323,6 +391,7 @@ def _default_inputs(candidate: CandidateSpec, working_dir: Path) -> CapabilityIn
         benchmark_template=benchmark_template,
         environment_dir=environment_dir,
         model_path=model_path,
+        harness_proof=collect_harness_proof(benchmark_path),
         probe=production_probe,
         server_crashed=process_crashed,
     )
@@ -410,10 +479,14 @@ def run_capability_gate(
         "stage": "identity_observed",
         "candidate": candidate.key,
         "identity": runtime.collect_identity(Path(runtime.model_path)),
-        "config": _frozen_config(),
+        "config": _frozen_config(runtime.harness_proof),
         "serve": {"healthy": False, "server_crashed": False, "cpu_offload": False},
     }
     _atomic_json(output_path, result, runtime.after_atomic_write)
+    if dict(runtime.harness_proof) != dict(CAPABILITY_HARNESS_PROOF):
+        result["harness_error"] = "RuntimeError: harness identity mismatch"
+        _atomic_json(output_path, result, runtime.after_atomic_write)
+        return result
 
     try:
         if runtime.probe is None:
@@ -430,7 +503,7 @@ def run_capability_gate(
             "server_crashed": crashed,
             "cpu_offload": False,
         }
-        result["probe_error"] = f"{type(exc).__name__}: {exc}"
+        result["probe_error"] = _format_error(exc)
         _atomic_json(output_path, result, runtime.after_atomic_write)
         return result
 
@@ -438,10 +511,10 @@ def run_capability_gate(
         benchmark, attestation = build_capability_benchmark(
             runtime.benchmark_template, Path(runtime.environment_dir)
         )
-    except BaseException as exc:
+    except Exception as exc:
         result["rows"] = []
         result["protocol"] = observer.snapshot()
-        result["driver_error"] = f"{type(exc).__name__}: {exc}"
+        result["driver_error"] = _format_error(exc)
         result["stage"] = "driver_failed"
         _atomic_json(output_path, result, runtime.after_atomic_write)
         return result
@@ -461,9 +534,33 @@ def run_capability_gate(
         "OPENAI_BASE_URL": "http://127.0.0.1:1234/v1",
         "LOCAL_ANALYZER_PROVIDER": "vllm",
         "OPENAI_PROVIDER": "vllm",
+        "LOCAL_ANALYZER_CONTEXT_WINDOW": str(CONTEXT_WINDOW),
+        "LOCAL_ANALYZER_TEMPERATURE": str(TEMPERATURE),
+        "LOCAL_ANALYZER_TOP_P": str(TOP_P),
+        "LOCAL_ANALYZER_TOP_K": str(TOP_K),
+        "ANALYZER_PASS_DIVERSITY": "0",
     }
     original_environment = {key: os.environ.get(key) for key in analyzer_environment}
     os.environ.update(analyzer_environment)
+    from inference.agent import tool_agent as analyzer_tool_agent
+
+    analyzer_globals = {
+        "_LOCAL_ANALYZER_CONTEXT_WINDOW": CONTEXT_WINDOW,
+        "_LOCAL_ANALYZER_TEMPERATURE": TEMPERATURE,
+        "_LOCAL_ANALYZER_TOP_P": TOP_P,
+        "_LOCAL_ANALYZER_TOP_K": TOP_K,
+        "_ANALYZER_PASS_DIVERSITY": False,
+    }
+    original_analyzer_globals = {
+        key: getattr(analyzer_tool_agent, key) for key in analyzer_globals
+    }
+    for key, value in analyzer_globals.items():
+        setattr(analyzer_tool_agent, key, value)
+    if any(
+        getattr(analyzer_tool_agent, key) != value
+        for key, value in analyzer_globals.items()
+    ):
+        raise RuntimeError("could not enforce frozen analyzer runtime")
 
     def persist_terminal(game: Any, *args: Any, **kwargs: Any) -> Any:
         returned = original_finish(game, *args, **kwargs)
@@ -484,6 +581,10 @@ def run_capability_gate(
 
     Game.finish_game = persist_terminal
     try:
+        preflight_analyzer = benchmark.solver._make_analyzer(
+            benchmark.games[0], 0, pass_index=0
+        )
+        _attest_effective_analyzer_runtime(preflight_analyzer, analyzer_tool_agent)
         with _Instrumentation(observer):
             runner = runtime.benchmark_runner
             if runner is None:
@@ -506,11 +607,11 @@ def run_capability_gate(
             result["stage"] = "complete"
             _atomic_json(output_path, result, runtime.after_atomic_write)
         return result
-    except BaseException as exc:
+    except Exception as exc:
         with lock:
             result["rows"] = [rows_by_game[game] for game in PANEL if game in rows_by_game]
             result["protocol"] = observer.snapshot()
-            result["driver_error"] = f"{type(exc).__name__}: {exc}"
+            result["driver_error"] = _format_error(exc)
             result["stage"] = "driver_failed"
             _atomic_json(output_path, result, runtime.after_atomic_write)
         return result
@@ -521,3 +622,5 @@ def run_capability_gate(
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        for key, value in original_analyzer_globals.items():
+            setattr(analyzer_tool_agent, key, value)

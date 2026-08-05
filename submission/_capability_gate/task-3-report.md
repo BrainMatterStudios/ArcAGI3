@@ -72,3 +72,49 @@ exit 0
 
 The warnings are upstream Matplotlib/PyParsing deprecations. No Kaggle execution,
 notebook generation, or Task 4 work was performed.
+
+## Review hardening — round 1
+
+The active bundled analyzer was inspected before changing the driver. Its pass-0
+diversity schedule produced temperature `0.3` and top-p `0.9`, while its import-time
+context default was `32768`; the result envelope had claimed the frozen
+`0.6`/`0.95`/`20`/`65536` settings. The real-request regression failed with those
+exact observed values. The driver now sets both the analyzer environment and the
+already-imported source globals before analyzer construction, disables pass
+diversity, preflights a real analyzer before play, and restores both namespaces.
+The test traverses the real request builder and captures six request payloads. An
+adversarial sampling function now hard-fails as `driver_failed` before any game.
+
+The Task 1 schema initially accepted all seven mutations of the new harness proof
+plus an analyzer-runtime mutation (**8 failed**). It now requires the canonical v7
+patch/config/notebook pins and exact runtime SHA-256 hashes for the ordinary
+benchmark pickle, `tool_agent.py`, `solver.py`, and `python_tool_sandbox.py`.
+`collect_harness_proof` hashes the actual loaded execution files; a byte-mutated
+prompt source stops before the serve probe and cannot classify as a valid result.
+
+Two oversized-error regressions initially persisted 6,027 and 6,028 characters,
+so Task 1 classified both artifacts `INVALID`. Setup and mid-benchmark errors are
+now deterministically truncated to at most 4,096 characters with a visible suffix;
+the latter retains its three real terminal rows, and both classify
+`INFRA_FAILURE`. `KeyboardInterrupt` and `SystemExit` were also shown to be
+swallowed in two RED cases; the driver now catches ordinary `Exception` only and
+restores state before re-raising process-control exceptions.
+
+Focused verification after these changes:
+
+```text
+.venv/bin/python -m pytest submission/_capability_gate/test_capability_driver.py -q
+23 passed, 14 warnings in 4.40s
+
+.venv/bin/python -m pytest submission/_capability_gate/test_capability_config.py submission/_capability_gate/test_capability_driver.py -q
+156 passed, 14 warnings in 4.08s
+
+.venv/bin/python -m pytest submission/_capability_gate -q
+186 passed, 14 warnings in 20.10s
+
+.venv/bin/python -m py_compile <all six capability modules/tests>
+exit 0
+
+git diff --check
+exit 0
+```

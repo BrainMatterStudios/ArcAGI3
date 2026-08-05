@@ -24,6 +24,26 @@ DENSE27B_MODEL_CONFIG_SHA256 = "6122cae6a3eb778c512277fed9feba16fc81f00e8d1f1c59
 DENSE27B_V7_PATCH_SHA256 = "12ece97985714a3956010122f81e4faf013723d72e2eab6a5f22fc0aa5b27711"
 DENSE27B_V7_CONFIG_SHA256 = "8657ef9b7584427d5071341c2c950db963fbb5bbf3d233f9629b4c83817b71ac"
 DENSE27B_V7_NOTEBOOK_SHA256 = "1fc7503b310eab8dcdd79c803552e6b428b7d98cacce67c098059ed59030d3c2"
+CAPABILITY_ANALYZER_RUNTIME = MappingProxyType(
+    {
+        "context_window": CONTEXT_WINDOW,
+        "temperature": TEMPERATURE,
+        "top_p": TOP_P,
+        "top_k": TOP_K,
+        "pass_diversity": False,
+    }
+)
+CAPABILITY_HARNESS_PROOF = MappingProxyType(
+    {
+        "v7_patch_sha256": DENSE27B_V7_PATCH_SHA256,
+        "v7_config_sha256": DENSE27B_V7_CONFIG_SHA256,
+        "v7_notebook_sha256": DENSE27B_V7_NOTEBOOK_SHA256,
+        "benchmark_sha256": "7f619ac0831bfc4d138365681fc46de2f7107b54e2d62bbb3194b65d9aec1d67",
+        "tool_agent_sha256": "d4ba3190a2375ebb4ec7626dfe865ac4bc4ee78aaef7526c6203f687c6f4f990",
+        "solver_sha256": "1895656f72c4382c59a342177d533290f5f081a21b21e2964ec616cd2f7e20b2",
+        "sandbox_sha256": "4d5a5555c2667d38fa357715ce041af2c606987925347bf297e18d872be5e660",
+    }
+)
 
 TARGETS = ("dc22", "m0r0", "sk48", "tr87")
 CONTROLS = ("ft09", "su15")
@@ -184,6 +204,8 @@ def _config_matches(config: Any) -> bool:
         and config.get("temperature") == TEMPERATURE
         and config.get("top_p") == TOP_P
         and config.get("top_k") == TOP_K
+        and config.get("analyzer_runtime") == CAPABILITY_ANALYZER_RUNTIME
+        and config.get("harness_proof") == CAPABILITY_HARNESS_PROOF
     )
 
 

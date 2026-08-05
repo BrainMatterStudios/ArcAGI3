@@ -23,6 +23,15 @@ _DENSE27B_V7_PROOF = {
     "v7_config_sha256": "8657ef9b7584427d5071341c2c950db963fbb5bbf3d233f9629b4c83817b71ac",
     "v7_notebook_sha256": "1fc7503b310eab8dcdd79c803552e6b428b7d98cacce67c098059ed59030d3c2",
 }
+_CAPABILITY_HARNESS_PROOF = {
+    "v7_patch_sha256": _DENSE27B_V7_PROOF["v7_patch_sha256"],
+    "v7_config_sha256": _DENSE27B_V7_PROOF["v7_config_sha256"],
+    "v7_notebook_sha256": _DENSE27B_V7_PROOF["v7_notebook_sha256"],
+    "benchmark_sha256": "7f619ac0831bfc4d138365681fc46de2f7107b54e2d62bbb3194b65d9aec1d67",
+    "tool_agent_sha256": "d4ba3190a2375ebb4ec7626dfe865ac4bc4ee78aaef7526c6203f687c6f4f990",
+    "solver_sha256": "1895656f72c4382c59a342177d533290f5f081a21b21e2964ec616cd2f7e20b2",
+    "sandbox_sha256": "4d5a5555c2667d38fa357715ce041af2c606987925347bf297e18d872be5e660",
+}
 
 
 def _dense27b_source_files(game: str, hash_char: str) -> list[dict]:
@@ -164,6 +173,14 @@ def valid_result() -> dict:
             "temperature": 0.6,
             "top_p": 0.95,
             "top_k": 20,
+            "analyzer_runtime": {
+                "context_window": 65536,
+                "temperature": 0.6,
+                "top_p": 0.95,
+                "top_k": 20,
+                "pass_diversity": False,
+            },
+            "harness_proof": dict(_CAPABILITY_HARNESS_PROOF),
         },
         "serve": {
             "healthy": True,
@@ -377,6 +394,21 @@ def test_zero_assistant_turns_are_a_valid_no_go_not_a_division_error(valid_resul
 )
 def test_missing_or_mismatched_identity_and_config_are_invalid(valid_result, baseline, mutate):
     mutate(valid_result)
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+@pytest.mark.parametrize("field", tuple(_CAPABILITY_HARNESS_PROOF))
+def test_candidate_rejects_any_mutated_v7_harness_proof(
+    valid_result, baseline, field
+):
+    valid_result["config"]["harness_proof"][field] = "0" * 64
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+def test_candidate_rejects_effective_analyzer_runtime_drift(valid_result, baseline):
+    valid_result["config"]["analyzer_runtime"]["temperature"] = 0.3
 
     assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
 
