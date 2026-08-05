@@ -304,6 +304,20 @@ def test_baseline_rejects_arbitrary_dense_v7_proof_hashes(valid_result, baseline
     assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
 
 
+def test_target_proof_requires_at_least_two_fully_pinned_source_files(valid_result, baseline):
+    proof = baseline["provenance"]["targets"]["dc22"]
+    proof["source_files"] = proof["source_files"][:1]
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+def test_control_proof_requires_at_least_two_fully_pinned_source_files(valid_result, baseline):
+    proof = baseline["provenance"]["controls"]["ft09"]
+    proof["source_files"] = proof["source_files"][:1]
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
 def test_exact_budget_and_protocol_boundaries_pass(valid_result, baseline):
     valid_result["serve"]["serve_startup_elapsed_s"] = 3600
     for row in valid_result["rows"]:

@@ -19,6 +19,26 @@ Implementation commit: `ed1cac0401d3d2c2a981bddc059a2403bd0c62b2`
   → exit 0.
 - `git diff --check` → exit 0 before the implementation commit.
 
+## Fix round 5 — plural provenance cardinality
+
+### RED
+
+- Two isolated regressions reduced one otherwise fully pinned target/control
+  `source_files` list to a single record. Both were incorrectly classified
+  `GO`, proving that the round-4 validator enforced only non-emptiness.
+
+### GREEN
+
+- `source_files_ok` now requires at least two fully pinned source records for
+  every target and control provenance record. A one-file target proof and a
+  one-file control proof both classify `INVALID`.
+
+### Verification
+
+- `.venv/bin/python -m pytest submission/_capability_gate -q`
+  → `110 passed`.
+- `git diff --check` → exit 0 before the implementation commit.
+
 ## Frozen decision behavior
 
 - `INVALID`: malformed or missing candidate identity/configuration, malformed

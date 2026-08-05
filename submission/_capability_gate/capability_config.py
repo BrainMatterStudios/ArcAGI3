@@ -423,7 +423,7 @@ def _baseline_levels(baseline: Any) -> dict[str, int] | None:
             "v7_config_sha256": DENSE27B_V7_CONFIG_SHA256,
             "v7_notebook_sha256": DENSE27B_V7_NOTEBOOK_SHA256,
         }
-        return isinstance(value, Sequence) and not isinstance(value, (str, bytes)) and bool(value) and all(
+        return isinstance(value, Sequence) and not isinstance(value, (str, bytes)) and len(value) >= 2 and all(
             isinstance(item, Mapping)
             and isinstance(item.get("path"), str)
             and bool(item["path"].strip())
