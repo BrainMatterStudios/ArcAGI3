@@ -5,6 +5,7 @@ from copy import deepcopy
 import pytest
 
 from capability_config import (
+    BASELINE_CONTRACT,
     CANDIDATES,
     PANEL,
     classify_candidate,
@@ -19,14 +20,44 @@ def _rows(levels: dict[str, int], *, wallclock_s: float = 283.0) -> list[dict]:
             "levels_completed": levels[game],
             "wallclock_s": wallclock_s,
             "state": "gave_up",
+            "timed_out": False,
         }
         for game in PANEL
     ]
 
 
+def _as_agentworld(result: dict) -> None:
+    spec = CANDIDATES["agentworld"]
+    result["candidate"] = spec.key
+    result["identity"].update(
+        candidate_key=spec.key,
+        source=spec.source,
+        path_token=spec.path_token,
+        served_name=spec.served_name,
+        realpath="/kaggle/input/qwen-agentworld/1",
+    )
+    result["identity"]["config"] = {
+        "_name_or_path": spec.model_name,
+        "model_type": spec.model_type,
+        "architectures": list(spec.architectures),
+        "quantization_config": None,
+    }
+    result["serve"]["models_response"] = {"data": [{"id": spec.served_name}]}
+    result["serve"]["temperature_zero_fingerprint"]["model"] = spec.served_name
+    result["serve"]["server_cmdline"][4] = result["identity"]["realpath"]
+    result["serve"]["server_cmdline"][6] = spec.served_name
+    result["serve"]["server_cmdline"].extend(["--quantization", "fp8", "--language-model-only"])
+
+
 @pytest.fixture
 def baseline() -> dict:
     return {
+        "schema_version": BASELINE_CONTRACT["schema_version"],
+        "identity": {
+            **BASELINE_CONTRACT["identity"],
+            "config": dict(BASELINE_CONTRACT["identity"]["config"]),
+        },
+        "panel": list(PANEL),
         "rows": _rows(
             {
                 "dc22": 0,
@@ -36,7 +67,25 @@ def baseline() -> dict:
                 "ft09": 3,
                 "su15": 2,
             }
-        )
+        ),
+        "provenance": {
+            "controls": {
+                "ft09": {
+                    "source_artifact": "dense27b/ft09-traces.jsonl",
+                    "source_sha256": "b" * 64,
+                    "raw_values": [2, 3, 3, 4],
+                    "sample_count": 4,
+                    "median": 3,
+                },
+                "su15": {
+                    "source_artifact": "dense27b/su15-traces.jsonl",
+                    "source_sha256": "c" * 64,
+                    "raw_values": [1, 2, 2, 3],
+                    "sample_count": 4,
+                    "median": 2,
+                },
+            }
+        },
     }
 
 
@@ -52,6 +101,13 @@ def valid_result() -> dict:
             "served_name": spec.served_name,
             "realpath": "/kaggle/input/qwen36-35b-a3b-fp8",
             "weight_index_sha256": "a" * 64,
+            "config_sha256": "d" * 64,
+            "config": {
+                "_name_or_path": spec.model_name,
+                "model_type": spec.model_type,
+                "architectures": list(spec.architectures),
+                "quantization_config": dict(spec.config_quantization) if spec.config_quantization else None,
+            },
         },
         "config": {
             "panel": list(PANEL),
@@ -68,11 +124,41 @@ def valid_result() -> dict:
             "cpu_offload": False,
             "server_crashed": False,
             "tokens_per_second": 12.5,
+            "models_response": {"data": [{"id": spec.served_name}]},
+            "server_cmdline": [
+                "python",
+                "-m",
+                "vllm.entrypoints.openai.api_server",
+                "--model",
+                "/kaggle/input/qwen36-35b-a3b-fp8",
+                "--served-model-name",
+                spec.served_name,
+                "--host=127.0.0.1",
+                "--port",
+                "1234",
+                "--max-model-len",
+                "65536",
+                "--tensor-parallel-size=1",
+            ],
+            "temperature_zero_fingerprint": {
+                "model": spec.served_name,
+            "temperature": 0.0,
+            "prompt_sha256": "e" * 64,
+                "tokens": ["ok", "<|im_end|>"],
+                "logprobs": [-0.1, -0.2],
+            },
+            "throughput_probe": {
+                "completion_tokens": 400,
+                "elapsed_s": 32.0,
+                "tokens_per_second": 12.5,
+            },
         },
         "protocol": {
             "assistant_turns": 20,
             "parseable_tool_attempts": 20,
             "successful_tool_executions": 19,
+            "rejected_actions": 1,
+            "timeouts": 0,
         },
         "rows": _rows(
             {
@@ -127,6 +213,8 @@ def test_zero_assistant_turns_are_a_valid_no_go_not_a_division_error(valid_resul
         "assistant_turns": 0,
         "parseable_tool_attempts": 0,
         "successful_tool_executions": 0,
+        "rejected_actions": 0,
+        "timeouts": 0,
     }
 
     classified = classify_candidate(valid_result, baseline)
@@ -219,14 +307,7 @@ def test_malformed_or_incomplete_baseline_is_invalid(valid_result, baseline):
 
 def test_selection_considers_only_go_and_prefers_target_level_gains(valid_result, baseline):
     agentworld = deepcopy(valid_result)
-    spec = CANDIDATES["agentworld"]
-    agentworld["candidate"] = spec.key
-    agentworld["identity"].update(
-        candidate_key=spec.key,
-        source=spec.source,
-        path_token=spec.path_token,
-        served_name=spec.served_name,
-    )
+    _as_agentworld(agentworld)
     agentworld["rows"][0]["levels_completed"] = 2
     agentworld["serve"]["tokens_per_second"] = 1.0
 
@@ -238,15 +319,9 @@ def test_selection_considers_only_go_and_prefers_target_level_gains(valid_result
 
 def test_selection_uses_protocol_then_tokens_per_second_tie_breakers(valid_result, baseline):
     agentworld = deepcopy(valid_result)
-    spec = CANDIDATES["agentworld"]
-    agentworld["candidate"] = spec.key
-    agentworld["identity"].update(
-        candidate_key=spec.key,
-        source=spec.source,
-        path_token=spec.path_token,
-        served_name=spec.served_name,
-    )
+    _as_agentworld(agentworld)
     agentworld["protocol"]["successful_tool_executions"] = 20
+    agentworld["protocol"]["rejected_actions"] = 0
     agentworld["serve"]["tokens_per_second"] = 1.0
 
     assert select_candidate([valid_result, agentworld], baseline)["selected"] == "agentworld"
@@ -267,13 +342,139 @@ def test_selection_reports_no_candidate_when_every_result_is_not_go(valid_result
 
 def test_selection_breaks_identical_go_ties_by_candidate_key(valid_result, baseline):
     agentworld = deepcopy(valid_result)
-    spec = CANDIDATES["agentworld"]
-    agentworld["candidate"] = spec.key
-    agentworld["identity"].update(
-        candidate_key=spec.key,
-        source=spec.source,
-        path_token=spec.path_token,
-        served_name=spec.served_name,
-    )
+    _as_agentworld(agentworld)
 
     assert select_candidate([valid_result, agentworld], baseline)["selected"] == "agentworld"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda result: result["identity"].pop("config"),
+        lambda result: result["identity"]["config"].update(model_type="other"),
+        lambda result: result["identity"]["config"].update(architectures=["other"]),
+        lambda result: result["identity"]["config"].update(quantization_config={}),
+        lambda result: result["identity"].update(realpath="relative/model"),
+        lambda result: result["identity"].update(config_sha256="not-a-hash"),
+        lambda result: result["serve"].pop("models_response"),
+        lambda result: result["serve"]["models_response"].update(data=[{"id": "wrong"}]),
+        lambda result: result["serve"].update(server_cmdline=[]),
+        lambda result: result["serve"].pop("temperature_zero_fingerprint"),
+        lambda result: result["serve"]["temperature_zero_fingerprint"].update(temperature=0.6),
+        lambda result: result["serve"]["throughput_probe"].update(completion_tokens=399),
+    ],
+)
+def test_go_requires_complete_task2_identity_and_serve_proofs(valid_result, baseline, mutate):
+    mutate(valid_result)
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+def test_agentworld_requires_static_unquantized_config_and_dynamic_fp8_serve_proof(valid_result, baseline):
+    _as_agentworld(valid_result)
+
+    assert classify_candidate(valid_result, baseline)["state"] == "GO"
+
+    valid_result["serve"]["server_cmdline"] = valid_result["serve"]["server_cmdline"][:-3]
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda result: result["rows"][0].pop("state"),
+        lambda result: result["rows"][0].update(state="GAVE_UP"),
+        lambda result: result["rows"][0].update(state="timeout"),
+        lambda result: result["rows"][0].update(timed_out=True),
+        lambda result: result["rows"].reverse(),
+        lambda result: result["rows"][0].update(source_game="dc22-opaque-suffix"),
+    ],
+)
+def test_rows_require_exact_panel_order_and_terminal_state(valid_result, baseline, mutate):
+    mutate(valid_result)
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+@pytest.mark.parametrize(
+    ("mutate", "reason"),
+    [
+        (lambda result: result["serve"].update(cpu_offload=True), "cpu_offload"),
+        (lambda result: result["serve"].update(server_crashed=True), "server_crash"),
+        (lambda result: result["serve"].update(healthy=False), "unhealthy_server"),
+    ],
+)
+def test_authenticated_partial_infrastructure_failure_precedes_missing_rows(valid_result, baseline, mutate, reason):
+    mutate(valid_result)
+    valid_result.pop("rows")
+
+    classified = classify_candidate(valid_result, baseline)
+
+    assert classified["state"] == "INFRA_FAILURE"
+    assert classified["reasons"] == [reason]
+
+
+def test_protocol_counters_must_be_internally_consistent(valid_result, baseline):
+    valid_result["protocol"].update(parseable_tool_attempts=18)
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+    valid_result["protocol"].update(parseable_tool_attempts=20, rejected_actions=2)
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda base: base["rows"][0].update(levels_completed=1),
+        lambda base: base["rows"].reverse(),
+        lambda base: base["provenance"]["controls"]["ft09"].update(median=99),
+        lambda base: base["provenance"]["controls"]["su15"].update(source_sha256="bad"),
+        lambda base: base["provenance"]["controls"]["ft09"].update(sample_count=3),
+        lambda base: base["identity"]["config"].update(model_type="other"),
+    ],
+)
+def test_forged_dense27b_baseline_is_invalid(valid_result, baseline, mutate):
+    mutate(baseline)
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+def test_select_candidate_preserves_no_go_state_priority_and_candidate_binding(valid_result, baseline):
+    invalid = deepcopy(valid_result)
+    invalid["identity"].pop("config_sha256")
+    infra = deepcopy(valid_result)
+    _as_agentworld(infra)
+    infra["serve"]["cpu_offload"] = True
+    no_go = deepcopy(valid_result)
+    no_go["protocol"]["successful_tool_executions"] = 0
+
+    selected = select_candidate([no_go, infra, invalid], baseline)
+    assert selected["state"] == "INVALID"
+    assert selected["selected"] is None
+    assert len(selected["classifications"]) == 3
+
+    selected = select_candidate([no_go, infra], baseline)
+    assert selected["state"] == "INFRA_FAILURE"
+
+    selected = select_candidate({"agentworld": valid_result}, baseline)
+    assert selected["state"] == "INVALID"
+    assert selected["classifications"]["agentworld"]["reasons"] == ["mapping_key"]
+
+
+def test_select_candidate_rejects_duplicate_embedded_candidates_and_never_raises_on_malformed_input(valid_result, baseline):
+    duplicate = deepcopy(valid_result)
+
+    selected = select_candidate([valid_result, duplicate], baseline)
+    assert selected["state"] == "INVALID"
+    assert all(item["state"] == "INVALID" for item in selected["classifications"].values())
+
+    huge = 10**100_000
+    malformed = deepcopy(valid_result)
+    malformed["protocol"]["assistant_turns"] = huge
+    malformed["protocol"]["parseable_tool_attempts"] = huge
+    malformed["protocol"]["successful_tool_executions"] = huge
+    malformed["protocol"]["rejected_actions"] = 0
+
+    assert classify_candidate(malformed, baseline)["state"] == "INVALID"
+    assert select_candidate({"qwen36": malformed}, baseline)["state"] == "INVALID"
