@@ -344,7 +344,7 @@ def test_control_proof_requires_at_least_two_fully_pinned_source_files(valid_res
 def test_exact_budget_and_protocol_boundaries_pass(valid_result, baseline):
     valid_result["serve"]["serve_startup_elapsed_s"] = 3600
     for row in valid_result["rows"]:
-        row["wallclock_s"] = 283
+        row["wallclock_s"] = 343
 
     assert classify_candidate(valid_result, baseline)["state"] == "GO"
 
@@ -354,7 +354,7 @@ def test_exact_budget_and_protocol_boundaries_pass(valid_result, baseline):
     [
         (lambda result: result["protocol"].update(successful_tool_executions=18), "protocol_success"),
         (lambda result: result["rows"][0].update(levels_completed=0), "target_unlocks"),
-        (lambda result: result["rows"][0].update(wallclock_s=283.0001), "game_budget"),
+        (lambda result: result["rows"][0].update(wallclock_s=343.0001), "game_budget"),
         (lambda result: result["serve"].update(serve_startup_elapsed_s=3600.0001), "serve_timeout"),
     ],
 )
@@ -974,3 +974,32 @@ def test_qwen36_candidate_binds_the_live_35b_deployment():
     assert spec.path_token == "face-of-agi-qwen36-35b-fp8-weights"
     assert spec.served_name == "cmechevalier/Qwen3.6-35B-A3B-FP8"
     assert spec.dynamic_fp8 is False
+
+
+def test_budget_exhausted_gave_up_rows_within_slack_still_classify_go(valid_result, baseline):
+    # Real harness semantics: the cap is checked between turns and wallclock is
+    # stamped at finish_game, so full-budget games record a bounded overshoot.
+    for row in valid_result["rows"]:
+        row["wallclock_s"] = 313.7
+        if row["levels_completed"] == 0:
+            row["state"] = "gave_up"
+
+    classified = classify_candidate(valid_result, baseline)
+
+    assert classified["state"] == "GO"
+    assert classified["reasons"] == []
+
+
+def test_partial_rows_within_budget_slack_keep_driver_failed_infrastructure(valid_result, baseline):
+    valid_result["stage"] = "driver_failed"
+    valid_result["driver_error"] = "RuntimeError: benchmark worker failed"
+    valid_result["rows"] = valid_result["rows"][:3]
+    for row in valid_result["rows"]:
+        row["wallclock_s"] = 340.0
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INFRA_FAILURE"
+
+    valid_result["rows"][0]["wallclock_s"] = 343.0001
+    classified = classify_candidate(valid_result, baseline)
+    assert classified["state"] == "INVALID"
+    assert classified["reasons"] == ["panel_rows"]

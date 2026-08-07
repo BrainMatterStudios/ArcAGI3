@@ -717,3 +717,64 @@ def test_fingerprint_rejects_responses_with_no_usable_text(content, reasoning):
             request=_reasoning_requester(spec, [], content=content, reasoning=reasoning),
             **_evidence(spec),
         )
+
+
+# Verbatim lines from the live gate kernel's vllm-openai-server.log (vLLM 0.19,
+# RTX Pro 6000, 2026-08-07 v2 run): a zero-offload serve emits NO offload
+# vocabulary; its affirmative evidence is the engine's non-default args
+# enumeration (no cpu_offload_gb => default 0) plus GPU placement lines.
+_REAL_VLLM19_ZERO_OFFLOAD_LOG = (
+    "(APIServer pid=147) INFO 08-07 22:39:14 [utils.py:233] non-default args: "
+    "{'default_chat_template_kwargs': {'preserve_thinking': True}, "
+    "'enable_auto_tool_choice': True, 'tool_call_parser': 'qwen3_coder', "
+    "'host': '127.0.0.1', 'port': 1234, "
+    "'model': '/kaggle/input/datasets/cmechevalier/face-of-agi-qwen36-35b-fp8-weights', "
+    "'max_model_len': 65536, "
+    "'served_model_name': ['cmechevalier/Qwen3.6-35B-A3B-FP8'], "
+    "'generation_config': 'vllm', 'reasoning_parser': 'qwen3', "
+    "'enable_prefix_caching': True, 'max_num_seqs': 512}\n"
+    "(EngineCore pid=477) INFO 08-07 22:40:30 [gpu_model_runner.py:4820] "
+    "Model loading took 34.23 GiB memory and 50.703710 seconds\n"
+    "(EngineCore pid=477) INFO 08-07 22:42:47 [gpu_worker.py:436] "
+    "Available KV cache memory: 44.39 GiB\n"
+    "(EngineCore pid=477) INFO 08-07 22:42:47 [kv_cache_utils.py:1319] "
+    "GPU KV cache size: 581,856 tokens\n"
+    "(EngineCore pid=477) INFO 08-07 22:42:57 [core.py:283] "
+    "init engine (profile, create kv cache, warmup model) took 146.63 seconds\n"
+)
+
+
+def test_real_vllm19_zero_offload_log_is_affirmative_zero_evidence():
+    from serving_probe import _cpu_offload_evidence
+
+    assert _cpu_offload_evidence(_REAL_VLLM19_ZERO_OFFLOAD_LOG) is False
+
+
+def test_real_vllm19_log_shape_passes_the_probe_end_to_end():
+    from serving_probe import probe_server
+
+    spec = CANDIDATES["qwen36"]
+    evidence = _evidence(spec, log=_REAL_VLLM19_ZERO_OFFLOAD_LOG)
+
+    result = probe_server(
+        "http://fake/v1", spec, request=_reasoning_requester(spec, []), **evidence
+    )
+
+    assert result["healthy"] is True
+    assert result["cpu_offload"] is False
+
+
+@pytest.mark.parametrize(
+    "mutate,expected",
+    [
+        (lambda log: log.replace("'max_num_seqs': 512}", "'max_num_seqs': 512, 'cpu_offload_gb': 4.0}"), True),
+        (lambda log: log.replace("'max_num_seqs': 512}", "'max_num_seqs': 512, 'cpu_offload_gb': 0}"), False),
+        (lambda log: "\n".join(line for line in log.splitlines() if "non-default args" not in line), None),
+        (lambda log: "\n".join(line for line in log.splitlines() if "KV cache" not in line), None),
+    ],
+    ids=("offload-in-engine-args", "explicit-zero-in-engine-args", "no-args-enumeration", "no-gpu-placement"),
+)
+def test_offload_evidence_still_fails_closed_on_mutated_real_logs(mutate, expected):
+    from serving_probe import _cpu_offload_evidence
+
+    assert _cpu_offload_evidence(mutate(_REAL_VLLM19_ZERO_OFFLOAD_LOG)) is expected

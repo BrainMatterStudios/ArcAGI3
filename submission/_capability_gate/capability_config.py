@@ -11,6 +11,12 @@ from typing import Any
 
 
 GAME_BUDGET_S = 283
+# The harness enforces the per-game cap only between analyzer turns and stamps
+# wallclock at finish_game, so a budget-exhausted game overshoots by up to one
+# remaining-time-clamped analyzer call plus one sandbox execution (30s tool
+# timeout) plus engine/IO overhead. Rows record the honest wallclock; the
+# budget verdict allows this bounded tail.
+GAME_BUDGET_SLACK_S = 60
 SERVE_TIMEOUT_S = 3_600
 CONTEXT_WINDOW = 65_536
 # Qwen3.6-35B-A3B on Blackwell fails KV-cache block allocation at the vLLM
@@ -308,7 +314,7 @@ def _partial_driver_rows(rows: Any) -> bool:
             return False
         if row.get("state") not in TERMINAL_ROW_STATES or row.get("timed_out") is not False:
             return False
-        if not _is_number(row.get("wallclock_s")) or float(row["wallclock_s"]) > GAME_BUDGET_S:
+        if not _is_number(row.get("wallclock_s")) or float(row["wallclock_s"]) > GAME_BUDGET_S + GAME_BUDGET_SLACK_S:
             return False
         if not isinstance(row.get("server_crashed"), bool):
             return False
@@ -636,7 +642,7 @@ def _classify_candidate(result: Any, baseline: Any) -> dict[str, Any]:
         reasons.append("target_unlocks")
     if control_level_regression > MAX_CONTROL_LEVEL_REGRESSION:
         reasons.append("control_regression")
-    if any(row["wallclock_s"] > GAME_BUDGET_S for row in rows):
+    if any(row["wallclock_s"] > GAME_BUDGET_S + GAME_BUDGET_SLACK_S for row in rows):
         reasons.append("game_budget")
     if any(row["state"] == "cancelled" for row in rows):
         reasons.append("game_cancelled")

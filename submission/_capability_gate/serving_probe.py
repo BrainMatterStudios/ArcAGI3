@@ -445,12 +445,30 @@ def _completion_tokens(response: Mapping[str, Any], spec: CandidateSpec) -> int:
     return value
 
 
+_NON_DEFAULT_ARGS_PATTERN = re.compile(r"non-default args: \{[^\n]*\}")
+_GPU_PLACEMENT_MARKERS = ("gpu kv cache size:", "available kv cache memory:")
+
+
 def _cpu_offload_evidence(log: str) -> bool | None:
-    """Return True/False only for explicit positive/zero offload evidence."""
+    """Return True/False only for explicit positive/zero offload evidence.
+
+    A zero-offload vLLM 0.19 serve emits NO offload vocabulary at all (verified
+    against the live gate kernel's vllm-openai-server.log). Its affirmative
+    zero evidence is structural: the engine's own ``non-default args: {...}``
+    enumeration omitting ``cpu_offload_gb`` (so the 0 default is in force)
+    together with GPU placement lines (``Available KV cache memory``/``GPU KV
+    cache size``). Explicit offload evidence in any form still wins.
+    """
 
     normalized = log.casefold()
     saw_zero, saw_positive = False, False
     for value in re.findall(r"--cpu-offload-gb(?:=|\s+)([0-9]+(?:\.[0-9]+)?)", normalized):
+        if float(value) > 0:
+            saw_positive = True
+        else:
+            saw_zero = True
+    # Engine-config form, e.g. "'cpu_offload_gb': 4.0" in a non-default args dump.
+    for value in re.findall(r"cpu_offload_gb['\"]?\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", normalized):
         if float(value) > 0:
             saw_positive = True
         else:
@@ -472,6 +490,14 @@ def _cpu_offload_evidence(log: str) -> bool | None:
             saw_positive = True
         if generic_offloading and not quantities and not re.search(r"\b(?:disabled|none)\b", occurrence):
             saw_positive = True
+    if not saw_positive and not saw_zero:
+        dumps = _NON_DEFAULT_ARGS_PATTERN.findall(normalized)
+        if (
+            dumps
+            and all("cpu_offload" not in dump for dump in dumps)
+            and any(marker in normalized for marker in _GPU_PLACEMENT_MARKERS)
+        ):
+            saw_zero = True
     if saw_positive:
         return True
     if saw_zero:

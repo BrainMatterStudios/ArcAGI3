@@ -885,3 +885,35 @@ def test_driver_failure_persists_partial_per_game_protocol_and_total_line(
         assert f"PROTOCOL: game={game} ok=1/1 retried=0 dropped=0" in output
     assert "PROTOCOL_TOTAL ok_rate=1.0000" in output
     assert classify_candidate(result, _baseline())["state"] == "INFRA_FAILURE"
+
+
+class _TerminalRun:
+    def __init__(self, **overrides):
+        self.game_id = "dc22"
+        self.levels_completed = 1
+        self.final_generated_tokens = 3
+        self.history = []
+        self.final_wallclock_seconds = 313.7
+        self.state = "gave_up"
+        for name, value in overrides.items():
+            setattr(self, name, value)
+
+
+def test_budget_exhausted_gave_up_row_keeps_honest_overshoot_wallclock():
+    row = capability_driver._row_from_run(
+        _TerminalRun(), "dc22-fdcac232", server_crashed=False
+    )
+
+    assert row["wallclock_s"] == 313.7
+    assert row["state"] == "gave_up"
+    assert row["timed_out"] is False
+
+
+@pytest.mark.parametrize("value", [-0.1, float("inf"), float("nan")])
+def test_row_rejects_negative_or_non_finite_wallclock(value):
+    with pytest.raises(RuntimeError, match="invalid wallclock"):
+        capability_driver._row_from_run(
+            _TerminalRun(final_wallclock_seconds=value),
+            "dc22-fdcac232",
+            server_crashed=False,
+        )

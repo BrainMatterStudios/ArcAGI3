@@ -7,6 +7,7 @@ import copy
 import hashlib
 import inspect
 import json
+import math
 import os
 import pickle
 import threading
@@ -544,8 +545,13 @@ def _row_from_run(run: Any, environment_id: str, *, server_crashed: bool) -> dic
     if isinstance(wallclock, bool) or not isinstance(wallclock, (int, float)):
         raise RuntimeError("game row has invalid wallclock")
     wallclock = float(wallclock)
-    if not 0 <= wallclock <= GAME_BUDGET_S:
-        raise RuntimeError(f"game row exceeded {GAME_BUDGET_S}s budget")
+    # The harness checks the runtime cap only between turns and stamps the full
+    # elapsed time at finish_game, so a budget-exhausted game legitimately
+    # records wallclock above GAME_BUDGET_S (bounded by one remaining-time
+    # clamped analyzer call plus one sandbox execution). Record the honest
+    # value; the classifier applies the budget-plus-slack bound.
+    if not math.isfinite(wallclock) or wallclock < 0:
+        raise RuntimeError("game row has invalid wallclock")
     if state not in {"won", "gave_up", "cancelled", "crashed"}:
         raise RuntimeError(f"game row is not terminal: {state!r}")
     game_id = str(getattr(run, "game_id", ""))
