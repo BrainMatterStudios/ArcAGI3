@@ -238,7 +238,7 @@ def _stub_inputs(
         return analyzer
 
     template.solver.analyzer_factory = analyzer_factory
-    model_path = tmp_path / "qwen36-35b-a3b-fp8"
+    model_path = tmp_path / CANDIDATES["qwen36"].path_token
     model_path.mkdir()
     return CapabilityInputs(
         benchmark_template=template,

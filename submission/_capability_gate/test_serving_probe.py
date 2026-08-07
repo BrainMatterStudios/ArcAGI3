@@ -38,7 +38,7 @@ class _FakeOpenAI:
     def __init__(
         self,
         *,
-        model="qwen36",
+        model=CANDIDATES["qwen36"].served_name,
         response_model=Ellipsis,
         failure=None,
         completion_tokens=17,
@@ -191,7 +191,7 @@ def test_resolve_model_path_matches_raw_config_and_path_token_not_first_match(tm
     from serving_probe import resolve_model_path
 
     spec = CANDIDATES["qwen36"]
-    wrong = make_model(tmp_path / "qwen36-35b-a3b-fp8-wrong", spec)
+    wrong = make_model(tmp_path / f"{spec.path_token}-wrong", spec)
     wrong_config = _model_config(spec)
     wrong_config["model_type"] = "other"
     (wrong / "config.json").write_text(json.dumps(wrong_config))
@@ -470,8 +470,8 @@ def test_live_probe_requires_affirmative_zero_offload_and_parses_disabled_zero_a
 @pytest.mark.parametrize("response_model,finish_reason,assistant_content", [
     ("other", "stop", "ok"),
     (None, "stop", "ok"),
-    ("qwen36", None, "ok"),
-    ("qwen36", "stop", None),
+    (CANDIDATES["qwen36"].served_name, None, "ok"),
+    (CANDIDATES["qwen36"].served_name, "stop", None),
 ])
 def test_live_probe_fails_closed_for_wrong_response_model_or_invalid_choice_shape(response_model, finish_reason, assistant_content):
     from serving_probe import ProbeError, probe_server

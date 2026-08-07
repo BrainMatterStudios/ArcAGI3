@@ -150,7 +150,7 @@ def valid_result() -> dict:
             "source": spec.source,
             "path_token": spec.path_token,
             "served_name": spec.served_name,
-            "realpath": "/kaggle/input/qwen36-35b-a3b-fp8",
+            "realpath": f"/kaggle/input/{spec.path_token}",
             "weight_index_sha256": "a" * 64,
             "config_sha256": "d" * 64,
             "config": {
@@ -193,7 +193,7 @@ def valid_result() -> dict:
                 "-m",
                 "vllm.entrypoints.openai.api_server",
                 "--model",
-                "/kaggle/input/qwen36-35b-a3b-fp8",
+                f"/kaggle/input/{spec.path_token}",
                 "--served-model-name",
                 spec.served_name,
                 "--host=127.0.0.1",
@@ -966,3 +966,11 @@ def test_early_stages_forbid_per_game_protocol_evidence(valid_result, baseline, 
 
     assert classified["state"] == "INVALID"
     assert classified["reasons"] == ["stage_downgrade"]
+
+
+def test_qwen36_candidate_binds_the_live_35b_deployment():
+    spec = CANDIDATES["qwen36"]
+    assert spec.source == "cmechevalier/face-of-agi-qwen36-35b-fp8-weights"
+    assert spec.path_token == "face-of-agi-qwen36-35b-fp8-weights"
+    assert spec.served_name == "cmechevalier/Qwen3.6-35B-A3B-FP8"
+    assert spec.dynamic_fp8 is False

@@ -85,11 +85,14 @@ def _frozen_mapping(values: Mapping[str, str]) -> Mapping[str, str]:
 
 CANDIDATES = MappingProxyType(
     {
+        # Bound to the LIVE Track B deployment: the bundle v3 setup_commands
+        # serve this snapshot under this exact --served-model-name, so the gate
+        # contract must authenticate the same identity it actually runs.
         "qwen36": CandidateSpec(
             key="qwen36",
-            source="nareshmeena07/qwen36-35b-a3b-fp8",
-            path_token="qwen36-35b-a3b-fp8",
-            served_name="qwen36",
+            source="cmechevalier/face-of-agi-qwen36-35b-fp8-weights",
+            path_token="face-of-agi-qwen36-35b-fp8-weights",
+            served_name="cmechevalier/Qwen3.6-35B-A3B-FP8",
             quantization="fp8",
             model_name="Qwen/Qwen3.6-35B-A3B-FP8",
             model_type="qwen3_5_moe",
