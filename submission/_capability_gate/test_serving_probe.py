@@ -387,12 +387,14 @@ def test_probe_server_rejects_wrong_alias_malformed_payload_http_failure_and_tim
                     spec,
                     **_evidence(spec, clock=_clock([1, 2, 3])),
                 )
-    with _FakeOpenAI(model=spec.served_name, delay_s=0.05) as server:
+    # The fake delays only the chat route, so a timeout between the fast local
+    # /models response and the chat delay deterministically times out at chat.
+    with _FakeOpenAI(model=spec.served_name, delay_s=0.5) as server:
         with pytest.raises(ProbeError, match="chat"):
             probe_server(
                 server.base_url,
                 spec,
-                timeout_s=0.001,
+                timeout_s=0.1,
                 **_evidence(spec, clock=_clock([1, 2, 3])),
             )
 
@@ -619,3 +621,99 @@ def test_probe_server_requires_max_num_seqs_512_in_the_frozen_serve_contract():
             evidence = _evidence(qwen)
             evidence["cmdline_reader"] = default_1024
             probe_server(server.base_url, qwen, **evidence)
+
+
+def _reasoning_chat_response(spec, *, fingerprint, content=None, reasoning="capability"):
+    message = {"role": "assistant", "content": content, "reasoning_content": reasoning}
+    choice = {"finish_reason": "stop", "message": message}
+    if fingerprint:
+        choice["logprobs"] = {"content": [
+            {"token": "cap", "logprob": -0.125},
+            {"token": "ability", "logprob": -0.25},
+        ]}
+        usage = {"completion_tokens": 2}
+    else:
+        usage = {"completion_tokens": 100}
+    return {"model": spec.served_name, "choices": [choice], "usage": usage}
+
+
+def _reasoning_requester(spec, recorded, *, content=None, reasoning="capability"):
+    def requester(url, payload, _timeout):
+        if url.endswith("/models"):
+            return {"data": [{"id": spec.served_name}]}
+        recorded.append(payload)
+        return _reasoning_chat_response(
+            spec,
+            fingerprint=payload["max_tokens"] == 16,
+            content=content,
+            reasoning=reasoning,
+        )
+
+    return requester
+
+
+def test_probe_chat_payloads_disable_thinking_and_accept_reasoning_only_responses():
+    from serving_probe import probe_server
+
+    spec = CANDIDATES["qwen36"]
+    recorded = []
+
+    result = probe_server(
+        "http://fake/v1",
+        spec,
+        request=_reasoning_requester(spec, recorded),
+        **_evidence(spec),
+    )
+
+    assert [payload["max_tokens"] for payload in recorded] == [16, 400]
+    for payload in recorded:
+        assert payload["chat_template_kwargs"] == {"enable_thinking": False}
+        assert payload["temperature"] == 0.0
+    assert result["healthy"] is True
+    assert result["temperature_zero_fingerprint"]["tokens"] == ["cap", "ability"]
+    assert result["temperature_zero_fingerprint"]["logprobs"] == [-0.125, -0.25]
+    assert result["throughput_probe"]["completion_tokens"] == 100
+
+
+def test_probe_accepts_content_only_responses_without_reasoning_field():
+    from serving_probe import probe_server
+
+    spec = CANDIDATES["qwen36"]
+
+    def requester(url, payload, _timeout):
+        if url.endswith("/models"):
+            return {"data": [{"id": spec.served_name}]}
+        response = _reasoning_chat_response(
+            spec, fingerprint=payload["max_tokens"] == 16, content="ok", reasoning=None
+        )
+        del response["choices"][0]["message"]["reasoning_content"]
+        return response
+
+    result = probe_server("http://fake/v1", spec, request=requester, **_evidence(spec))
+
+    assert result["healthy"] is True
+    assert result["temperature_zero_fingerprint"]["tokens"] == ["cap", "ability"]
+
+
+@pytest.mark.parametrize(
+    "content,reasoning",
+    [
+        (None, None),
+        ("", ""),
+        (None, 7),
+        (17, "capability"),
+    ],
+    ids=("both-missing", "both-empty", "non-string-reasoning", "non-string-content"),
+)
+def test_fingerprint_rejects_responses_with_no_usable_text(content, reasoning):
+    from serving_probe import ProbeError, probe_server
+
+    spec = CANDIDATES["qwen36"]
+
+    with pytest.raises(ProbeError, match="fingerprint response choice"):
+        probe_server(
+            "http://fake/v1",
+            spec,
+            request=_reasoning_requester(spec, [], content=content, reasoning=reasoning),
+            **_evidence(spec),
+        )

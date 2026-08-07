@@ -374,9 +374,22 @@ def _validated_chat_choice(
         choice.get("finish_reason") not in _ALLOWED_FINISH_REASONS
         or not isinstance(message, Mapping)
         or message.get("role") != "assistant"
-        or not isinstance(message.get("content"), str)
-        or require_nonempty_content and not message["content"]
     ):
+        raise ProbeError(f"malformed {label} response choice")
+    # A reasoning-parser serve (--reasoning-parser qwen3 with preserve_thinking)
+    # can return content=None with the generated text in reasoning_content, even
+    # though the probe requests enable_thinking=false. Accept either field, in
+    # content-then-reasoning order; reject anything that is not a string.
+    content = message.get("content")
+    reasoning = message.get("reasoning_content")
+    if content is not None and not isinstance(content, str):
+        raise ProbeError(f"malformed {label} response choice")
+    if reasoning is not None and not isinstance(reasoning, str):
+        raise ProbeError(f"malformed {label} response choice")
+    if content is None and not isinstance(reasoning, str):
+        raise ProbeError(f"malformed {label} response choice")
+    text = content if isinstance(content, str) and content else (reasoning or "")
+    if require_nonempty_content and not text:
         raise ProbeError(f"malformed {label} response choice")
     usage = response.get("usage")
     completion_tokens = usage.get("completion_tokens") if isinstance(usage, Mapping) else None
@@ -545,6 +558,9 @@ def probe_server(
                 "max_tokens": 16,
                 "logprobs": True,
                 "top_logprobs": 1,
+                # Matches the bundle's proven smoke test: without this a
+                # reasoning-parser serve routes all text to reasoning_content.
+                "chat_template_kwargs": {"enable_thinking": False},
             },
             float(timeout_s),
         )
@@ -557,6 +573,7 @@ def probe_server(
                 "messages": [{"role": "user", "content": "Count from one to four hundred."}],
                 "temperature": 0.0,
                 "max_tokens": 400,
+                "chat_template_kwargs": {"enable_thinking": False},
             },
             float(timeout_s),
         )
