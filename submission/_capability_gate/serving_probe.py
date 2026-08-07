@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from capability_config import CANDIDATES, CONTEXT_WINDOW, CandidateSpec
+from capability_config import CANDIDATES, CONTEXT_WINDOW, VLLM_MAX_NUM_SEQS, CandidateSpec
 
 
 FINGERPRINT_PROMPT = "Return exactly the word capability."
@@ -281,6 +281,7 @@ def _authenticated_cmdline(
         "--port": "1234",
         "--max-model-len": str(CONTEXT_WINDOW),
         "--tensor-parallel-size": "1",
+        "--max-num-seqs": str(VLLM_MAX_NUM_SEQS),
     }
     if any(flags.get(flag) != value for flag, value in expected.items()):
         raise ProbeError("server command line does not match the frozen serving contract")

@@ -202,6 +202,8 @@ def valid_result() -> dict:
                 "--max-model-len",
                 "65536",
                 "--tensor-parallel-size=1",
+                "--max-num-seqs",
+                "512",
             ],
             "temperature_zero_fingerprint": {
                 "model": spec.served_name,
@@ -921,3 +923,46 @@ def test_complete_cannot_relabel_a_serve_failure(valid_result, baseline):
     valid_result["serve"]["cpu_offload"] = True
 
     assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+@pytest.mark.parametrize("mutation", ["missing", "vllm_default_1024"])
+def test_serve_contract_requires_max_num_seqs_512(valid_result, baseline, mutation):
+    argv = valid_result["serve"]["server_cmdline"]
+    index = argv.index("--max-num-seqs")
+    if mutation == "missing":
+        del argv[index : index + 2]
+    else:
+        argv[index + 1] = "1024"
+
+    assert classify_candidate(valid_result, baseline)["state"] == "INVALID"
+
+
+def test_serve_verified_stage_forbids_per_game_protocol_evidence(valid_result, baseline):
+    for field in ("rows", "protocol"):
+        valid_result.pop(field)
+    valid_result["stage"] = "serve_verified"
+    valid_result["protocol_per_game"] = {}
+
+    classified = classify_candidate(valid_result, baseline)
+
+    assert classified["state"] == "INVALID"
+    assert classified["reasons"] == ["stage_downgrade"]
+
+
+@pytest.mark.parametrize("stage", ["identity_observed", "serve_failed", "serve_observed"])
+def test_early_stages_forbid_per_game_protocol_evidence(valid_result, baseline, stage):
+    if stage == "identity_observed":
+        for field in ("rows", "protocol"):
+            valid_result.pop(field)
+        valid_result["serve"] = {"healthy": False, "server_crashed": False, "cpu_offload": False}
+    elif stage == "serve_failed":
+        _as_serve_failed(valid_result)
+    else:
+        _as_serve_observed_failure(valid_result)
+    valid_result["stage"] = stage
+    valid_result["protocol_per_game"] = {}
+
+    classified = classify_candidate(valid_result, baseline)
+
+    assert classified["state"] == "INVALID"
+    assert classified["reasons"] == ["stage_downgrade"]

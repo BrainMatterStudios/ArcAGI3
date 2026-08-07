@@ -13,6 +13,9 @@ from typing import Any
 GAME_BUDGET_S = 283
 SERVE_TIMEOUT_S = 3_600
 CONTEXT_WINDOW = 65_536
+# Qwen3.6-35B-A3B on Blackwell fails KV-cache block allocation at the vLLM
+# default of 1024 concurrent sequences; the frozen 35B serve contract pins 512.
+VLLM_MAX_NUM_SEQS = 512
 TEMPERATURE = 0.6
 TOP_P = 0.95
 TOP_K = 20
@@ -377,6 +380,7 @@ def _serve_argv_matches(serve: Mapping[str, Any], identity: Mapping[str, Any], s
         "--port": "1234",
         "--max-model-len": str(CONTEXT_WINDOW),
         "--tensor-parallel-size": "1",
+        "--max-num-seqs": str(VLLM_MAX_NUM_SEQS),
     }
     if any(flags.get(flag) != value for flag, value in required.items()):
         return False
@@ -557,21 +561,22 @@ def _classify_candidate(result: Any, baseline: Any) -> dict[str, Any]:
     stage = result.get("stage")
     if stage not in RESULT_STAGES:
         return _invalid(candidate, "stage_schema")
+    driver_evidence_fields = ("rows", "protocol", "protocol_per_game")
     late_serve_fields = {"models_response", "server_cmdline", "temperature_zero_fingerprint", "throughput_probe", "serve_startup_elapsed_s"}
-    if stage == "identity_observed" and (any(field in serve for field in late_serve_fields) or "rows" in result or "protocol" in result):
+    if stage == "identity_observed" and (any(field in serve for field in late_serve_fields) or any(field in result for field in driver_evidence_fields)):
         return _invalid(candidate, "stage_downgrade")
     if stage == "serve_failed":
         failed_late_fields = {"models_response", "temperature_zero_fingerprint", "throughput_probe"}
-        if any(field in serve for field in failed_late_fields) or "rows" in result or "protocol" in result:
+        if any(field in serve for field in failed_late_fields) or any(field in result for field in driver_evidence_fields):
             return _invalid(candidate, "stage_downgrade")
         if not _serve_argv_matches(serve, identity, spec):
             return _invalid(candidate, "serve_proofs")
     if stage == "serve_observed":
-        if "temperature_zero_fingerprint" in serve or "throughput_probe" in serve or "rows" in result or "protocol" in result:
+        if "temperature_zero_fingerprint" in serve or "throughput_probe" in serve or any(field in result for field in driver_evidence_fields):
             return _invalid(candidate, "stage_downgrade")
         if not _stable_serve_proofs_match(serve, identity, spec):
             return _invalid(candidate, "serve_proofs")
-    if stage == "serve_verified" and any(field in result for field in ("rows", "protocol", "driver_error")):
+    if stage == "serve_verified" and any(field in result for field in ("rows", "protocol", "protocol_per_game", "driver_error")):
         return _invalid(candidate, "stage_downgrade")
     if stage in {"serve_verified", "driver_running", "driver_failed", "complete"} and not _serve_proofs_match(serve, identity, spec):
         return _invalid(candidate, "serve_proofs")

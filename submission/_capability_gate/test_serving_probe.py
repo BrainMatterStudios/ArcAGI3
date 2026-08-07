@@ -152,6 +152,7 @@ def _argv(spec, model_path="/models/qwen36", *, equals=False):
         ("--port", "1234"),
         ("--max-model-len", "65536"),
         ("--tensor-parallel-size", "1"),
+        ("--max-num-seqs", "512"),
     ]
     argv = ["python", "-m", "vllm.entrypoints.openai.api_server"]
     for flag, value in pairs:
@@ -590,3 +591,31 @@ def test_real_static_and_live_proofs_compose_to_task1_go_and_infrastructure_path
     result["serve"]["cpu_offload"] = False
     result["serve"]["server_crashed"] = True
     assert classify_candidate(result, base)["state"] == "INFRA_FAILURE"
+
+
+def test_probe_server_requires_max_num_seqs_512_in_the_frozen_serve_contract():
+    from serving_probe import ProbeError, probe_server
+
+    qwen = CANDIDATES["qwen36"]
+
+    def missing_flag():
+        argv = _argv(qwen)
+        index = argv.index("--max-num-seqs")
+        return argv[:index] + argv[index + 2 :]
+
+    with _FakeOpenAI(model=qwen.served_name) as server:
+        with pytest.raises(ProbeError, match="frozen serving contract"):
+            evidence = _evidence(qwen)
+            evidence["cmdline_reader"] = missing_flag
+            probe_server(server.base_url, qwen, **evidence)
+
+    def default_1024():
+        argv = _argv(qwen)
+        argv[argv.index("--max-num-seqs") + 1] = "1024"
+        return argv
+
+    with _FakeOpenAI(model=qwen.served_name) as server:
+        with pytest.raises(ProbeError, match="frozen serving contract"):
+            evidence = _evidence(qwen)
+            evidence["cmdline_reader"] = default_1024
+            probe_server(server.base_url, qwen, **evidence)

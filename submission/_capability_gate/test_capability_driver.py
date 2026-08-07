@@ -202,6 +202,7 @@ def _serve(spec, model_path):
             "--host", "127.0.0.1", "--port", "1234",
             "--max-model-len", str(CONTEXT_WINDOW),
             "--tensor-parallel-size", "1",
+            "--max-num-seqs", "512",
         ],
         "temperature_zero_fingerprint": {
             "model": spec.served_name,
@@ -774,4 +775,113 @@ def test_server_crash_during_real_benchmark_is_attested_per_row(tmp_path, monkey
 
     assert result["stage"] == "complete"
     assert all(row["server_crashed"] is True for row in result["rows"])
+    assert classify_candidate(result, _baseline())["state"] == "INFRA_FAILURE"
+
+
+def test_per_game_protocol_metric_is_printed_and_persisted(
+    tmp_path, monkeypatch, capsys
+):
+    from inference.agent import tool_agent
+
+    monkeypatch.setattr(
+        tool_agent.ToolAgent,
+        "_chat_completion",
+        lambda self, messages, **kwargs: _completion("action(['RESET'])"),
+    )
+
+    result = run_capability_gate(
+        CANDIDATES["qwen36"], tmp_path, inputs=_stub_inputs(tmp_path)
+    )
+
+    assert result["stage"] == "complete"
+    assert tuple(result["protocol_per_game"]) == PANEL
+    for game in PANEL:
+        assert result["protocol_per_game"][game] == {
+            "assistant_turns": 1,
+            "parseable_tool_attempts": 1,
+            "successful_tool_executions": 1,
+            "rejected_actions": 0,
+            "timeouts": 0,
+        }
+    output = capsys.readouterr().out
+    for game in PANEL:
+        assert f"PROTOCOL: game={game} ok=1/1 retried=0 dropped=0" in output
+    assert "PROTOCOL_TOTAL ok_rate=1.0000" in output
+    assert json.loads((tmp_path / "capability_result.json").read_text()) == result
+
+
+@pytest.mark.parametrize(
+    "first_code,per_game,line",
+    [
+        (
+            "action(['NOT_REAL'])",
+            {"assistant_turns": 2, "parseable_tool_attempts": 2,
+             "successful_tool_executions": 1, "rejected_actions": 1, "timeouts": 0},
+            "ok=1/2 retried=1 dropped=0",
+        ),
+        (
+            "if:",
+            {"assistant_turns": 2, "parseable_tool_attempts": 2,
+             "successful_tool_executions": 1, "rejected_actions": 0, "timeouts": 0},
+            "ok=1/2 retried=0 dropped=1",
+        ),
+    ],
+    ids=("retried-turn", "dropped-turn"),
+)
+def test_per_game_protocol_metric_counts_retried_and_dropped_turns(
+    tmp_path, monkeypatch, capsys, first_code, per_game, line
+):
+    from inference.agent import tool_agent
+
+    def stub_chat(self, messages, **kwargs):
+        turn = getattr(self, "_capability_stub_turn", 0)
+        self._capability_stub_turn = turn + 1
+        return _completion(first_code if turn == 0 else "action(['RESET'])")
+
+    monkeypatch.setattr(tool_agent.ToolAgent, "_chat_completion", stub_chat)
+
+    result = run_capability_gate(
+        CANDIDATES["qwen36"], tmp_path, inputs=_stub_inputs(tmp_path)
+    )
+
+    assert result["stage"] == "complete"
+    for game in PANEL:
+        assert result["protocol_per_game"][game] == per_game
+    output = capsys.readouterr().out
+    for game in PANEL:
+        assert f"PROTOCOL: game={game} {line}" in output
+    assert "PROTOCOL_TOTAL ok_rate=0.5000" in output
+
+
+def test_driver_failure_persists_partial_per_game_protocol_and_total_line(
+    tmp_path, monkeypatch, capsys
+):
+    from inference.agent import tool_agent
+
+    monkeypatch.setattr(
+        tool_agent.ToolAgent,
+        "_chat_completion",
+        lambda self, messages, **kwargs: _completion("action(['RESET'])"),
+    )
+    inputs = _stub_inputs(tmp_path)
+
+    async def partial_runner(benchmark):
+        benchmark.games = benchmark.games[:3]
+        await benchmark.run(minimal_diagnostics=True)
+        raise RuntimeError("injected post-worker benchmark failure")
+
+    inputs = CapabilityInputs(**{**vars(inputs), "benchmark_runner": partial_runner})
+
+    result = run_capability_gate(CANDIDATES["qwen36"], tmp_path, inputs=inputs)
+
+    assert result["stage"] == "driver_failed"
+    assert tuple(result["protocol_per_game"]) == PANEL
+    played = {row["source_game"] for row in result["rows"]}
+    for game in PANEL:
+        expected_turns = 1 if game in played else 0
+        assert result["protocol_per_game"][game]["assistant_turns"] == expected_turns
+    output = capsys.readouterr().out
+    for game in played:
+        assert f"PROTOCOL: game={game} ok=1/1 retried=0 dropped=0" in output
+    assert "PROTOCOL_TOTAL ok_rate=1.0000" in output
     assert classify_candidate(result, _baseline())["state"] == "INFRA_FAILURE"

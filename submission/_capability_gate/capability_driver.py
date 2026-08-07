@@ -105,31 +105,74 @@ class CapabilityInputs:
     server_crashed: Callable[[], bool] = _server_not_crashed
 
 
+_PROTOCOL_COUNTER_KEYS = (
+    "assistant_turns",
+    "parseable_tool_attempts",
+    "successful_tool_executions",
+    "rejected_actions",
+    "timeouts",
+)
+_ACTIVE_PROTOCOL_GAME = threading.local()
+
+
+def _check_protocol_invariants(values: Mapping[str, int], scope: str) -> None:
+    if not (
+        values["successful_tool_executions"] <= values["parseable_tool_attempts"] <= values["assistant_turns"]
+        and values["successful_tool_executions"] + values["rejected_actions"] <= values["parseable_tool_attempts"]
+        and values["timeouts"] <= values["assistant_turns"]
+    ):
+        raise RuntimeError(f"protocol counter invariant failed for {scope}: {values}")
+
+
 class _ProtocolObserver:
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._values = {
-            "assistant_turns": 0,
-            "parseable_tool_attempts": 0,
-            "successful_tool_executions": 0,
-            "rejected_actions": 0,
-            "timeouts": 0,
+        self._values = {key: 0 for key in _PROTOCOL_COUNTER_KEYS}
+        self._per_game = {
+            game: {key: 0 for key in _PROTOCOL_COUNTER_KEYS} for game in PANEL
         }
 
-    def add(self, key: str) -> None:
+    def add(self, key: str, game: str | None = None) -> None:
         with self._lock:
             self._values[key] += 1
+            if game in self._per_game:
+                self._per_game[game][key] += 1
 
     def snapshot(self) -> dict[str, int]:
         with self._lock:
             values = dict(self._values)
-        if not (
-            values["successful_tool_executions"] <= values["parseable_tool_attempts"] <= values["assistant_turns"]
-            and values["successful_tool_executions"] + values["rejected_actions"] <= values["parseable_tool_attempts"]
-            and values["timeouts"] <= values["assistant_turns"]
-        ):
-            raise RuntimeError(f"protocol counter invariant failed: {values}")
+        _check_protocol_invariants(values, "total")
         return values
+
+    def game_snapshot(self, game: str) -> dict[str, int]:
+        with self._lock:
+            values = dict(self._per_game[game])
+        _check_protocol_invariants(values, game)
+        return values
+
+    def per_game_snapshot(self) -> dict[str, dict[str, int]]:
+        with self._lock:
+            per_game = {game: dict(values) for game, values in self._per_game.items()}
+            totals = dict(self._values)
+        for game, values in per_game.items():
+            _check_protocol_invariants(values, game)
+        for key in _PROTOCOL_COUNTER_KEYS:
+            if sum(values[key] for values in per_game.values()) > totals[key]:
+                raise RuntimeError(f"per-game protocol counters exceed totals for {key}")
+        return per_game
+
+
+def _protocol_line(game: str, counters: Mapping[str, int]) -> str:
+    turns = counters["assistant_turns"]
+    ok = counters["successful_tool_executions"]
+    retried = counters["rejected_actions"]
+    dropped = max(0, turns - ok - retried)
+    return f"PROTOCOL: game={game} ok={ok}/{turns} retried={retried} dropped={dropped}"
+
+
+def _protocol_total_line(counters: Mapping[str, int]) -> str:
+    rate = counters["successful_tool_executions"] / max(counters["assistant_turns"], 1)
+    return f"PROTOCOL_TOTAL ok_rate={rate:.4f}"
 
 
 def _sandbox_rejected(result: Any) -> bool:
@@ -241,28 +284,36 @@ class _Instrumentation:
         observer = self.observer
 
         def observed_chat(instance: Any, *args: Any, **kwargs: Any) -> Any:
-            observer.add("assistant_turns")
+            game = getattr(instance, "_capability_game_id", None)
+            observer.add("assistant_turns", game)
             try:
                 result = original_chat(instance, *args, **kwargs)
             except Exception as exc:
                 if "timeout" in type(exc).__name__.casefold() or "timed out" in str(exc).casefold():
-                    observer.add("timeouts")
+                    observer.add("timeouts", game)
                 raise
             return result
 
         def observed_python(instance: Any, *args: Any, **kwargs: Any) -> Any:
-            observer.add("parseable_tool_attempts")
-            return original_python(instance, *args, **kwargs)
+            game = getattr(instance, "_capability_game_id", None)
+            observer.add("parseable_tool_attempts", game)
+            previous = getattr(_ACTIVE_PROTOCOL_GAME, "game", None)
+            _ACTIVE_PROTOCOL_GAME.game = game
+            try:
+                return original_python(instance, *args, **kwargs)
+            finally:
+                _ACTIVE_PROTOCOL_GAME.game = previous
 
         def observed_sandbox(*args: Any, **kwargs: Any) -> Any:
+            game = getattr(_ACTIVE_PROTOCOL_GAME, "game", None)
             result = original_sandbox_module(*args, **kwargs)
             error = str(result.get("error", "") if isinstance(result, Mapping) else "")
             if "timed out" in error.casefold():
-                observer.add("timeouts")
+                observer.add("timeouts", game)
             elif _sandbox_rejected(result):
-                observer.add("rejected_actions")
+                observer.add("rejected_actions", game)
             elif isinstance(result, Mapping) and not error:
-                observer.add("successful_tool_executions")
+                observer.add("successful_tool_executions", game)
             return result
 
         agent_cls._chat_completion = observed_chat
@@ -612,6 +663,7 @@ def run_capability_gate(
     except Exception as exc:
         result["rows"] = []
         result["protocol"] = observer.snapshot()
+        result["protocol_per_game"] = observer.per_game_snapshot()
         result["driver_error"] = _format_error(exc)
         result["stage"] = "driver_failed"
         _atomic_json(output_path, result, runtime.after_atomic_write)
@@ -621,6 +673,18 @@ def run_capability_gate(
     environment_ids = {
         str(game.external_game_id): str(game.env_name) for game in benchmark.games
     }
+
+    original_make_analyzer = benchmark.solver._make_analyzer
+
+    def tagged_make_analyzer(game: Any, index: Any, *args: Any, **kwargs: Any) -> Any:
+        analyzer = original_make_analyzer(game, index, *args, **kwargs)
+        run = getattr(game, "game_run", None)
+        game_id = str(getattr(run, "game_id", "") or getattr(game, "external_game_id", ""))
+        if game_id in environment_ids:
+            analyzer._capability_game_id = game_id
+        return analyzer
+
+    benchmark.solver._make_analyzer = tagged_make_analyzer
 
     from taaf.game import Game
 
@@ -638,8 +702,10 @@ def run_capability_gate(
                 rows_by_game[game_id] = row
                 result["rows"] = [rows_by_game[panel_game] for panel_game in PANEL if panel_game in rows_by_game]
                 result["protocol"] = observer.snapshot()
+                result["protocol_per_game"] = observer.per_game_snapshot()
                 result["stage"] = "driver_running"
                 _atomic_json(output_path, result, runtime.after_atomic_write)
+            print(_protocol_line(game_id, observer.game_snapshot(game_id)), flush=True)
         return returned
 
     try:
@@ -668,18 +734,22 @@ def run_capability_gate(
         with lock:
             result["rows"] = [rows_by_game[game] for game in PANEL if game in rows_by_game]
             result["protocol"] = observer.snapshot()
+            result["protocol_per_game"] = observer.per_game_snapshot()
             if len(result["rows"]) != len(PANEL):
                 raise RuntimeError(f"benchmark produced {len(result['rows'])}/{len(PANEL)} terminal rows")
             result["stage"] = "complete"
             _atomic_json(output_path, result, runtime.after_atomic_write)
+        print(_protocol_total_line(result["protocol"]), flush=True)
         return result
     except Exception as exc:
         with lock:
             result["rows"] = [rows_by_game[game] for game in PANEL if game in rows_by_game]
             result["protocol"] = observer.snapshot()
+            result["protocol_per_game"] = observer.per_game_snapshot()
             result["driver_error"] = _format_error(exc)
             result["stage"] = "driver_failed"
             _atomic_json(output_path, result, runtime.after_atomic_write)
+        print(_protocol_total_line(result["protocol"]), flush=True)
         return result
     finally:
         Game.finish_game = original_finish
