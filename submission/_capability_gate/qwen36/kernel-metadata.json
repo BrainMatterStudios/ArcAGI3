@@ -18,5 +18,6 @@
   "competition_sources": [
     "arc-prize-2026-arc-agi-3"
   ],
-  "machine_shape": "NvidiaRtxPro6000"
+  "machine_shape": "NvidiaRtxPro6000",
+  "docker_image_pinning_type": "original"
 }

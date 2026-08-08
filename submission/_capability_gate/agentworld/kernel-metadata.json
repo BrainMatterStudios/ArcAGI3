@@ -1,0 +1,23 @@
+{
+  "id": "ahmedmobasher86/arc-agi-3-capability-agentworld",
+  "title": "arc-agi-3-capability-agentworld",
+  "code_file": "capability-agentworld.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "dataset_sources": [
+    "ahmedmobasher86/arcagi3-bundle-35b",
+    "driessmit1/arc3-vllm-h100-wheelhouse-v3",
+    "ahmedmobasher86/arcagi3-agent",
+    "ahmedmobasher86/qwen-agentworld-35b-a3b-bf16"
+  ],
+  "kernel_sources": [],
+  "competition_sources": [
+    "arc-prize-2026-arc-agi-3"
+  ],
+  "machine_shape": "NvidiaRtxPro6000",
+  "docker_image_pinning_type": "original"
+}

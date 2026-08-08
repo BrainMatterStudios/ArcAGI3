@@ -108,11 +108,17 @@ CANDIDATES = MappingProxyType(
             ),
             dynamic_fp8=False,
         ),
+        # Bound to the LIVE AgentWorld deployment: the genuine Keras-hosted
+        # artifact is a KerasHub preset (not vLLM-servable), so route (a)
+        # re-hosts the HF bf16 snapshot as a private dataset. Fields verified
+        # verbatim against the downloaded snapshot's config.json (qwen3_5_moe,
+        # Qwen3_5MoeForConditionalGeneration, quantization_config absent, no
+        # _name_or_path; model.safetensors.index.json present).
         "agentworld": CandidateSpec(
             key="agentworld",
-            source="keras/qwen-agentworld/transformers/default/1",
-            path_token="qwen-agentworld",
-            served_name="agentworld",
+            source="ahmedmobasher86/qwen-agentworld-35b-a3b-bf16",
+            path_token="qwen-agentworld-35b-a3b-bf16",
+            served_name="Qwen/Qwen-AgentWorld-35B-A3B",
             quantization=None,
             model_name="Qwen/Qwen-AgentWorld-35B-A3B",
             model_type="qwen3_5_moe",
