@@ -303,6 +303,7 @@ if modal is not None:
         gpu=f"{GPU_KIND}:{N_GPU}",
         volumes={CACHE_DIR: hf_cache_vol},
         secrets=[modal.Secret.from_name(SECRET_NAME)],
+        timeout=PROXY_UPSTREAM_TIMEOUT_S,  # analyzer contract allows 900 s turns
         scaledown_window=IDLE_TIMEOUT_S,   # scale to zero after idle
         max_containers=1,                  # never a surprise second H100
     )

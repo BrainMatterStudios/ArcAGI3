@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,6 +23,15 @@ def load_screen_module():
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_qwen38_serve_module():
+    path = Path(__file__).with_name("modal_vllm_serve_qwen38.py")
+    spec = importlib.util.spec_from_file_location("qwen38_test_serve", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
@@ -134,6 +144,26 @@ def test_git_common_dir_is_resolved_for_the_current_worktree() -> None:
     common = run_wave._git_common_dir(run_wave.REPO)
     assert common.name == ".git"
     assert common.is_dir()
+
+
+def test_solver_artifacts_are_isolated_under_the_arm_workdir(tmp_path: Path) -> None:
+    solver = SimpleNamespace(job_dir=None)
+
+    path = run_wave.isolate_solver_artifacts(solver, tmp_path / "control-run")
+
+    assert path == tmp_path / "control-run" / "taaf_harness_artifacts"
+    assert solver.job_dir == path
+
+
+def test_qwen38_web_function_timeout_covers_long_analyzer_calls() -> None:
+    serve = load_qwen38_serve_module()
+    source = Path(serve.__file__).read_text(encoding="utf-8")
+    decorator = source.split("    @app.function(\n", 1)[1].split(
+        "    @modal.concurrent", 1
+    )[0]
+
+    assert serve.PROXY_UPSTREAM_TIMEOUT_S >= 900
+    assert "timeout=PROXY_UPSTREAM_TIMEOUT_S" in decorator
 
 
 def test_screen_builds_four_isolated_balanced_arms(tmp_path: Path) -> None:

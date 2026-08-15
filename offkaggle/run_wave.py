@@ -192,6 +192,13 @@ def _git_common_dir(repo: Path) -> Path:
     return path if path.is_absolute() else (repo / path).resolve()
 
 
+def isolate_solver_artifacts(solver: object, workdir: Path) -> Path:
+    """Prevent same-named clone state from crossing concurrent arm processes."""
+    path = (workdir / "taaf_harness_artifacts").resolve()
+    setattr(solver, "job_dir", path)
+    return path
+
+
 def result_dir(out_root: Path | str, arm: str, ts: str) -> Path:
     """<out_root>/<timestamp>-<arm>/ — pc_main writes RESULT_FILENAME inside."""
     return Path(out_root) / f"{ts}-{arm}"
@@ -323,7 +330,7 @@ def _preflight(base_url: str, token: str, deadline_s: float) -> None:
 # --- arm setup (dry_run_shipped machinery, remote brain) --------------------
 
 
-def _setup_arm(arm: str) -> dict:
+def _setup_arm(arm: str, workdir: Path) -> dict:
     from dry_run import load_duck_patches_like_the_kernel  # kernel-shaped loader
 
     if arm == "shipped":
@@ -382,11 +389,13 @@ def _setup_arm(arm: str) -> dict:
         bm = pickle.load(f)
     with open(target_pickle, "rb") as f:
         target = pickle.load(f)
+    artifacts_dir = isolate_solver_artifacts(bm.solver, workdir)
     target.actual_run_as_submission = False   # kernel cell 10 with
     target.is_competition_rerun = False       # TRUE_SUBMISSION=False
     print(f"[wave] scored solver restored: label={bm.solver.label} "
           f"model={bm.solver.model} analyzer_timeout={bm.solver.analyzer_timeout} "
-          f"max_actions_per_game={bm.solver.max_actions_per_game}", flush=True)
+          f"max_actions_per_game={bm.solver.max_actions_per_game} "
+          f"artifacts={artifacts_dir}", flush=True)
 
     if arm == "shipped":
         # The notebook seam: the builder's EXACT prelude rebinds the two
@@ -489,7 +498,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.skip_preflight and not args.host_check:
         _preflight(base_url, token, args.preflight_timeout)
 
-    state = _setup_arm(args.arm)
+    state = _setup_arm(args.arm, out_dir)
     if args.host_check:
         print("[wave] local host check: exact harness and scored artifacts OK", flush=True)
         return 0
