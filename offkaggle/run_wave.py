@@ -50,8 +50,10 @@ import argparse
 import asyncio
 import importlib.util
 import json
+import math
 import os
 import pickle
+import subprocess
 import sys
 import time
 import urllib.error
@@ -113,6 +115,78 @@ OVERRIDDEN_AT_RUNTIME = ("LOCAL_ANALYZER_BASE_URL", "OPENAI_BASE_URL")
 # Keys of the blob's setup_env deliberately not reproduced locally:
 SETUP_ENV_EXCLUDED = ("PYTHONPATH",)
 
+EXPERIMENT_ENV_KEYS = frozenset({
+    "LOCAL_ANALYZER_TEMPERATURE",
+    "LOCAL_ANALYZER_SEED",
+    "MULTIMODAL_UPSCALE",
+})
+
+
+def _official_games() -> tuple[str, ...]:
+    if str(AB) not in sys.path:
+        sys.path.insert(0, str(AB))
+    from patch_closure_config import OFFICIAL_GAMES
+
+    return tuple(OFFICIAL_GAMES)
+
+
+def parse_focus_games(raw: str) -> tuple[str, ...]:
+    games = tuple(part.strip() for part in raw.split(",") if part.strip())
+    if not games:
+        raise ValueError("focus selection must contain at least one game")
+    if len(set(games)) != len(games):
+        raise ValueError(f"focus selection contains duplicate games: {games}")
+    unknown = sorted(set(games) - set(_official_games()))
+    if unknown:
+        raise ValueError(f"unknown focus games: {unknown}")
+    return games
+
+
+def validated_env_overrides(values: dict[str, str]) -> dict[str, str]:
+    unknown = sorted(set(values) - EXPERIMENT_ENV_KEYS)
+    if unknown:
+        raise ValueError(f"unsupported experiment override(s): {unknown}")
+
+    result = {key: str(value) for key, value in values.items()}
+    if "LOCAL_ANALYZER_TEMPERATURE" in result:
+        try:
+            temperature = float(result["LOCAL_ANALYZER_TEMPERATURE"])
+        except ValueError as exc:
+            raise ValueError("analyzer temperature must be a finite positive number") from exc
+        if not math.isfinite(temperature) or temperature <= 0:
+            raise ValueError("analyzer temperature must be a finite positive number")
+    if "LOCAL_ANALYZER_SEED" in result:
+        try:
+            int(result["LOCAL_ANALYZER_SEED"])
+        except ValueError as exc:
+            raise ValueError("analyzer seed must be an integer") from exc
+    if "MULTIMODAL_UPSCALE" in result:
+        raw_upscale = result["MULTIMODAL_UPSCALE"]
+        try:
+            upscale = int(raw_upscale)
+        except ValueError as exc:
+            raise ValueError("multimodal upscale must be a positive integer") from exc
+        if str(upscale) != raw_upscale.strip() or upscale <= 0:
+            raise ValueError("multimodal upscale must be a positive integer")
+    return result
+
+
+def resolve_environment_files(repo: Path, git_common_dir: Path) -> Path:
+    candidates = (repo / "environment_files", git_common_dir.parent / "environment_files")
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    raise FileNotFoundError(
+        "environment_files not found in worktree or main checkout: "
+        + ", ".join(str(path) for path in candidates))
+
+
+def _git_common_dir(repo: Path) -> Path:
+    raw = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "--git-common-dir"], text=True).strip()
+    path = Path(raw)
+    return path if path.is_absolute() else (repo / path).resolve()
+
 
 def result_dir(out_root: Path | str, arm: str, ts: str) -> Path:
     """<out_root>/<timestamp>-<arm>/ — pc_main writes RESULT_FILENAME inside."""
@@ -141,7 +215,13 @@ def arm_contract(arm: str) -> dict:
 # --- environment ------------------------------------------------------------
 
 
-def _install_env(arm: str, base_url: str, token: str, workdir: Path) -> None:
+def _install_env(
+    arm: str,
+    base_url: str,
+    token: str,
+    workdir: Path,
+    env_overrides: dict[str, str] | None = None,
+) -> None:
     """Full process env BEFORE any harness import (tool_agent reads its
     _LOCAL_ANALYZER_* constants at import time)."""
     # Patch bytes must be traceable to a commit: pin the builder's source ref
@@ -155,6 +235,8 @@ def _install_env(arm: str, base_url: str, token: str, workdir: Path) -> None:
         del os.environ[key]
 
     os.environ.update(SETUP_ENV)
+    os.environ.update(validated_env_overrides(env_overrides or {}))
+    environment_files = resolve_environment_files(REPO, _git_common_dir(REPO))
     os.environ.update({
         # runtime halves of the blob's setup_env:
         "LOCAL_ANALYZER_BASE_URL": base_url,
@@ -167,7 +249,7 @@ def _install_env(arm: str, base_url: str, token: str, workdir: Path) -> None:
         "TAAF_MINIMAL_DIAGNOSTICS": "0",
         "ONLY_RESET_LEVELS": "true",
         # local competition-sim plumbing (dry_run mirror):
-        "ARC_ENVIRONMENTS_DIR": str(REPO / "environment_files"),
+        "ARC_ENVIRONMENTS_DIR": str(environment_files),
         "RECORDINGS_DIR": str(workdir / "server_recording"),
     })
     if arm == "base":
@@ -309,7 +391,10 @@ def _post_asserts(arm: str, result: dict, geometry: dict) -> None:
     assert result["error"] is None, f"{arm} arm recorded an error:\n{result['error']}"
     assert result["stage"] == "done", result["stage"]
     assert len(result["rows"]) == geometry["clones"], len(result["rows"])
-    assert len(result["rows_by_source"]) == 25, sorted(result["rows_by_source"])
+    expected_sources = set(geometry.get("games") or _official_games())
+    actual_sources = set(result["rows_by_source"])
+    assert actual_sources == expected_sources, (
+        f"rows_by_source={sorted(actual_sources)}, expected={sorted(expected_sources)}")
     pd = result["patch_diagnostics"]
     if arm == "shipped":
         proof = result["identity"]["patch_proof"]
@@ -342,6 +427,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="derate if the endpoint saturates — but a derated "
                              "wave cannot certify (geometry contract)")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--games", default="",
+                        help="comma-separated official game stems for a screening subset")
+    parser.add_argument("--analyzer-temperature", type=float)
+    parser.add_argument("--analyzer-seed", type=int)
+    parser.add_argument("--multimodal-upscale", type=int)
     parser.add_argument("--preflight-timeout", type=float, default=3600.0)
     parser.add_argument("--skip-preflight", action="store_true")
     args = parser.parse_args(argv)
@@ -356,12 +446,26 @@ def main(argv: list[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     contract = arm_contract(args.arm)          # also puts AB on sys.path
-    _install_env(args.arm, base_url, args.token, out_dir)
+    overrides = {}
+    if args.analyzer_temperature is not None:
+        overrides["LOCAL_ANALYZER_TEMPERATURE"] = str(args.analyzer_temperature)
+    if args.analyzer_seed is not None:
+        overrides["LOCAL_ANALYZER_SEED"] = str(args.analyzer_seed)
+    if args.multimodal_upscale is not None:
+        overrides["MULTIMODAL_UPSCALE"] = str(args.multimodal_upscale)
+    try:
+        overrides = validated_env_overrides(overrides)
+        focus_games = parse_focus_games(args.games) if args.games.strip() else ()
+    except ValueError as exc:
+        parser.error(str(exc))
+    _install_env(args.arm, base_url, args.token, out_dir, overrides)
     _install_paths()
 
     from patch_closure_config import GEOMETRY  # the registered contract
     geometry = {"clones": args.clones, "per_game_s": args.per_game_s,
                 "concurrency": args.concurrency}
+    if focus_games:
+        geometry["games"] = focus_games
     if geometry != GEOMETRY:
         print(f"[wave] WARNING: geometry {geometry} != registered {GEOMETRY} — "
               "this wave is a PLUMBING CHECK; classify_shipped will refuse the "
