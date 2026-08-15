@@ -1,37 +1,31 @@
 #!/usr/bin/env python3
 """submit_38_20260816.py — one-shot armed runner for the 2026-08-16 00:01 UTC slot.
 
-Submits duck-38 v1 — the SINGLE-VARIABLE arm neutralizing the "minimize
-actions" own-goal line — through the sanctioned gated path.
+Submits duck-38 v1 — the SINGLE-VARIABLE Qwen3.6 → Qwen3.8 served-brain
+swap — through the sanctioned gated path.
 
 WHAT duck-38 v1 IS
   Shipped duck-base v2 bytes + exactly TWO commit-machinery cells and ONE
-  behavioural delta:
+  behavioral delta:
     * probe-both mount cells (install + environment_files), ported verbatim
       from build_duck_mem.py after the v1 commit ERROR proved GPU commit
       machines can also mount /kaggle/input/<slug> (2026-08-15 00:28Z).
       Commit-only code paths; the scored rerun uses the gateway.
-    * the ONE behavioural change: the system-prompt line
-      "- Optimize for as few in-game actions as possible while still being
-      reliable." replaced by an exploration-neutral line, rebound in BOTH
-      namespaces (prompts module AND tool_agent's import-time binding — the
-      silent-no-op bug found in the duck-mem review).
-  Rationale (measured): 8/10 completed levels are efficiency-cap-BOUND, so an
-  action-minimization instruction buys nothing on cleared levels and
-  suppresses the exploration that unlocks additional levels (worth 3x per
-  level step). The P1-P4 bundle measured negative pooled, but attribution was
-  unknown; this isolates the one member whose direction rests on measured
-  facts and whose mechanism cannot degrade throughput (pure prompt text).
+    * the ONE behavioral change: the dataset, setup-command owner/slug, and
+      served model name switch from vrfai/Qwen3.6-27B-FP8 to
+      Qwen/Qwen3.8-27B-FP8. All three replacements are asserted so a silent
+      no-op aborts the scored rerun.
+  Rationale (measured): the exact-geometry off-Kaggle screen produced a
+  leaderboard-aligned per-game-max mean of 2.7215 versus 1.6638 for Qwen3.6.
 
 IDENTITY EVIDENCE (established 2026-08-15, this session)
-  * v2 commit reached COMPLETE and its log printed
-    "[duck-p3] installing arc-agi from /kaggle/input/arc-prize-2026-arc-agi-3/arc_agi_3_wheels"
-    and "[duck-p3] minimize-actions line neutralized in BOTH namespaces: OK"
-    — wiring proven. A COMPLETE commit proves wiring, NEVER serving.
-  * /api/v1/kernels/pull?...&version_label=v2 code cells hash (ledger
-    canonical method) to 06e74d2806c1eb06... == the tracked local notebook.
-  * /api/v1/kernels/output?version_label=v2 storage URLs embed /kf/342532400/
-    — Kaggle's own record that VERSION 2 IS scriptVersionId 342532400.
+  * v1 commit reached COMPLETE, mounted the public Qwen3.8 dataset, and
+    produced the CPU-safe commit artifact. A COMPLETE commit proves wiring,
+    never scored serving (TRUE_SUBMISSION is false during commits).
+  * /api/v1/kernels/pull?...&version_label=v1 code cells hash (ledger
+    canonical method) to 417c1eedb7e3cfae... == the tracked local notebook.
+  * /api/v1/kernels/output?version_label=v1 storage URLs embed /kf/342585879/
+    — Kaggle's own record that VERSION 1 IS scriptVersionId 342585879.
 
 READING RULE (pre-registered, binding)
   Base band 0.69-1.30 (identical-bytes control, n=11, mean ~0.973 sd ~0.20).
@@ -41,9 +35,9 @@ READING RULE (pre-registered, binding)
 
 Hard guards, in order, all fatal on failure:
   1. ONE-SHOT WINDOW — refuses to run outside 2026-08-16 00:01-02:00 UTC.
-  2. IDENTITY RE-ATTEST — version_label=v2 pull must hash to 06e74d28... and
-     report version 2; output listing must bind /kf/342532400/; the local
-     tracked notebook must hash identically; the P3 hook markers must be
+  2. IDENTITY RE-ATTEST — version_label=v1 pull must hash to 417c1eed... and
+     report version 1; output listing must bind /kf/342585879/; the local
+     tracked notebook must hash identically; the Qwen3.8 hook markers must be
      present in the remote bytes; kernel status COMPLETE.
   3. SLOT RACE — aborts if any submission already exists in the new UTC day.
   4. submit_gated.py: builder honesty, COMPLETE+settle, never-played watch.

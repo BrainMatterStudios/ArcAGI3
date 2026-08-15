@@ -14,7 +14,8 @@ vLLM 0.19.0 loaded it clean on the Modal exact-fidelity rig.
 
 MECHANISM (three coordinated text swaps, all asserted, zero other deltas):
   1. kernel-metadata.json dataset_sources: vrfai snapshot dataset →
-     ahmedmobasher86/qwen3-8-27b-fp8-hf-snapshot.
+     mustangliu/qwen38-27b-fp8-hf-snapshot (public primary; Ahmed's private
+     snapshot is retained as the durability fallback once processing completes).
   2. Notebook cell DATASET_SOURCES list: same swap (drives
      TAAF_KAGGLE_INPUT_PATHS, which resolve_kaggle_dataset_path consults).
   3. Cell 8's setup-command loop: rewrite the command TEXT before execution —
@@ -36,10 +37,13 @@ OUT = Path(__file__).parent / "duck-38.ipynb"
 
 OLD_SNAPSHOT_REF = "driessmit1/vrfai-qwen3-6-27b-fp8-hf-snapshot"
 # mustangliu's public dataset VERIFIED 2026-08-15 (crc32 manifest byte-identical
-# to the official HF snapshot; all 81 files, sizes exact; shards spot-hashed).
+# to the official HF snapshot; all 66 required weights present in the 82-file,
+# 30.890 GB listing; layer-0 and outside shards spot-hashed).
 # Our own upload (ahmedmobasher86/qwen3-8-27b-fp8-hf-snapshot) is the durable
 # fallback ref once its Kaggle processing completes.
-NEW_SNAPSHOT_REF = "mustangliu/qwen38-27b-fp8-hf-snapshot"
+PRIMARY_SNAPSHOT_REF = "mustangliu/qwen38-27b-fp8-hf-snapshot"
+FALLBACK_SNAPSHOT_REF = "ahmedmobasher86/qwen3-8-27b-fp8-hf-snapshot"
+NEW_SNAPSHOT_REF = PRIMARY_SNAPSHOT_REF
 
 # The exact constants inside the bundle's setup_commands.json PYSETUP blob
 # (scratchpad/taaf_scored_ref/setup_commands.json is the tracked reference).
