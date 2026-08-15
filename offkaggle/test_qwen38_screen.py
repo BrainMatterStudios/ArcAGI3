@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import math
 from pathlib import Path
+import subprocess
 import sys
 
 import pytest
@@ -104,6 +105,31 @@ def test_resolve_environment_files_rejects_missing_data(tmp_path: Path) -> None:
         run_wave.resolve_environment_files(tmp_path / "worktree", tmp_path / "main/.git")
 
 
+def test_resolve_checkout_path_falls_back_to_main_checkout(tmp_path: Path) -> None:
+    repo = tmp_path / "worktree"
+    common_git = tmp_path / "main" / ".git"
+    shared_toolkit = common_git.parent / "reference" / "arc-agi-toolkit"
+    repo.mkdir(parents=True)
+    shared_toolkit.mkdir(parents=True)
+
+    assert run_wave.resolve_checkout_path(
+        repo, common_git, Path("reference/arc-agi-toolkit")
+    ) == shared_toolkit
+
+
+def test_resolve_checkout_path_accepts_shared_file(tmp_path: Path) -> None:
+    repo = tmp_path / "worktree"
+    common_git = tmp_path / "main" / ".git"
+    shared_notebook = common_git.parent / "submission" / "base.ipynb"
+    repo.mkdir(parents=True)
+    shared_notebook.parent.mkdir(parents=True)
+    shared_notebook.write_text("{}", encoding="utf-8")
+
+    assert run_wave.resolve_checkout_path(
+        repo, common_git, Path("submission/base.ipynb")
+    ) == shared_notebook
+
+
 def test_git_common_dir_is_resolved_for_the_current_worktree() -> None:
     common = run_wave._git_common_dir(run_wave.REPO)
     assert common.name == ".git"
@@ -139,6 +165,33 @@ def test_screen_builds_four_isolated_balanced_arms(tmp_path: Path) -> None:
         (1.0, 8),
     ]
     assert all("--skip-preflight" in spec.argv for spec in specs)
+
+
+def test_host_preflight_uses_exact_runner_before_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    screen = load_screen_module()
+    spec = screen.build_screen_commands(
+        python=Path("/verified/venv/python"),
+        runner=Path("offkaggle/run_wave.py"),
+        base_url="https://example--q38.modal.run/v1",
+        output_root=tmp_path,
+        seed=38101,
+    )[0]
+    observed: dict[str, object] = {}
+
+    def fake_run(argv, **kwargs):
+        observed["argv"] = argv
+        observed["cwd"] = kwargs["cwd"]
+        observed["env"] = kwargs["env"]
+        return subprocess.CompletedProcess(argv, 0, stdout="host setup OK\n")
+
+    monkeypatch.setattr(screen.subprocess, "run", fake_run)
+    screen.preflight_host(spec)
+
+    assert observed["argv"] == [*spec.argv, "--host-check"]
+    assert observed["cwd"] == screen.REPO
+    assert observed["env"]["ARC3_WAVE_SERVED_MODEL"] == screen.QWEN38_MODEL
 
 
 def test_screen_budget_rejects_more_than_28_streams(tmp_path: Path) -> None:

@@ -299,6 +299,25 @@ def preflight_qwen38(base_url: str, token: str, timeout_s: float = 3600) -> None
     print("[screen] exact Qwen3.8 model and Python tool transport: OK", flush=True)
 
 
+def preflight_host(spec: LaunchSpec) -> None:
+    """Exercise the exact runner/interpreter before waking remote GPU compute."""
+    env = os.environ.copy()
+    env.update(spec.env)
+    completed = subprocess.run(
+        [*spec.argv, "--host-check"],
+        cwd=REPO,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(
+            "local runner host preflight failed before GPU launch:\n"
+            + completed.stdout)
+    print("[screen] local runner host preflight: OK", flush=True)
+
+
 def run_block(specs: list[LaunchSpec]) -> dict[str, int]:
     processes: dict[str, tuple[subprocess.Popen[str], Any]] = {}
     try:
@@ -391,6 +410,7 @@ def main(argv: list[str] | None = None) -> int:
     token = os.environ.get("ARC3_VLLM_TOKEN", "")
     if not token:
         parser.error("ARC3_VLLM_TOKEN is required for --run-block")
+    preflight_host(specs[0])
     preflight_qwen38(args.base_url, token, timeout_s=args.preflight_timeout)
     statuses = run_block(specs)
     if any(status != 0 for status in statuses.values()):

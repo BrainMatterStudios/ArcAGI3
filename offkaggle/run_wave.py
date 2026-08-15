@@ -171,14 +171,18 @@ def validated_env_overrides(values: dict[str, str]) -> dict[str, str]:
     return result
 
 
-def resolve_environment_files(repo: Path, git_common_dir: Path) -> Path:
-    candidates = (repo / "environment_files", git_common_dir.parent / "environment_files")
+def resolve_checkout_path(repo: Path, git_common_dir: Path, relative: Path) -> Path:
+    candidates = (repo / relative, git_common_dir.parent / relative)
     for candidate in candidates:
-        if candidate.is_dir():
+        if candidate.exists():
             return candidate
     raise FileNotFoundError(
-        "environment_files not found in worktree or main checkout: "
+        f"{relative} not found in worktree or main checkout: "
         + ", ".join(str(path) for path in candidates))
+
+
+def resolve_environment_files(repo: Path, git_common_dir: Path) -> Path:
+    return resolve_checkout_path(repo, git_common_dir, Path("environment_files"))
 
 
 def _git_common_dir(repo: Path) -> Path:
@@ -261,8 +265,9 @@ def _install_paths() -> None:
     for p in (AB, RIG):
         if str(p) not in sys.path:
             sys.path.insert(0, str(p))
-    assert TOOLKIT.is_dir(), f"missing {TOOLKIT}"
-    sys.path.insert(0, str(TOOLKIT))  # arc_agi with OperationMode.COMPETITION
+    toolkit = resolve_checkout_path(
+        REPO, _git_common_dir(REPO), Path("reference/arc-agi-toolkit"))
+    sys.path.insert(0, str(toolkit))  # arc_agi with OperationMode.COMPETITION
     for p in (TAAF_ROOT / "src/ARC3-Inference",
               TAAF_ROOT / "src/tufa-arc-agi-framework/src"):
         assert p.is_dir(), f"missing bundle path {p}"
@@ -361,15 +366,21 @@ def _setup_arm(arm: str) -> dict:
     spec.loader.exec_module(drv)
 
     import build_patch_closure as bld
+    bld.BASE_NB = resolve_checkout_path(
+        REPO, _git_common_dir(REPO), Path("submission/_duck_base/duck-base.ipynb"))
     source_hash, patch_hash = bld._source_hashes()
 
     # The SCORED solver, not a reconstruction: the same pickles the GPU
     # kernels restore (concurrency 28, 7920 s box, analyzer_timeout 900,
     # max_actions_per_game None). pc_main re-pins per_game_s/concurrency from
     # the geometry argument, exactly as the kernels do.
-    with open(TAAF_ROOT / "benchmark_initial.pkl", "rb") as f:
+    benchmark_pickle = resolve_checkout_path(
+        REPO, _git_common_dir(REPO), Path("scratchpad/taaf_scored_ref/benchmark_initial.pkl"))
+    target_pickle = resolve_checkout_path(
+        REPO, _git_common_dir(REPO), Path("scratchpad/taaf_scored_ref/deploy_target.pkl"))
+    with open(benchmark_pickle, "rb") as f:
         bm = pickle.load(f)
-    with open(TAAF_ROOT / "deploy_target.pkl", "rb") as f:
+    with open(target_pickle, "rb") as f:
         target = pickle.load(f)
     target.actual_run_as_submission = False   # kernel cell 10 with
     target.is_competition_rerun = False       # TRUE_SUBMISSION=False
@@ -434,9 +445,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--multimodal-upscale", type=int)
     parser.add_argument("--preflight-timeout", type=float, default=3600.0)
     parser.add_argument("--skip-preflight", action="store_true")
+    parser.add_argument(
+        "--host-check", action="store_true",
+        help="load the exact local harness and scored artifacts, then exit before networking")
     args = parser.parse_args(argv)
-    if not args.token:
+    if not args.token and not args.host_check:
         parser.error("--token or $ARC3_VLLM_TOKEN is required")
+    token = args.token or "host-check-placeholder"
     base_url = args.base_url.rstrip("/")
     if not base_url.endswith("/v1"):
         parser.error(f"--base-url must end in /v1, got {args.base_url!r}")
@@ -458,7 +473,7 @@ def main(argv: list[str] | None = None) -> int:
         focus_games = parse_focus_games(args.games) if args.games.strip() else ()
     except ValueError as exc:
         parser.error(str(exc))
-    _install_env(args.arm, base_url, args.token, out_dir, overrides)
+    _install_env(args.arm, base_url, token, out_dir, overrides)
     _install_paths()
 
     from patch_closure_config import GEOMETRY  # the registered contract
@@ -471,10 +486,13 @@ def main(argv: list[str] | None = None) -> int:
               "this wave is a PLUMBING CHECK; classify_shipped will refuse the "
               "pair (INVALID) at anything but the frozen geometry.", flush=True)
 
-    if not args.skip_preflight:
-        _preflight(base_url, args.token, args.preflight_timeout)
+    if not args.skip_preflight and not args.host_check:
+        _preflight(base_url, token, args.preflight_timeout)
 
     state = _setup_arm(args.arm)
+    if args.host_check:
+        print("[wave] local host check: exact harness and scored artifacts OK", flush=True)
+        return 0
     patch_sha = contract["patch_sha256"] or state["patch_hash"]
 
     print(f"[wave] arm={args.arm} geometry={geometry} out={out_dir}", flush=True)
