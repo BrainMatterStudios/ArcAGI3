@@ -695,6 +695,21 @@ def _validate_replication_records(
         ):
             raise ValueError("run provenance is incomplete")
         grouped.setdefault((record.game_token, record.seed), []).append(record)
+    receipts = dict(randomization_receipts or {})
+    used_randomized_schedules = {
+        record.schedule_id for record in records
+        if record.order_scheme == "randomized"
+    }
+    if set(receipts) != used_randomized_schedules:
+        raise ValueError("randomization receipts must exactly match used schedules")
+    if any(type(receipt) is not RandomizationReceipt for receipt in receipts.values()):
+        raise ValueError("randomization receipts are invalid")
+    receipt_references = [receipt.opaque_reference for receipt in receipts.values()]
+    if (
+        any(not isinstance(reference, str) or not reference for reference in receipt_references)
+        or len(set(receipt_references)) != len(receipt_references)
+    ):
+        raise ValueError("randomization receipts must have globally unique references")
     deterministic = all(record.requested_seed is not None for record in records)
     if deterministic:
         for group in grouped.values():
@@ -740,7 +755,7 @@ def _validate_replication_records(
                 if "randomized" not in frozen_orders:
                     raise ValueError("realized order violates the frozen block order")
                 schedule = ordered[0].schedule_id
-                receipt = (randomization_receipts or {}).get(schedule)
+                receipt = receipts.get(schedule)
                 if (
                     receipt is None
                     or verify_randomization is None
