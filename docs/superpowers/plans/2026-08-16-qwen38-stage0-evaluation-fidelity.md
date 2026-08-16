@@ -51,19 +51,19 @@
   result paths. A private metric helper may summarize synthetic rows but cannot
   emit `valid` or `promotion_ready`.
 
-- [ ] **Step 1: Write RED tests for immutable IDs and missing/non-finite scores**
+- [x] **Step 1: Write RED tests for immutable IDs and missing/non-finite scores**
 
   Require copied stale results, missing/changed block or run ID, result time
   before manifest creation, missing/`None`/`NaN`/infinite/out-of-range scores,
   wrong schema/stage, and non-null errors to fail.
 
-- [ ] **Step 2: Run the new module and verify RED**
+- [x] **Step 2: Run the new module and verify RED**
 
   ```bash
   /Users/ahmed/Documents/ArcAGI3/.venv/bin/python -m pytest -q --import-mode=importlib offkaggle/test_qwen38_result_contract.py
   ```
 
-- [ ] **Step 3: Implement manifest dataclasses, canonical hashing, and base validation**
+- [x] **Step 3: Implement manifest dataclasses, canonical hashing, and base validation**
 
   Booleans never count as integers. Require `0 <= score <= 100`, nonnegative
   finite wall time, `levels_completed <= levels_total`, literal
@@ -71,42 +71,42 @@
   exact action accounting. Reject crashed/cancelled rows unless the manifest
   explicitly allows deadline cancellation for a non-promotion stress block.
 
-- [ ] **Step 4: Verify GREEN, then add RED tests for clone/source reconciliation**
+- [x] **Step 4: Verify GREEN, then add RED tests for clone/source reconciliation**
 
   Require exact full source IDs and clone map, unique clone IDs, expected source
   multiplicities, and `rows_by_source` independently derived from rows.
 
-- [ ] **Step 5: Implement reconciliation and verify GREEN**
+- [x] **Step 5: Implement reconciliation and verify GREEN**
 
-- [ ] **Step 6: Add RED tests for block-level isolation and quarantine**
+- [x] **Step 6: Add RED tests for block-level isolation and quarantine**
 
   Reject shared resolved roots, symlink/samefile/inode aliases, overlapping
   quality-arm intervals, wrong purpose/endpoint policy, and `INVALID.md` in the
   result directory, arm ancestry through arm root, or block root—never above
   block root.
 
-- [ ] **Step 7: Implement block validation and verify GREEN**
+- [x] **Step 7: Implement block validation and verify GREEN**
 
-- [ ] **Step 8: Add RED tests for atomic lifecycle**
+- [x] **Step 8: Add RED tests for atomic lifecycle**
 
   A newly created block must expose only matching-ID `running/incomplete` state.
   Interruption must never leave consumable stale success. Final summary writes
   by temporary-file replacement and is consumable only as
   `status=complete_valid` with the same block ID.
 
-- [ ] **Step 9: Implement lifecycle and integrate mandatory validation**
+- [x] **Step 9: Implement lifecycle and integrate mandatory validation**
 
   Remove the optional-spec production path. Real CLI summarization loads the
   immutable manifest and result paths; invalid metrics are not calculated.
 
-- [ ] **Step 10: Reproduce historical defect classes**
+- [x] **Step 10: Reproduce historical defect classes**
 
   Synthetic copies of a valid fixture with missing score, duplicate row, wrong
   model, wrong upscale, or copied run IDs must all fail. A temporary r3-shaped
   block-root `INVALID.md` must quarantine the block without reading large raw
   results.
 
-- [ ] **Step 11: Run Task 1 tests and commit only Task 1 files**
+- [x] **Step 11: Run Task 1 tests and commit only Task 1 files**
 
   ```bash
   /Users/ahmed/Documents/ArcAGI3/.venv/bin/python -m pytest -q --import-mode=importlib \
