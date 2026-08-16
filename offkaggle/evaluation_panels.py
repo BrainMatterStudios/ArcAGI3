@@ -18,6 +18,7 @@ from typing import Any, Iterable, Iterator, Mapping, Protocol
 
 LEDGER_SCHEMA_VERSION = 2
 PROTECTED_OFFICIAL_GAME_COUNT = 18
+MINIMUM_USEFUL_FOLD_SIZE = 7
 
 
 class AccessDenied(RuntimeError):
@@ -295,7 +296,7 @@ def _exact_family_partition(
 def audit_panel_capacity(
     records: Iterable[PinnedEnvironment],
     *,
-    minimum_games_per_fold: int = 7,
+    minimum_games_per_fold: int = MINIMUM_USEFUL_FOLD_SIZE,
     privileged_store: PrivilegedPanelStore | None = None,
     protected_official_ids: Iterable[str] | None = None,
     capability: bytes | None = None,
@@ -345,8 +346,6 @@ def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
 class MemoryRootAnchor:
     """Testable stand-in for a root stored outside the replaceable ledger."""
 
-    durable_external = False
-
     def __init__(self) -> None:
         self._root: str | None = None
         self._lock = threading.Lock()
@@ -372,16 +371,9 @@ class MemoryRootAnchor:
             return True
 
 
-class SimulatedExternalRootAnchor(MemoryRootAnchor):
-    """Explicit test-only stand-in for a durable external CAS service."""
-
-    durable_external = True
-
-
 class RootAnchor(Protocol):
     """Externally held root; production implementations must survive ledger replacement."""
 
-    durable_external: bool
     def initialize(self, root: str) -> None: ...
     def read(self) -> str: ...
     def compare_and_set(self, expected: str, replacement: str) -> bool: ...
@@ -391,113 +383,6 @@ class RootAnchor(Protocol):
 class AccessReceipt:
     panel_id: str
     action: str
-    spec_sha256: str
-    previous_root: str
-    new_root: str
-    authorization_tag: str
-
-
-@dataclass(frozen=True)
-class ObservationReceipt:
-    opaque_reference: str
-    authorization_tag: str
-
-
-class ObservationAuthority:
-    """Privileged store that seals and opens exact observation payloads."""
-
-    def __init__(self, *, signing_key: bytes, capability_token: bytes) -> None:
-        if len(signing_key) < 24 or not capability_token:
-            raise ValueError("observation signing key and capability are required")
-        self._key = bytes(signing_key)
-        self._capability_digest = hashlib.sha256(capability_token).digest()
-        self._issued: dict[str, tuple[dict[str, Any], str]] = {}
-        self._lock = threading.RLock()
-
-    def _authorize(self, capability: bytes | None) -> None:
-        supplied = hashlib.sha256(capability or b"").digest()
-        if not hmac.compare_digest(supplied, self._capability_digest):
-            raise AccessDenied("observation capability is missing or invalid")
-
-    def seal_results(
-        self,
-        *,
-        panel_id: str,
-        panel_role: str,
-        candidate_id: str,
-        control_id: str,
-        observation_payload: Iterable[Mapping[str, Any]],
-        capability: bytes | None,
-    ) -> ObservationReceipt:
-        self._authorize(capability)
-        normalized = tuple(
-            sorted(
-                (dict(item) for item in observation_payload),
-                key=lambda item: (str(item.get("game_id", "")), int(item.get("seed", -1))),
-            )
-        )
-        if not normalized or any(
-            not isinstance(item.get("game_id"), str)
-            or not item["game_id"]
-            or not isinstance(item.get("seed"), int)
-            for item in normalized
-        ):
-            raise AccessDenied("observation set is invalid")
-        reference = "observation_" + secrets.token_urlsafe(24)
-        body = {
-            "reference": reference,
-            "panel_id": panel_id,
-            "panel_role": panel_role,
-            "candidate_id": candidate_id,
-            "control_id": control_id,
-            "observation_payload": normalized,
-        }
-        tag = hmac.new(self._key, _canonical_bytes(body), hashlib.sha256).hexdigest()
-        with self._lock:
-            self._issued[reference] = (body, tag)
-        return ObservationReceipt(reference, tag)
-
-    def open_results(
-        self,
-        receipt: ObservationReceipt,
-        *,
-        panel_id: str,
-        panel_role: str,
-        candidate_id: str,
-        control_id: str,
-    ) -> tuple[dict[str, Any], ...]:
-        with self._lock:
-            issued = self._issued.get(receipt.opaque_reference)
-        if issued is None:
-            raise AccessDenied("observation authorization is unavailable")
-        body, tag = issued
-        expected_binding = {
-            "reference": receipt.opaque_reference,
-            "panel_id": panel_id,
-            "panel_role": panel_role,
-            "candidate_id": candidate_id,
-            "control_id": control_id,
-        }
-        if any(body.get(key) != value for key, value in expected_binding.items()):
-            raise AccessDenied("observation authorization binding is invalid")
-        expected_tag = hmac.new(self._key, _canonical_bytes(body), hashlib.sha256).hexdigest()
-        if (
-            not hmac.compare_digest(tag, receipt.authorization_tag)
-            or not hmac.compare_digest(tag, expected_tag)
-        ):
-            raise AccessDenied("observation authorization binding is invalid")
-        return tuple(dict(item) for item in body["observation_payload"])
-
-
-@dataclass(frozen=True)
-class EvaluationPermit:
-    panel_id: str
-    panel_role: str
-    candidate_id: str
-    control_id: str
-    attempt: int
-    requested_alpha: float
-    observation_reference: str
     spec_sha256: str
     previous_root: str
     new_root: str
@@ -602,13 +487,8 @@ class AnchoredLedgerBackend:
         expected_root: str,
         capability: bytes | None,
         payload_digest: str | None = None,
-        metadata: Mapping[str, Any] | None = None,
     ) -> AccessReceipt:
         self._authorize(capability)
-        if action in {"authorize_evaluation", "consume_evaluation"} and not getattr(
-            self._anchor, "durable_external", False
-        ):
-            raise AccessDenied("protected evaluation requires durable external CAS authority")
         if len(spec_sha256) != 64:
             raise AccessDenied("decision spec commitment is invalid")
         with self._locked():
@@ -630,71 +510,6 @@ class AnchoredLedgerBackend:
                     raise AccessDenied("panel is retired")
                 if action == "retire_unblinded" and not self._allow_unblinding:
                     raise AccessDenied("local ledger lacks permanent authority for unblinding")
-            details = dict(metadata or {})
-            if action == "authorize_evaluation":
-                spec_event = specs[0]
-                budget = spec_event.get("candidate_budget")
-                familywise_alpha = spec_event.get("familywise_alpha")
-                policy = spec_event.get("alpha_spending_policy")
-                if not isinstance(budget, int) or budget < 1:
-                    raise AccessDenied("frozen spec has no enforceable candidate budget")
-                attempts = [
-                    event for event in events
-                    if event.get("action") == "authorize_evaluation"
-                ]
-                attempt = details.get("attempt")
-                if len(attempts) >= budget or attempt != len(attempts) + 1:
-                    raise AccessDenied("candidate budget or attempt order is exhausted")
-                consumed_roots = {
-                    event.get("authorization_root") for event in events
-                    if event.get("action") == "consume_evaluation"
-                }
-                if attempts and attempts[-1].get("root") not in consumed_roots:
-                    raise AccessDenied("previous evaluation permit must be consumed")
-                if any(
-                    event.get("candidate_id") == details.get("candidate_id")
-                    for event in attempts
-                ):
-                    raise AccessDenied("candidate identifier is already evaluated")
-                requested_alpha = details.get("requested_alpha")
-                if not isinstance(requested_alpha, (int, float)) or isinstance(
-                    requested_alpha, bool
-                ) or not math.isfinite(requested_alpha) or requested_alpha <= 0:
-                    raise AccessDenied("requested alpha is invalid")
-                if policy == "bonferroni":
-                    allowed_alpha = familywise_alpha / budget
-                else:
-                    raise AccessDenied("frozen alpha-spending policy is unsupported")
-                if requested_alpha > allowed_alpha + 1e-15:
-                    raise AccessDenied("requested alpha exceeds the frozen spending policy")
-                required = (
-                    "panel_role", "candidate_id", "control_id", "observation_reference"
-                )
-                if any(not isinstance(details.get(key), str) or not details[key]
-                       for key in required):
-                    raise AccessDenied("evaluation binding is incomplete")
-            elif action == "consume_evaluation":
-                authorization_root = details.get("authorization_root")
-                authorized = [
-                    event for event in events
-                    if event.get("action") == "authorize_evaluation"
-                    and event.get("root") == authorization_root
-                ]
-                if len(authorized) != 1:
-                    raise AccessDenied("evaluation permit is unavailable or already used")
-                source = authorized[0]
-                binding_keys = (
-                    "panel_role", "candidate_id", "control_id", "attempt",
-                    "requested_alpha", "observation_reference",
-                )
-                if any(source.get(key) != details.get(key) for key in binding_keys):
-                    raise AccessDenied("evaluation permit binding does not match")
-                if any(
-                    event.get("action") == "consume_evaluation"
-                    and event.get("authorization_root") == authorization_root
-                    for event in events
-                ):
-                    raise AccessDenied("evaluation permit is already used")
             body = {
                 "sequence": len(payload["events"]),
                 "previous_root": root,
@@ -704,10 +519,6 @@ class AnchoredLedgerBackend:
             }
             if payload_digest is not None:
                 body["payload_digest"] = payload_digest
-            for key, value in details.items():
-                if key in body or key == "root":
-                    raise AccessDenied("ledger transition metadata is invalid")
-                body[key] = value
             new_root = hmac.new(self._key, _canonical_bytes(body), hashlib.sha256).hexdigest()
             event = {**body, "root": new_root}
             payload["events"].append(event)
@@ -725,32 +536,11 @@ class AnchoredLedgerBackend:
 
     def commit_spec(
         self, *, panel_id: str, spec_sha256: str, expected_root: str,
-        capability: bytes | None, candidate_budget: int | None = None,
-        familywise_alpha: float | None = None,
-        alpha_spending_policy: str | None = None,
+        capability: bytes | None,
     ) -> AccessReceipt:
-        policy_values = (candidate_budget, familywise_alpha, alpha_spending_policy)
-        if any(value is not None for value in policy_values):
-            if (
-                not isinstance(candidate_budget, int) or isinstance(candidate_budget, bool)
-                or candidate_budget < 1
-                or not isinstance(familywise_alpha, (int, float))
-                or isinstance(familywise_alpha, bool)
-                or not math.isfinite(familywise_alpha)
-                or not 0 < familywise_alpha <= 0.05
-                or alpha_spending_policy != "bonferroni"
-            ):
-                raise AccessDenied("candidate budget and alpha-spending policy are invalid")
-            metadata: Mapping[str, Any] = {
-                "candidate_budget": candidate_budget,
-                "familywise_alpha": float(familywise_alpha),
-                "alpha_spending_policy": alpha_spending_policy,
-            }
-        else:
-            metadata = {}
         return self._transition(
             action="commit_spec", panel_id=panel_id, spec_sha256=spec_sha256,
-            expected_root=expected_root, capability=capability, metadata=metadata,
+            expected_root=expected_root, capability=capability,
         )
 
     def authorize_evaluation(
@@ -766,38 +556,12 @@ class AnchoredLedgerBackend:
         spec_sha256: str,
         expected_root: str,
         capability: bytes | None,
-    ) -> EvaluationPermit:
-        metadata = {
-            "panel_role": panel_role,
-            "candidate_id": candidate_id,
-            "control_id": control_id,
-            "attempt": attempt,
-            "requested_alpha": requested_alpha,
-            "observation_reference": observation_reference,
-        }
-        receipt = self._transition(
-            action="authorize_evaluation", panel_id=panel_id,
-            spec_sha256=spec_sha256, expected_root=expected_root,
-            capability=capability, metadata=metadata,
-        )
-        tag_body = {
-            "panel_id": panel_id,
-            "panel_role": panel_role,
-            "candidate_id": candidate_id,
-            "control_id": control_id,
-            "attempt": attempt,
-            "requested_alpha": requested_alpha,
-            "observation_reference": observation_reference,
-            "spec_sha256": spec_sha256,
-            "previous_root": receipt.previous_root,
-            "new_root": receipt.new_root,
-        }
-        tag = hmac.new(self._key, _canonical_bytes(tag_body), hashlib.sha256).hexdigest()
-        return EvaluationPermit(**tag_body, authorization_tag=tag)
+    ) -> None:
+        raise AccessDenied("protected evaluation requires an external service")
 
     def consume_evaluation(
         self,
-        permit: EvaluationPermit,
+        permit: Any,
         *,
         panel_id: str,
         panel_role: str,
@@ -806,41 +570,8 @@ class AnchoredLedgerBackend:
         observation_reference: str,
         spec_sha256: str,
         capability: bytes | None,
-    ) -> AccessReceipt:
-        expected_body = {
-            "panel_id": panel_id,
-            "panel_role": panel_role,
-            "candidate_id": candidate_id,
-            "control_id": control_id,
-            "attempt": permit.attempt,
-            "requested_alpha": permit.requested_alpha,
-            "observation_reference": observation_reference,
-            "spec_sha256": spec_sha256,
-            "previous_root": permit.previous_root,
-            "new_root": permit.new_root,
-        }
-        expected_tag = hmac.new(
-            self._key, _canonical_bytes(expected_body), hashlib.sha256
-        ).hexdigest()
-        if (
-            any(getattr(permit, key) != value for key, value in expected_body.items())
-            or not hmac.compare_digest(expected_tag, permit.authorization_tag)
-        ):
-            raise AccessDenied("evaluation permit binding does not match")
-        return self._transition(
-            action="consume_evaluation", panel_id=panel_id,
-            spec_sha256=spec_sha256, expected_root=permit.new_root,
-            capability=capability,
-            metadata={
-                "authorization_root": permit.new_root,
-                "panel_role": panel_role,
-                "candidate_id": candidate_id,
-                "control_id": control_id,
-                "attempt": permit.attempt,
-                "requested_alpha": permit.requested_alpha,
-                "observation_reference": observation_reference,
-            },
-        )
+    ) -> None:
+        raise AccessDenied("protected evaluation requires an external service")
 
     def record_aggregate(
         self, *, panel_id: str, spec_sha256: str, expected_root: str,
