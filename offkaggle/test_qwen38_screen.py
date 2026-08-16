@@ -1634,7 +1634,25 @@ def test_production_summarize_block_marks_unknown_remote_identity_ineligible(tmp
 
     assert summary["status"] == "ineligible"
     assert summary["promotion_ready"] is False
+    assert summary["replay_status"] == "not_run"
     assert any(item.startswith("INELIGIBLE:") for item in summary["violations"])
+
+
+def test_promotion_mode_fails_closed_without_explicit_complete_replay_sidecars(
+    tmp_path: Path,
+) -> None:
+    screen = load_screen_module()
+    expectation, paths = _contracted_block(screen, tmp_path)
+    object.__setattr__(expectation, "promotion_mode", True)
+    object.__setattr__(expectation, "purpose", "queue_stress")
+
+    summary = screen.summarize_block(expectation, paths)
+
+    assert summary["status"] == "invalid"
+    assert summary["promotion_ready"] is False
+    assert summary["replay_status"] == "incomplete"
+    assert "promotion mode requires explicit replay sidecars" in summary["violations"]
+    assert "queue-stress screens are structurally non-promotion" in summary["violations"]
 
 
 def test_write_manifest_clears_stale_success_before_manifest_publication(

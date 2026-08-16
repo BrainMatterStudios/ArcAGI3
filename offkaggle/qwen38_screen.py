@@ -63,6 +63,7 @@ try:
         environment_manifest_sha256,
         full_environment_ids,
         identity_code_hashes,
+        identity_code_paths,
         registered_identity_config,
         resolve_environment_files,
         toolkit_revision,
@@ -73,11 +74,17 @@ except ModuleNotFoundError:
         environment_manifest_sha256,
         full_environment_ids,
         identity_code_hashes,
+        identity_code_paths,
         registered_identity_config,
         resolve_environment_files,
         toolkit_revision,
         _git_common_dir,
     )
+
+try:
+    from replay_attestation import revalidate_replay_sidecar  # type: ignore[import-not-found]
+except ModuleNotFoundError:
+    from offkaggle.replay_attestation import revalidate_replay_sidecar
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -264,16 +271,73 @@ def _summarize_metrics(results: dict[str, dict[str, Any]]) -> dict[str, Any]:
 
 
 def summarize_block(
-    expectation: BlockExpectation, result_paths: dict[str, Path]
+    expectation: BlockExpectation, result_paths: dict[str, Path],
+    replay_paths: dict[str, Path] | None = None,
 ) -> dict[str, Any]:
     """Fail-closed production summary from an immutable manifest and paths."""
+    replay_status = "not_run"
+    replay_violations: list[str] = []
+    if expectation.promotion_mode:
+        if expectation.purpose == "queue_stress":
+            replay_violations.append("queue-stress screens are structurally non-promotion")
+        expected_arms = {arm.experimental_arm for arm in expectation.arms}
+        if replay_paths is None:
+            replay_violations.append("promotion mode requires explicit replay sidecars")
+            replay_status = "incomplete"
+        else:
+            missing = sorted(expected_arms - set(replay_paths))
+            extra = sorted(set(replay_paths) - expected_arms)
+            replay_violations.extend(f"missing replay sidecar: {name}" for name in missing)
+            replay_violations.extend(f"extra replay sidecar: {name}" for name in extra)
+            replay_status = "incomplete" if missing or extra else "complete"
+            if not missing and not extra:
+                try:
+                    import arcengine
+                    environment_root = resolve_environment_files(REPO, _git_common_dir(REPO))
+                    paths = identity_code_paths(DEFAULT_RUNNER)
+                    arcengine_root = Path(arcengine.__file__).resolve().parent
+                    arcengine_version = str(getattr(arcengine, "__version__", "unknown"))
+                    for arm in expectation.arms:
+                        result_path = result_paths.get(arm.experimental_arm)
+                        if result_path is None:
+                            replay_violations.append(
+                                f"{arm.experimental_arm}: explicit result path is missing")
+                            continue
+                        replay_violations.extend(
+                            f"{arm.experimental_arm}: {item}" for item in
+                            revalidate_replay_sidecar(
+                                replay_path=replay_paths[arm.experimental_arm],
+                                result_path=result_path,
+                                benchmark_path=(result_path.parent /
+                                                "taaf_harness_artifacts/benchmark.json"),
+                                arm_root=arm.arm_root,
+                                block_id=arm.block_id,
+                                run_id=arm.run_id,
+                                experimental_arm=arm.experimental_arm,
+                                clone_map=arm.clone_map,
+                                environments_dir=environment_root,
+                                environment_manifest_sha256=(
+                                    environment_manifest_sha256(environment_root)),
+                                toolkit_revision=toolkit_revision(),
+                                toolkit_scorecard_path=paths["toolkit_scorecard"],
+                                replay_code_path=paths["replay_code"],
+                                arcengine_version=arcengine_version,
+                                arcengine_root=arcengine_root,
+                            )
+                        )
+                except (ImportError, KeyError, OSError, RuntimeError, ValueError) as exc:
+                    replay_violations.append(
+                        f"replay dependency attestation failed:{type(exc).__name__}")
+                if replay_violations:
+                    replay_status = "invalid"
     quarantine = validate_block_quarantine(expectation, result_paths)
     if quarantine:
         return {
             "block_id": expectation.block_id,
             "status": "invalid",
             "promotion_ready": False,
-            "violations": quarantine,
+            "replay_status": replay_status,
+            "violations": [*replay_violations, *quarantine],
         }
     results: dict[str, dict[str, Any]] = {}
     read_errors: list[str] = []
@@ -289,7 +353,10 @@ def summarize_block(
                 f"{arm.experimental_arm}: result_read_failed:{type(exc).__name__}")
             continue
         results[arm.experimental_arm] = decoded
-    violations = [*read_errors, *validate_block_results(expectation, results, result_paths)]
+    violations = [
+        *replay_violations, *read_errors,
+        *validate_block_results(expectation, results, result_paths),
+    ]
     if violations:
         status = (INELIGIBLE_STATUS if all(
             item.startswith(INELIGIBLE_PREFIX) for item in violations
@@ -298,12 +365,16 @@ def summarize_block(
             "block_id": expectation.block_id,
             "status": status,
             "promotion_ready": False,
+            "replay_status": replay_status,
             "violations": violations,
         }
     return {
         "block_id": expectation.block_id,
         "status": COMPLETE_VALID_STATUS,
-        "promotion_ready": False,
+        "promotion_ready": bool(
+            expectation.promotion_mode and expectation.purpose == "quality"
+            and replay_status == "complete"),
+        "replay_status": replay_status,
         **_summarize_metrics(results),
     }
 
