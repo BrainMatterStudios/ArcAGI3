@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import FrozenInstanceError
 
 import pytest
 
@@ -8,6 +9,7 @@ from offkaggle.runtime_geometry import (
     JobDuration,
     TelemetryComponent,
     Timestamp,
+    build_runtime_telemetry,
     derive_same_clock_duration,
     historical_end_to_end_telemetry,
     schedule_fifo,
@@ -119,6 +121,15 @@ def test_schedule_rejects_nonfinite_derived_completion() -> None:
         )
 
 
+def test_positive_job_must_advance_completion_after_float_addition() -> None:
+    with pytest.raises(ValueError, match="advance"):
+        schedule_fifo(
+            [JobDuration("large", 1e308), JobDuration("lost", 1)],
+            concurrency=1,
+            deadline_s=1e308,
+        )
+
+
 @pytest.mark.parametrize("concurrency", [True, False, 0, -1, 1.5])
 def test_schedule_rejects_invalid_concurrency(concurrency: object) -> None:
     with pytest.raises((TypeError, ValueError)):
@@ -154,7 +165,14 @@ def test_schedule_rejects_invalid_deadline_inputs(
 
 
 def test_empty_schedule_has_zero_makespan() -> None:
-    report = schedule_fifo([], concurrency=3, deadline_s=10, reserve_s=2)
+    report = schedule_fifo(
+        [],
+        concurrency=3,
+        deadline_s=10,
+        reserve_s=2,
+        reserve_label="two-second-cleanup-buffer",
+        reserve_provenance="preregistered local scenario",
+    )
 
     assert report.jobs == ()
     assert report.makespan_s == 0
@@ -162,12 +180,19 @@ def test_empty_schedule_has_zero_makespan() -> None:
     assert report.wave_sizes == ()
     assert report.raw_slack_s == 10
     assert report.effective_slack_s == 8
+    assert report.reserve_label == "two-second-cleanup-buffer"
+    assert report.reserve_provenance == "preregistered local scenario"
     assert not report.deadline_risk
 
 
 def test_completion_exactly_at_effective_deadline_is_available() -> None:
     report = schedule_fifo(
-        [JobDuration("boundary", 8)], concurrency=1, deadline_s=10, reserve_s=2
+        [JobDuration("boundary", 8)],
+        concurrency=1,
+        deadline_s=10,
+        reserve_s=2,
+        reserve_label="boundary-buffer",
+        reserve_provenance="boundary fixture",
     )
 
     assert report.jobs[0].available_by_effective_deadline
@@ -177,7 +202,12 @@ def test_completion_exactly_at_effective_deadline_is_available() -> None:
 
 def test_reserve_marks_only_the_final_26_jobs_at_risk() -> None:
     report = schedule_fifo(
-        _jobs(110, 7_920), concurrency=28, deadline_s=32_400, reserve_s=900
+        _jobs(110, 7_920),
+        concurrency=28,
+        deadline_s=32_400,
+        reserve_s=900,
+        reserve_label="cleanup-reserve",
+        reserve_provenance="explicit sensitivity scenario",
     )
 
     assert report.effective_deadline_s == 31_500
@@ -188,6 +218,26 @@ def test_reserve_marks_only_the_final_26_jobs_at_risk() -> None:
     assert report.at_risk_count == 26
     assert report.deadline_risk
     assert [job.overshoot_s for job in report.jobs[84:]] == [180] * 26
+
+
+def test_nonzero_reserve_requires_explicit_label_and_provenance() -> None:
+    with pytest.raises(ValueError, match="reserve_label"):
+        schedule_fifo([], concurrency=1, deadline_s=10, reserve_s=1)
+    with pytest.raises(ValueError, match="reserve_provenance"):
+        schedule_fifo(
+            [],
+            concurrency=1,
+            deadline_s=10,
+            reserve_s=1,
+            reserve_label="cleanup-reserve",
+        )
+
+
+def test_zero_reserve_has_clear_default_scenario_identity() -> None:
+    report = schedule_fifo([], concurrency=1, deadline_s=10)
+
+    assert report.reserve_label == "no-reserve"
+    assert report.reserve_provenance == "schedule_fifo default zero-reserve scenario"
 
 
 def test_sensitivity_uses_conservative_nearest_rank_quantiles() -> None:
@@ -215,6 +265,18 @@ def test_sensitivity_nearest_rank_does_not_interpolate() -> None:
     assert not summary.low_n_warning
 
 
+def test_sensitivity_median_remains_finite_for_large_finite_values() -> None:
+    summary = summarize_durations([1e308, 1e308])
+
+    assert summary.median_s == 1e308
+    assert math.isfinite(summary.median_s)
+
+
+def test_sensitivity_rejects_nonfinite_derived_factor() -> None:
+    with pytest.raises(ValueError, match="factor"):
+        summarize_durations([1e308], nominal_s=5e-324)
+
+
 def test_sensitivity_reports_margin_only_against_explicit_nominal() -> None:
     summary = summarize_durations([90, 100, 105, 110], nominal_s=100)
 
@@ -235,28 +297,30 @@ def test_sensitivity_rejects_invalid_observations(observations: list[object]) ->
 def test_historical_trace_keeps_unattested_components_unknown() -> None:
     report = historical_end_to_end_telemetry(3_600.5, "b1 result.json GameRun")
 
-    assert report["game_end_to_end"].as_dict() == {
+    assert report.game.end_to_end.as_dict() == {
         "value_s": 3_600.5,
         "status": "observed",
         "provenance": "b1 result.json GameRun",
     }
-    for name in (
-        "harness_slot_launch",
-        "harness_slot_completion",
-        "harness_slot_active",
-        "client_request_start",
-        "client_response",
-        "client_round_trip",
-        "endpoint_queue",
-        "endpoint_model_service",
-        "endpoint_generation",
-        "game_lifecycle_start",
-        "game_lifecycle_end",
-    ):
-        assert report[name].value_s is None
-        assert report[name].status == "unknown_missing_timestamp"
+    unknown_components = (
+        report.harness.slot_launch,
+        report.harness.slot_completion,
+        report.harness.slot_delay,
+        report.harness.slot_active,
+        report.client.request_start,
+        report.client.response,
+        report.client.round_trip,
+        report.endpoint.queue,
+        report.endpoint.model_service,
+        report.endpoint.generation,
+        report.game.lifecycle_start,
+        report.game.lifecycle_end,
+    )
+    for component in unknown_components:
+        assert component.value_s is None
+        assert component.status == "unknown_missing_timestamp"
     # In particular, pre-slot lifecycle delay must not be relabeled endpoint queue.
-    assert report["endpoint_queue"].value_s is None
+    assert report.endpoint.queue.value_s is None
 
 
 def test_known_zero_is_observed_not_unknown() -> None:
@@ -268,8 +332,23 @@ def test_known_zero_is_observed_not_unknown() -> None:
 
 def test_same_clock_timestamps_can_derive_a_duration() -> None:
     component = derive_same_clock_duration(
-        Timestamp(10, "client-monotonic", "request log"),
-        Timestamp(12.5, "client-monotonic", "response log"),
+        Timestamp(
+            10,
+            "client-monotonic",
+            "client",
+            "client_request_start",
+            "request log",
+        ),
+        Timestamp(
+            12.5,
+            "client-monotonic",
+            "client",
+            "client_response",
+            "response log",
+        ),
+        expected_domain="client",
+        expected_start_kind="client_request_start",
+        expected_end_kind="client_response",
         provenance="request/response timestamps",
     )
 
@@ -281,10 +360,144 @@ def test_same_clock_timestamps_can_derive_a_duration() -> None:
 def test_different_clock_timestamps_cannot_be_subtracted() -> None:
     with pytest.raises(ValueError, match="same clock"):
         derive_same_clock_duration(
-            Timestamp(10, "client-monotonic", "request log"),
-            Timestamp(12.5, "server-wall", "server log"),
+            Timestamp(
+                10,
+                "client-monotonic",
+                "client",
+                "client_request_start",
+                "request log",
+            ),
+            Timestamp(
+                12.5,
+                "server-wall",
+                "client",
+                "client_response",
+                "server log",
+            ),
+            expected_domain="client",
+            expected_start_kind="client_request_start",
+            expected_end_kind="client_response",
             provenance="invalid cross-clock duration",
         )
+
+
+def test_same_clock_with_wrong_semantic_kind_cannot_be_subtracted() -> None:
+    with pytest.raises(ValueError, match="kind"):
+        derive_same_clock_duration(
+            Timestamp(
+                10,
+                "client-monotonic",
+                "client",
+                "client_request_start",
+                "first",
+            ),
+            Timestamp(
+                12,
+                "client-monotonic",
+                "client",
+                "client_request_start",
+                "second",
+            ),
+            expected_domain="client",
+            expected_start_kind="client_request_start",
+            expected_end_kind="client_response",
+            provenance="semantically invalid pair",
+        )
+
+
+def test_runtime_builder_separates_harness_delay_from_endpoint_queue() -> None:
+    report = build_runtime_telemetry(
+        harness_wait_start=Timestamp(
+            5, "harness-monotonic", "harness", "harness_wait_start", "semaphore wait"
+        ),
+        harness_slot_launch=Timestamp(
+            8, "harness-monotonic", "harness", "harness_slot_launch", "slot acquired"
+        ),
+    )
+
+    assert report.harness.slot_delay == TelemetryComponent(
+        3, "derived_same_clock", "harness wait-start to slot-launch timestamps"
+    )
+    assert report.endpoint.queue.status == "unknown_missing_timestamp"
+    assert report.endpoint.queue.value_s is None
+
+
+def test_runtime_builder_derives_only_the_typed_client_pair() -> None:
+    report = build_runtime_telemetry(
+        client_request_start=Timestamp(
+            20, "client-monotonic", "client", "client_request_start", "request"
+        ),
+        client_response=Timestamp(
+            24.5, "client-monotonic", "client", "client_response", "response"
+        ),
+    )
+
+    assert report.client.round_trip.value_s == 4.5
+    assert report.client.round_trip.status == "derived_same_clock"
+    assert report.endpoint.queue.status == "unknown_missing_timestamp"
+
+
+def test_runtime_builder_derives_typed_endpoint_and_game_pairs() -> None:
+    report = build_runtime_telemetry(
+        endpoint_request_received=Timestamp(
+            1, "endpoint-monotonic", "endpoint", "endpoint_request_received", "recv"
+        ),
+        endpoint_service_start=Timestamp(
+            3, "endpoint-monotonic", "endpoint", "endpoint_service_start", "start"
+        ),
+        endpoint_service_end=Timestamp(
+            9, "endpoint-monotonic", "endpoint", "endpoint_service_end", "end"
+        ),
+        endpoint_generation_start=Timestamp(
+            4,
+            "endpoint-monotonic",
+            "endpoint",
+            "endpoint_generation_start",
+            "gen start",
+        ),
+        endpoint_generation_end=Timestamp(
+            8, "endpoint-monotonic", "endpoint", "endpoint_generation_end", "gen end"
+        ),
+        game_lifecycle_start=Timestamp(
+            0, "game-monotonic", "game", "game_lifecycle_start", "game start"
+        ),
+        game_lifecycle_end=Timestamp(
+            20, "game-monotonic", "game", "game_lifecycle_end", "game end"
+        ),
+    )
+
+    assert report.endpoint.queue.value_s == 2
+    assert report.endpoint.model_service.value_s == 6
+    assert report.endpoint.generation.value_s == 4
+    assert report.game.end_to_end.value_s == 20
+    assert report.game.end_to_end.status == "derived_same_clock"
+
+
+def test_timestamp_rejects_kind_from_a_different_domain() -> None:
+    with pytest.raises(ValueError, match="does not belong"):
+        Timestamp(
+            1,
+            "shared-clock",
+            "harness",
+            "endpoint_request_received",  # type: ignore[arg-type]
+            "cross-domain label",
+        )
+
+
+def test_runtime_builder_rejects_harness_timestamp_in_endpoint_domain() -> None:
+    with pytest.raises(ValueError, match="domain"):
+        build_runtime_telemetry(
+            endpoint_request_received=Timestamp(
+                1, "shared-clock", "harness", "harness_wait_start", "wrong source"
+            )
+        )
+
+
+def test_runtime_telemetry_report_is_frozen() -> None:
+    report = build_runtime_telemetry()
+
+    with pytest.raises(FrozenInstanceError):
+        report.endpoint = report.endpoint  # type: ignore[misc]
 
 
 @pytest.mark.parametrize(

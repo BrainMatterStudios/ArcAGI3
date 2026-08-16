@@ -9,9 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import heapq
 import math
-import statistics
-from types import MappingProxyType
-from typing import Iterable, Literal, Mapping
+from typing import Iterable, Literal
 
 
 def _finite_nonnegative(value: object, field: str) -> float:
@@ -63,6 +61,8 @@ class ScheduleReport:
     concurrency: int
     deadline_s: float
     reserve_s: float
+    reserve_label: str
+    reserve_provenance: str
     effective_deadline_s: float
     makespan_s: float
     wave_count: int
@@ -139,17 +139,92 @@ class TelemetryComponent:
 class Timestamp:
     value_s: float
     clock_id: str
+    domain: "TimestampDomain"
+    kind: "TimestampKind"
     provenance: str
 
     def __post_init__(self) -> None:
-        if isinstance(self.value_s, bool) or not isinstance(self.value_s, (int, float)):
-            raise TypeError("timestamp value_s must be a real number")
-        value = float(self.value_s)
-        if not math.isfinite(value):
-            raise ValueError("timestamp value_s must be finite")
+        value = _finite_nonnegative(self.value_s, "timestamp value_s")
         object.__setattr__(self, "value_s", value)
         _nonblank_string(self.clock_id, "clock_id")
+        if self.domain not in _TIMESTAMP_KINDS_BY_DOMAIN:
+            raise ValueError(f"unsupported timestamp domain: {self.domain!r}")
+        if self.kind not in _TIMESTAMP_KINDS_BY_DOMAIN[self.domain]:
+            raise ValueError(
+                f"timestamp kind {self.kind!r} does not belong to domain "
+                f"{self.domain!r}"
+            )
         _nonblank_string(self.provenance, "provenance")
+
+
+TimestampDomain = Literal["harness", "client", "endpoint", "game"]
+TimestampKind = Literal[
+    "harness_wait_start",
+    "harness_slot_launch",
+    "harness_slot_completion",
+    "client_request_start",
+    "client_response",
+    "endpoint_request_received",
+    "endpoint_service_start",
+    "endpoint_service_end",
+    "endpoint_generation_start",
+    "endpoint_generation_end",
+    "game_lifecycle_start",
+    "game_lifecycle_end",
+]
+_TIMESTAMP_KINDS_BY_DOMAIN: dict[str, frozenset[str]] = {
+    "harness": frozenset(
+        {"harness_wait_start", "harness_slot_launch", "harness_slot_completion"}
+    ),
+    "client": frozenset({"client_request_start", "client_response"}),
+    "endpoint": frozenset(
+        {
+            "endpoint_request_received",
+            "endpoint_service_start",
+            "endpoint_service_end",
+            "endpoint_generation_start",
+            "endpoint_generation_end",
+        }
+    ),
+    "game": frozenset({"game_lifecycle_start", "game_lifecycle_end"}),
+}
+
+
+@dataclass(frozen=True)
+class HarnessTelemetry:
+    slot_launch: TelemetryComponent
+    slot_completion: TelemetryComponent
+    slot_delay: TelemetryComponent
+    slot_active: TelemetryComponent
+
+
+@dataclass(frozen=True)
+class ClientTelemetry:
+    request_start: TelemetryComponent
+    response: TelemetryComponent
+    round_trip: TelemetryComponent
+
+
+@dataclass(frozen=True)
+class EndpointTelemetry:
+    queue: TelemetryComponent
+    model_service: TelemetryComponent
+    generation: TelemetryComponent
+
+
+@dataclass(frozen=True)
+class GameTelemetry:
+    lifecycle_start: TelemetryComponent
+    lifecycle_end: TelemetryComponent
+    end_to_end: TelemetryComponent
+
+
+@dataclass(frozen=True)
+class RuntimeTelemetryReport:
+    harness: HarnessTelemetry
+    client: ClientTelemetry
+    endpoint: EndpointTelemetry
+    game: GameTelemetry
 
 
 def nearest_rank(observations: Iterable[float], percentile: float) -> float:
@@ -191,14 +266,28 @@ def summarize_durations(
         nominal = _finite_nonnegative(nominal_s, "nominal_s")
         p90_margin = p90 - nominal
         p95_margin = p95 - nominal
+        if not math.isfinite(p90_margin) or not math.isfinite(p95_margin):
+            raise ValueError("derived duration margin must remain finite")
         if nominal > 0:
             p90_factor = p90 / nominal
             p95_factor = p95 / nominal
+            if not math.isfinite(p90_factor) or not math.isfinite(p95_factor):
+                raise ValueError("derived duration factor must remain finite")
+
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        median = ordered[middle]
+    else:
+        lower = ordered[middle - 1]
+        upper = ordered[middle]
+        median = lower + (upper - lower) / 2
+    if not math.isfinite(median):
+        raise ValueError("derived median must remain finite")
 
     return DurationSensitivity(
         n=len(ordered),
         min_s=ordered[0],
-        median_s=float(statistics.median(ordered)),
+        median_s=median,
         p90_s=p90,
         p95_s=p95,
         low_n_warning=collapsed,
@@ -220,13 +309,24 @@ def derive_same_clock_duration(
     start: Timestamp,
     end: Timestamp,
     *,
+    expected_domain: TimestampDomain,
+    expected_start_kind: TimestampKind,
+    expected_end_kind: TimestampKind,
     provenance: str,
 ) -> TelemetryComponent:
-    """Derive a duration only when both timestamp coordinates share a clock."""
+    """Derive a duration from one explicitly authorized semantic pair."""
 
     if not isinstance(start, Timestamp) or not isinstance(end, Timestamp):
         raise TypeError("start and end must be Timestamp values")
     _nonblank_string(provenance, "provenance")
+    if start.domain != expected_domain or end.domain != expected_domain:
+        raise ValueError(
+            f"duration endpoints must belong to expected domain {expected_domain!r}"
+        )
+    if start.kind != expected_start_kind or end.kind != expected_end_kind:
+        raise ValueError(
+            "duration endpoint kind does not match its authorized semantic pair"
+        )
     if start.clock_id != end.clock_id:
         raise ValueError("duration endpoints must use the same clock")
     if end.value_s < start.value_s:
@@ -238,46 +338,246 @@ def derive_same_clock_duration(
     )
 
 
-_HISTORICAL_UNKNOWN_COMPONENTS = (
-    "harness_slot_launch",
-    "harness_slot_completion",
-    "harness_slot_active",
-    "client_request_start",
-    "client_response",
-    "client_round_trip",
-    "endpoint_queue",
-    "endpoint_model_service",
-    "endpoint_generation",
-    "game_lifecycle_start",
-    "game_lifecycle_end",
-)
+def _unknown_component(name: str) -> TelemetryComponent:
+    return TelemetryComponent(
+        None,
+        "unknown_missing_timestamp",
+        f"missing typed timestamp for {name}",
+    )
+
+
+def _timestamp_component(
+    timestamp: Timestamp | None,
+    *,
+    expected_domain: TimestampDomain,
+    expected_kind: TimestampKind,
+    name: str,
+) -> TelemetryComponent:
+    if timestamp is None:
+        return _unknown_component(name)
+    if not isinstance(timestamp, Timestamp):
+        raise TypeError(f"{name} must be a Timestamp or None")
+    if timestamp.domain != expected_domain:
+        raise ValueError(
+            f"{name} must belong to domain {expected_domain!r}, got "
+            f"{timestamp.domain!r}"
+        )
+    if timestamp.kind != expected_kind:
+        raise ValueError(
+            f"{name} must have timestamp kind {expected_kind!r}, got "
+            f"{timestamp.kind!r}"
+        )
+    return TelemetryComponent(timestamp.value_s, "observed", timestamp.provenance)
+
+
+def _paired_duration(
+    start: Timestamp | None,
+    end: Timestamp | None,
+    *,
+    expected_domain: TimestampDomain,
+    expected_start_kind: TimestampKind,
+    expected_end_kind: TimestampKind,
+    name: str,
+    provenance: str,
+) -> TelemetryComponent:
+    _timestamp_component(
+        start,
+        expected_domain=expected_domain,
+        expected_kind=expected_start_kind,
+        name=f"{name}.start",
+    )
+    _timestamp_component(
+        end,
+        expected_domain=expected_domain,
+        expected_kind=expected_end_kind,
+        name=f"{name}.end",
+    )
+    if start is None or end is None:
+        return _unknown_component(name)
+    return derive_same_clock_duration(
+        start,
+        end,
+        expected_domain=expected_domain,
+        expected_start_kind=expected_start_kind,
+        expected_end_kind=expected_end_kind,
+        provenance=provenance,
+    )
+
+
+def build_runtime_telemetry(
+    *,
+    harness_wait_start: Timestamp | None = None,
+    harness_slot_launch: Timestamp | None = None,
+    harness_slot_completion: Timestamp | None = None,
+    client_request_start: Timestamp | None = None,
+    client_response: Timestamp | None = None,
+    endpoint_request_received: Timestamp | None = None,
+    endpoint_service_start: Timestamp | None = None,
+    endpoint_service_end: Timestamp | None = None,
+    endpoint_generation_start: Timestamp | None = None,
+    endpoint_generation_end: Timestamp | None = None,
+    game_lifecycle_start: Timestamp | None = None,
+    game_lifecycle_end: Timestamp | None = None,
+    observed_game_end_to_end_s: float | None = None,
+    observed_game_end_to_end_provenance: str | None = None,
+) -> RuntimeTelemetryReport:
+    """Build a fixed report without crossing semantic or clock domains.
+
+    Harness admission delay and endpoint queue latency have different typed
+    sources. Supplying a harness timestamp in an endpoint field fails closed.
+    """
+
+    slot_launch = _timestamp_component(
+        harness_slot_launch,
+        expected_domain="harness",
+        expected_kind="harness_slot_launch",
+        name="harness.slot_launch",
+    )
+    slot_completion = _timestamp_component(
+        harness_slot_completion,
+        expected_domain="harness",
+        expected_kind="harness_slot_completion",
+        name="harness.slot_completion",
+    )
+    request_start = _timestamp_component(
+        client_request_start,
+        expected_domain="client",
+        expected_kind="client_request_start",
+        name="client.request_start",
+    )
+    response = _timestamp_component(
+        client_response,
+        expected_domain="client",
+        expected_kind="client_response",
+        name="client.response",
+    )
+    lifecycle_start = _timestamp_component(
+        game_lifecycle_start,
+        expected_domain="game",
+        expected_kind="game_lifecycle_start",
+        name="game.lifecycle_start",
+    )
+    lifecycle_end = _timestamp_component(
+        game_lifecycle_end,
+        expected_domain="game",
+        expected_kind="game_lifecycle_end",
+        name="game.lifecycle_end",
+    )
+
+    if observed_game_end_to_end_s is not None:
+        if observed_game_end_to_end_provenance is None:
+            raise ValueError(
+                "observed_game_end_to_end_provenance is required with an observed value"
+            )
+        game_end_to_end = TelemetryComponent(
+            observed_game_end_to_end_s,
+            "observed",
+            observed_game_end_to_end_provenance,
+        )
+    else:
+        if observed_game_end_to_end_provenance is not None:
+            raise ValueError(
+                "observed game provenance cannot be supplied without an observed value"
+            )
+        game_end_to_end = _paired_duration(
+            game_lifecycle_start,
+            game_lifecycle_end,
+            expected_domain="game",
+            expected_start_kind="game_lifecycle_start",
+            expected_end_kind="game_lifecycle_end",
+            name="game.end_to_end",
+            provenance="game lifecycle start/end timestamps",
+        )
+
+    return RuntimeTelemetryReport(
+        harness=HarnessTelemetry(
+            slot_launch=slot_launch,
+            slot_completion=slot_completion,
+            slot_delay=_paired_duration(
+                harness_wait_start,
+                harness_slot_launch,
+                expected_domain="harness",
+                expected_start_kind="harness_wait_start",
+                expected_end_kind="harness_slot_launch",
+                name="harness.slot_delay",
+                provenance="harness wait-start to slot-launch timestamps",
+            ),
+            slot_active=_paired_duration(
+                harness_slot_launch,
+                harness_slot_completion,
+                expected_domain="harness",
+                expected_start_kind="harness_slot_launch",
+                expected_end_kind="harness_slot_completion",
+                name="harness.slot_active",
+                provenance="harness slot-launch to completion timestamps",
+            ),
+        ),
+        client=ClientTelemetry(
+            request_start=request_start,
+            response=response,
+            round_trip=_paired_duration(
+                client_request_start,
+                client_response,
+                expected_domain="client",
+                expected_start_kind="client_request_start",
+                expected_end_kind="client_response",
+                name="client.round_trip",
+                provenance="client request/response timestamps",
+            ),
+        ),
+        endpoint=EndpointTelemetry(
+            queue=_paired_duration(
+                endpoint_request_received,
+                endpoint_service_start,
+                expected_domain="endpoint",
+                expected_start_kind="endpoint_request_received",
+                expected_end_kind="endpoint_service_start",
+                name="endpoint.queue",
+                provenance="endpoint receive/service-start timestamps",
+            ),
+            model_service=_paired_duration(
+                endpoint_service_start,
+                endpoint_service_end,
+                expected_domain="endpoint",
+                expected_start_kind="endpoint_service_start",
+                expected_end_kind="endpoint_service_end",
+                name="endpoint.model_service",
+                provenance="endpoint service start/end timestamps",
+            ),
+            generation=_paired_duration(
+                endpoint_generation_start,
+                endpoint_generation_end,
+                expected_domain="endpoint",
+                expected_start_kind="endpoint_generation_start",
+                expected_end_kind="endpoint_generation_end",
+                name="endpoint.generation",
+                provenance="endpoint generation start/end timestamps",
+            ),
+        ),
+        game=GameTelemetry(
+            lifecycle_start=lifecycle_start,
+            lifecycle_end=lifecycle_end,
+            end_to_end=game_end_to_end,
+        ),
+    )
 
 
 def historical_end_to_end_telemetry(
     end_to_end_s: float,
     provenance: str,
-) -> Mapping[str, TelemetryComponent]:
+) -> RuntimeTelemetryReport:
     """Label the sole timing fact supported by historical GameRun records.
 
     Historical lifecycle duration includes time before harness-slot admission.
     Therefore it cannot attest slot launch, client RTT, or any endpoint timing.
     """
 
-    source = _nonblank_string(provenance, "provenance")
-    report = {
-        name: TelemetryComponent(
-            None,
-            "unknown_missing_timestamp",
-            f"missing timestamp in {source}",
-        )
-        for name in _HISTORICAL_UNKNOWN_COMPONENTS
-    }
-    report["game_end_to_end"] = TelemetryComponent(
-        end_to_end_s,
-        "observed",
-        source,
+    return build_runtime_telemetry(
+        observed_game_end_to_end_s=end_to_end_s,
+        observed_game_end_to_end_provenance=_nonblank_string(
+            provenance, "provenance"
+        ),
     )
-    return MappingProxyType(report)
 
 
 def schedule_fifo(
@@ -285,6 +585,9 @@ def schedule_fifo(
     concurrency: int,
     deadline_s: float,
     reserve_s: float = 0,
+    *,
+    reserve_label: str | None = None,
+    reserve_provenance: str | None = None,
 ) -> ScheduleReport:
     """Schedule jobs in strict input order on the earliest available slot.
 
@@ -300,6 +603,25 @@ def schedule_fifo(
     reserve = _finite_nonnegative(reserve_s, "reserve_s")
     if reserve > deadline:
         raise ValueError("reserve_s cannot exceed deadline_s")
+    if reserve > 0:
+        if reserve_label is None:
+            raise ValueError("reserve_label is required when reserve_s is positive")
+        if reserve_provenance is None:
+            raise ValueError(
+                "reserve_provenance is required when reserve_s is positive"
+            )
+    if reserve_label is None and reserve_provenance is None:
+        resolved_reserve_label = "no-reserve"
+        resolved_reserve_provenance = "schedule_fifo default zero-reserve scenario"
+    elif reserve_label is None:
+        raise ValueError("reserve_label is required with reserve_provenance")
+    elif reserve_provenance is None:
+        raise ValueError("reserve_provenance is required with reserve_label")
+    else:
+        resolved_reserve_label = _nonblank_string(reserve_label, "reserve_label")
+        resolved_reserve_provenance = _nonblank_string(
+            reserve_provenance, "reserve_provenance"
+        )
 
     materialized = tuple(jobs)
     if not all(isinstance(job, JobDuration) for job in materialized):
@@ -318,6 +640,10 @@ def schedule_fifo(
         if not math.isfinite(completion_s):
             raise ValueError(
                 f"derived completion for job {job.name!r} must remain finite"
+            )
+        if job.seconds > 0 and completion_s <= launch_s:
+            raise ValueError(
+                f"positive duration for job {job.name!r} must advance completion"
             )
         heapq.heappush(slots, (completion_s, slot_index))
         overshoot_s = max(0.0, completion_s - effective_deadline)
@@ -350,6 +676,8 @@ def schedule_fifo(
         concurrency=concurrency,
         deadline_s=deadline,
         reserve_s=reserve,
+        reserve_label=resolved_reserve_label,
+        reserve_provenance=resolved_reserve_provenance,
         effective_deadline_s=effective_deadline,
         makespan_s=makespan,
         wave_count=wave_count,
