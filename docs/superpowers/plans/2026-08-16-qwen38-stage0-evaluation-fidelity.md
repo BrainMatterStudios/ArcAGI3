@@ -310,30 +310,30 @@
 - Promotion mode requires complete attestation; development mode reports
   `replay_status=not_run` and can never say promotion-ready.
 
-- [ ] **Step 1: Write RED unit tests for identity, hash, score, depth, APL, count, duplicate, and completeness failures**
+- [x] **Step 1: Write RED unit tests for identity, hash, score, depth, APL, count, duplicate, and completeness failures**
 
-- [ ] **Step 2: Implement pure comparison and replay-set validation; verify GREEN**
+- [x] **Step 2: Implement pure comparison and replay-set validation; verify GREEN**
 
-- [ ] **Step 3: Write a RED non-circularity test**
+- [x] **Step 3: Write a RED non-circularity test**
 
   Monkeypatch the driver score helper to a wrong value and prove replay output
   is unchanged. The adapter may not import the driver scorer.
 
-- [ ] **Step 4: Implement the read-only fresh-simulator adapter**
+- [x] **Step 4: Implement the read-only fresh-simulator adapter**
 
   Resolve exact environment bytes, replay the canonical ordered action history,
   close a new `CompetitionArcadeServer` scorecard, and retain compact scorecard
   provenance. Missing/undecodable histories produce incomplete attestation.
 
-- [ ] **Step 5: Verify three previously audited r4 histories**
+- [x] **Step 5: Verify three previously audited r4 histories**
 
   Reproduce the attested `ar25`, `vc33`, and `ft09` levels/APL and scores, while
   clearly labeling these historical runs diagnostic because they lack new run
   provenance.
 
-- [ ] **Step 6: Integrate replay status and verify GREEN**
+- [x] **Step 6: Integrate replay status and verify GREEN**
 
-- [ ] **Step 7: Run focused tests and commit Task 6**
+- [x] **Step 7: Run focused tests and commit Task 6**
 
 ### Task 7: Independent Audit and Stage 1 Entry Handoff
 
