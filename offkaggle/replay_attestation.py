@@ -3,6 +3,10 @@
 This module deliberately does not depend on the candidate driver or its score
 helper.  Result bytes and the authoritative benchmark bytes are bound before
 either is decoded; fresh scores come only from a closed toolkit scorecard.
+
+The SHA-256 values here provide byte integrity and change detection, not signer
+authenticity.  The trust anchor is the independent fresh replay through the
+runtime-resolved competition scorecard and engine code.
 """
 from __future__ import annotations
 
@@ -12,6 +16,8 @@ from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
+import importlib
+import importlib.util
 import json
 import math
 import os
@@ -27,6 +33,7 @@ ACTION_HISTORY_DOMAIN = b"arcagi3-finalist-action-history-v1\0"
 ATTESTATION_DOMAIN = b"arcagi3-finalist-replay-attestation-v1\0"
 VALID_ACTION_IDS = frozenset(f"ACTION{index}" for index in range(1, 8))
 MAX_FUTURE_SKEW = timedelta(minutes=5)
+MAX_CONTRACT_INTEGER = (1 << 63) - 1
 SCORECARD_PROJECTION_DOMAIN = b"arcagi3-finalist-scorecard-projection-v1\0"
 CODE_TREE_DOMAIN = b"arcagi3-code-tree-v1\0"
 
@@ -120,7 +127,7 @@ def canonical_action_history(game_run: Any) -> tuple[dict[str, Any], ...]:
             raise ValueError(f"history[{index - 1}].action schema is not exact")
         action_id = action.get("id")
         data = action.get("data")
-        if action_id not in VALID_ACTION_IDS:
+        if not isinstance(action_id, str) or action_id not in VALID_ACTION_IDS:
             raise ValueError(f"history[{index - 1}].action.id is invalid")
         if not isinstance(data, Mapping):
             raise ValueError(f"history[{index - 1}].action.data is not an object")
@@ -234,6 +241,40 @@ def _default_replay_dependencies() -> tuple[Callable[..., Any], Callable[..., An
     return CompetitionArcadeServer, client_factory, lambda name: GameAction[name]
 
 
+def _imported_module_path(module_name: str) -> Path:
+    """Resolve one imported Python module to its exact regular source file."""
+    module = importlib.import_module(module_name)
+    spec = importlib.util.find_spec(module_name)
+    module_spec = getattr(module, "__spec__", None)
+    origins = (
+        getattr(module, "__file__", None),
+        getattr(spec, "origin", None),
+        getattr(module_spec, "origin", None),
+    )
+    if any(not isinstance(item, str) for item in origins):
+        raise ValueError(f"runtime module {module_name!r} has no regular source origin")
+    paths = tuple(Path(item).absolute() for item in origins)
+    if len(set(paths)) != 1 or paths[0].suffix != ".py":
+        raise ValueError(f"runtime module {module_name!r} source identity is ambiguous")
+    bound_file(paths[0])
+    return paths[0]
+
+
+def _runtime_code_paths() -> tuple[Path, Path]:
+    """Derive scorecard and engine paths from the modules the replay imports."""
+    _default_replay_dependencies()
+    scorecard_path = _imported_module_path("arc_agi.scorecard")
+    engine_init = _imported_module_path("arcengine")
+    engine_module = importlib.import_module("arcengine")
+    package_paths = tuple(
+        Path(item).absolute()
+        for item in getattr(engine_module, "__path__", ())
+    )
+    if len(package_paths) != 1 or engine_init.parent != package_paths[0]:
+        raise ValueError("runtime arcengine package identity is ambiguous")
+    return scorecard_path, package_paths[0]
+
+
 def _private_source_tag(server: Any, clone_id: str) -> str | None:
     arcade = getattr(server, "_arcade", None)
     matches = [
@@ -340,7 +381,26 @@ def _state_label(value: Any) -> str:
     if isinstance(name, str):
         return name
     raw = getattr(value, "value", None)
-    return str(raw if raw is not None else value)
+    if isinstance(raw, str):
+        return raw
+    raise ValueError("closed scorecard state is invalid")
+
+
+def _deterministic_scorecard_projection(provenance: Mapping[str, Any]) -> dict[str, Any]:
+    """Project only replay-derived fields; nonce/time are chronology metadata."""
+    keys = (
+        "schema_version", "benchmark_score_visibility", "source_id", "clone_id",
+        "simulator_clone_id", "environment_seed", "environment_score",
+        "play_count", "selected_play",
+    )
+    return {key: provenance.get(key) for key in keys}
+
+
+def _scorecard_projection_sha256(provenance: Mapping[str, Any]) -> str:
+    return hashlib.sha256(
+        SCORECARD_PROJECTION_DOMAIN
+        + _canonical_json(_deterministic_scorecard_projection(provenance))
+    ).hexdigest()
 
 
 def scorecard_outcome(
@@ -384,7 +444,8 @@ def scorecard_outcome(
     if len(apl) != levels_total or sum(apl) != actions:
         raise ValueError("closed scorecard action accounting is inconsistent")
     if (not isinstance(baselines, list) or len(baselines) != levels_total
-            or any(not isinstance(item, int) or isinstance(item, bool) for item in baselines)):
+            or any(type(item) is not int or abs(item) > MAX_CONTRACT_INTEGER
+                   for item in baselines)):
         raise ValueError("closed scorecard baselines are invalid")
     normalized = _normalized_score(score)
     aggregate = _normalized_score(payload.get("score"))
@@ -397,6 +458,7 @@ def scorecard_outcome(
         "schema_version": 1,
         "nonce": nonce or secrets.token_hex(16),
         "timestamp_utc": timestamp,
+        "benchmark_score_visibility": "hidden",
         "source_id": source_id,
         "clone_id": declared_clone_id or clone_id,
         "simulator_clone_id": clone_id,
@@ -413,9 +475,7 @@ def scorecard_outcome(
             "state": _state_label(play.get("state")),
         },
     }
-    projection["projection_sha256"] = hashlib.sha256(
-        SCORECARD_PROJECTION_DOMAIN + _canonical_json(projection)
-    ).hexdigest()
+    projection["projection_sha256"] = _scorecard_projection_sha256(projection)
     return ReplayOutcome(
         levels_completed=levels_completed,
         levels_total=levels_total,
@@ -472,13 +532,17 @@ def _source_environment_path(environments_dir: Path, source_id: str) -> Path:
 
 
 def _exact_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    return type(value) is int and 0 <= value <= MAX_CONTRACT_INTEGER
 
 
 def _require_outcome_parity(
     outcome: ReplayOutcome, row: Mapping[str, Any], game_run: Mapping[str, Any],
 ) -> None:
-    """Require fresh scorecard facts to equal both stored authorities exactly."""
+    """Match score to the result row and structure to both authorities.
+
+    Competition benchmark ``final_score`` is intentionally zero/redacted when
+    baselines are hidden, so it is not a score authority.
+    """
     comparisons = (
         ("stored result score", _normalized_score(row.get("score")),
          _normalized_score(outcome.score)),
@@ -488,8 +552,6 @@ def _require_outcome_parity(
         ("stored result actions_per_level", row.get("actions_per_level"),
          list(outcome.actions_per_level)),
         ("stored result action_count", row.get("action_count"), outcome.action_count),
-        ("benchmark final_score", _normalized_score(game_run.get("final_score")),
-         _normalized_score(outcome.score)),
         ("benchmark levels_completed", game_run.get("levels_completed"),
          outcome.levels_completed),
         ("benchmark number_of_levels", game_run.get("number_of_levels"),
@@ -559,22 +621,23 @@ def attest_replay(
     *, result_path: Path, benchmark_path: Path, block_id: str, run_id: str,
     experimental_arm: str, clone_id: str, source_id: str, environment_seed: int,
     environments_dir: Path, environment_manifest_sha256: str,
-    toolkit_revision: str, toolkit_scorecard_path: Path, replay_code_path: Path,
-    arcengine_version: str, arcengine_root: Path, replayed_utc: str | None = None,
+    toolkit_revision: str, replay_code_path: Path,
+    arcengine_version: str, replayed_utc: str | None = None,
     replay_runner: Callable[..., ReplayOutcome] = run_fresh_replay,
     now_utc: datetime | None = None,
 ) -> ReplayFacts:
     """Build one attestation from bound artifacts and a fresh simulator replay."""
     source_path = _source_environment_path(environments_dir, source_id)
+    runtime_scorecard_path, runtime_arcengine_root = _runtime_code_paths()
     # Bind every authoritative byte source before decoding any mutable JSON.
     result_file = bound_file(result_path)
     benchmark_file = bound_file(benchmark_path)
     source_file = bound_file(source_path)
     metadata_file = bound_file(source_path.parent / "metadata.json")
-    scorecard_file = bound_file(toolkit_scorecard_path)
+    scorecard_file = bound_file(runtime_scorecard_path)
     replay_file = bound_file(replay_code_path)
     attestor_file = bound_file(Path(__file__))
-    initial_arcengine_digest = code_tree_sha256(arcengine_root)
+    initial_arcengine_digest = code_tree_sha256(runtime_arcengine_root)
     result = _decode_object(result_file.content, "result")
     game_run = select_benchmark_game_run(benchmark_file.content, clone_id)
     for name, expected in (
@@ -612,7 +675,7 @@ def attest_replay(
             "toolkit scorecard": scorecard_file, "replay code": replay_file,
             "attestor code": attestor_file,
         },
-        arcengine_root=arcengine_root,
+        arcengine_root=runtime_arcengine_root,
         initial_arcengine_sha256=initial_arcengine_digest,
     )
     if drift:
@@ -665,8 +728,7 @@ def revalidate_replay_sidecar(
     clone_map: Iterable[tuple[str, str]], environments_dir: Path,
     environment_seed: int,
     environment_manifest_sha256: str, toolkit_revision: str,
-    toolkit_scorecard_path: Path, replay_code_path: Path,
-    arcengine_version: str, arcengine_root: Path,
+    replay_code_path: Path, arcengine_version: str,
     now_utc: datetime | None = None,
     replay_runner: Callable[..., ReplayOutcome] = run_fresh_replay,
 ) -> list[str]:
@@ -678,9 +740,8 @@ def revalidate_replay_sidecar(
         environment_seed=environment_seed,
         environment_manifest_sha256=environment_manifest_sha256,
         toolkit_revision=toolkit_revision,
-        toolkit_scorecard_path=toolkit_scorecard_path,
         replay_code_path=replay_code_path, arcengine_version=arcengine_version,
-        arcengine_root=arcengine_root, now_utc=now_utc,
+        now_utc=now_utc,
         replay_runner=replay_runner,
     ).violations)
 
@@ -691,8 +752,7 @@ def revalidate_replay_sidecar_bound(
     clone_map: Iterable[tuple[str, str]], environments_dir: Path,
     environment_seed: int,
     environment_manifest_sha256: str, toolkit_revision: str,
-    toolkit_scorecard_path: Path, replay_code_path: Path,
-    arcengine_version: str, arcengine_root: Path,
+    replay_code_path: Path, arcengine_version: str,
     now_utc: datetime | None = None,
     replay_runner: Callable[..., ReplayOutcome] = run_fresh_replay,
 ) -> ReplayValidation:
@@ -703,13 +763,14 @@ def revalidate_replay_sidecar_bound(
     if not _under(Path(result_path), Path(arm_root)):
         return ReplayValidation(("replay result escapes declared arm root",), None, None, None)
     try:
+        runtime_scorecard_path, runtime_arcengine_root = _runtime_code_paths()
         sidecar_file = bound_file(replay_path)
         result_file = bound_file(result_path)
         benchmark_file = bound_file(benchmark_path)
-        toolkit_file = bound_file(toolkit_scorecard_path)
+        toolkit_file = bound_file(runtime_scorecard_path)
         replay_file = bound_file(replay_code_path)
         attestor_file = bound_file(Path(__file__))
-        arcengine_digest = code_tree_sha256(arcengine_root)
+        arcengine_digest = code_tree_sha256(runtime_arcengine_root)
         sidecar = _decode_object(sidecar_file.content, "replay sidecar")
         result = _decode_object(result_file.content, "result")
     except (OSError, ValueError) as exc:
@@ -845,7 +906,7 @@ def revalidate_replay_sidecar_bound(
                 "source environment": source_file, "source metadata": metadata_file,
                 "toolkit scorecard": toolkit_file, "replay code": replay_file,
                 "attestor code": attestor_file,
-            }, arcengine_root=arcengine_root,
+            }, arcengine_root=runtime_arcengine_root,
             initial_arcengine_sha256=arcengine_digest,
         )
         if drift:
@@ -923,17 +984,22 @@ def _valid_digest(value: Any) -> bool:
 
 
 def _valid_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    return type(value) is int and 0 <= value <= MAX_CONTRACT_INTEGER
 
 
 def _normalized_score(value: Any) -> Decimal | None:
-    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+    if type(value) not in (int, float):
         return None
-    if not 0 <= value <= 100:
+    try:
+        if not 0 <= value <= 100:
+            return None
+        if type(value) is float and not math.isfinite(value):
+            return None
+    except (ArithmeticError, TypeError, ValueError):
         return None
     try:
         return Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-    except InvalidOperation:
+    except (InvalidOperation, ValueError):
         return None
 
 
@@ -986,7 +1052,8 @@ def _provenance_violations(facts: ReplayFacts) -> list[str]:
     expected_keys = {
         "schema_version", "nonce", "timestamp_utc", "source_id", "clone_id",
         "simulator_clone_id", "environment_seed", "environment_score",
-        "play_count", "selected_play", "projection_sha256",
+        "benchmark_score_visibility", "play_count", "selected_play",
+        "projection_sha256",
     }
     if set(provenance) != expected_keys:
         return ["scorecard_provenance schema is not exact"]
@@ -999,6 +1066,8 @@ def _provenance_violations(facts: ReplayFacts) -> list[str]:
         violations.append("scorecard_provenance timestamp_utc is invalid")
     elif provenance.get("timestamp_utc") != facts.replayed_utc:
         violations.append("scorecard_provenance timestamp differs from replayed_utc")
+    if provenance.get("benchmark_score_visibility") != "hidden":
+        violations.append("scorecard_provenance benchmark score visibility is invalid")
     for name in ("source_id", "clone_id"):
         if provenance.get(name) != getattr(facts, name):
             violations.append(f"scorecard_provenance {name} differs from replay facts")
@@ -1030,17 +1099,19 @@ def _provenance_violations(facts: ReplayFacts) -> list[str]:
             violations.append("scorecard_provenance selected_play resets is invalid")
         baselines = play.get("baseline_actions")
         if (not isinstance(baselines, list) or len(baselines) != facts.levels_total
-                or any(not isinstance(item, int) or isinstance(item, bool) for item in baselines)):
+                or any(type(item) is not int or abs(item) > MAX_CONTRACT_INTEGER
+                       for item in baselines)):
             violations.append("scorecard_provenance selected_play baselines are invalid")
         if not isinstance(play.get("state"), str) or not play["state"]:
             violations.append("scorecard_provenance selected_play state is invalid")
     digest = provenance.get("projection_sha256")
-    projection = {key: value for key, value in provenance.items() if key != "projection_sha256"}
-    expected_digest = hashlib.sha256(
-        SCORECARD_PROJECTION_DOMAIN + _canonical_json(projection)
-    ).hexdigest()
-    if digest != expected_digest:
-        violations.append("scorecard_provenance projection_sha256 is invalid")
+    try:
+        expected_digest = _scorecard_projection_sha256(provenance)
+    except (ArithmeticError, TypeError, ValueError):
+        violations.append("scorecard_provenance projection is not canonical JSON")
+    else:
+        if digest != expected_digest:
+            violations.append("scorecard_provenance projection_sha256 is invalid")
     return violations
 
 
@@ -1056,11 +1127,18 @@ def compare_replay(
     invalid_fields = {item.split(" ", 1)[0] for item in fact_violations}
     violations: list[str] = []
     for name in _COMPARE_FIELDS:
-        if name in {"replayed_utc", "scorecard_provenance", "result_completed_utc"}:
+        if name == "replayed_utc":
             continue
         expected_value = getattr(expected, name)
         observed_value = getattr(observed, name)
-        if name == "fresh_score":
+        if name == "scorecard_provenance":
+            if isinstance(expected_value, Mapping) and isinstance(observed_value, Mapping):
+                left = _deterministic_scorecard_projection(expected_value)
+                right = _deterministic_scorecard_projection(observed_value)
+                if left != right:
+                    violations.append(
+                        "scorecard_provenance deterministic projection mismatch")
+        elif name == "fresh_score":
             left = _normalized_score(expected_value)
             right = _normalized_score(observed_value)
             if left is not None and right is not None and left != right:

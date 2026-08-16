@@ -1711,6 +1711,38 @@ def test_complete_replay_gate_never_sets_overall_promotion_ready_and_uses_bound_
     ]
 
 
+def test_promotion_screen_converts_numeric_attestation_overflow_to_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    expectation, paths = _contracted_block(screen, tmp_path)
+    object.__setattr__(expectation, "promotion_mode", True)
+    replay_paths = {}
+    for arm in expectation.arms:
+        arm.config["seed"] = 38101
+        replay_path = arm.arm_root / "explicit-replay.json"
+        replay_path.write_text("{}", encoding="utf-8")
+        replay_paths[arm.experimental_arm] = replay_path
+
+    monkeypatch.setattr(
+        screen, "revalidate_replay_sidecar_bound",
+        lambda **kwargs: (_ for _ in ()).throw(OverflowError("huge integer")),
+    )
+    monkeypatch.setattr(screen, "validate_block_quarantine", lambda *args: [])
+    monkeypatch.setattr(screen, "resolve_environment_files", lambda *args: tmp_path)
+    monkeypatch.setattr(screen, "environment_manifest_sha256", lambda root: "e" * 64)
+    monkeypatch.setattr(screen, "toolkit_revision", lambda: "rev")
+    monkeypatch.setattr(screen, "identity_code_paths", lambda runner: {
+        "toolkit_scorecard": tmp_path / "scorecard.py", "replay_code": tmp_path / "replay.py",
+    })
+
+    summary = screen.summarize_block(expectation, paths, replay_paths)
+
+    assert summary["status"] == "invalid"
+    assert summary["promotion_ready"] is False
+    assert "replay dependency attestation failed:OverflowError" in summary["violations"]
+
+
 def test_parse_replay_paths_is_explicit_exact_and_contained(tmp_path: Path) -> None:
     screen = load_screen_module()
     expectation, _ = _contracted_block(screen, tmp_path)

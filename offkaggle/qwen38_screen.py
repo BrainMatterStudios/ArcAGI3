@@ -310,7 +310,6 @@ def summarize_block(
                     import arcengine
                     environment_root = resolve_environment_files(REPO, _git_common_dir(REPO))
                     paths = identity_code_paths(DEFAULT_RUNNER)
-                    arcengine_root = Path(arcengine.__file__).resolve().parent
                     arcengine_version = str(getattr(arcengine, "__version__", "unknown"))
                     for arm in expectation.arms:
                         result_path = result_paths.get(arm.experimental_arm)
@@ -333,10 +332,8 @@ def summarize_block(
                                 environment_manifest_sha256=(
                                     environment_manifest_sha256(environment_root)),
                                 toolkit_revision=toolkit_revision(),
-                                toolkit_scorecard_path=paths["toolkit_scorecard"],
                                 replay_code_path=paths["replay_code"],
                                 arcengine_version=arcengine_version,
-                                arcengine_root=arcengine_root,
                             )
                         replay_violations.extend(
                             f"{arm.experimental_arm}: {item}"
@@ -348,7 +345,10 @@ def summarize_block(
                                 f"{arm.experimental_arm}: bound result snapshot is unavailable")
                         if validation.sidecar_sha256 is not None:
                             replay_digests[arm.experimental_arm] = validation.sidecar_sha256
-                except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+                except (
+                    ArithmeticError, ImportError, KeyError, OSError, RuntimeError,
+                    TypeError, ValueError,
+                ) as exc:
                     replay_violations.append(
                         f"replay dependency attestation failed:{type(exc).__name__}")
                 if replay_violations:

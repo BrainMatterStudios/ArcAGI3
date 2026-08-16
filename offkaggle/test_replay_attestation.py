@@ -4,11 +4,14 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import ast
 import hashlib
+import inspect
 import json
 from pathlib import Path
 from typing import Mapping
 
 import pytest
+
+import offkaggle.replay_attestation as replay_attestation
 
 from offkaggle.replay_attestation import (
     ACTION_HISTORY_DOMAIN,
@@ -35,11 +38,27 @@ HEX_B = "b" * 64
 NOW = datetime(2026, 8, 17, 12, 0, tzinfo=timezone.utc)
 
 
+def _projection_sha256(projection: Mapping[str, object]) -> str:
+    deterministic_keys = (
+        "schema_version", "benchmark_score_visibility", "source_id", "clone_id",
+        "simulator_clone_id", "environment_seed", "environment_score",
+        "play_count", "selected_play",
+    )
+    deterministic = {key: projection.get(key) for key in deterministic_keys}
+    return hashlib.sha256(
+        b"arcagi3-finalist-scorecard-projection-v1\0" + json.dumps(
+            deterministic, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+            allow_nan=False,
+        ).encode("ascii")
+    ).hexdigest()
+
+
 def _facts(**changes: object) -> ReplayFacts:
     projection = {
         "schema_version": 1,
         "nonce": "nonce-1",
         "timestamp_utc": "2026-08-17T12:00:00Z",
+        "benchmark_score_visibility": "hidden",
         "source_id": "ar25-0c556536",
         "clone_id": "k000",
         "simulator_clone_id": "k000",
@@ -53,12 +72,7 @@ def _facts(**changes: object) -> ReplayFacts:
             "state": "GAME_OVER",
         },
     }
-    projection["projection_sha256"] = hashlib.sha256(
-        b"arcagi3-finalist-scorecard-projection-v1\0" + json.dumps(
-            projection, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
-            allow_nan=False,
-        ).encode("ascii")
-    ).hexdigest()
+    projection["projection_sha256"] = _projection_sha256(projection)
     facts = ReplayFacts(
         schema_version=1,
         block_id="block-1",
@@ -196,13 +210,7 @@ def test_compare_replay_rejects_material_future_timestamp() -> None:
 def test_compare_replay_rejects_self_consistent_but_malformed_scorecard_projection() -> None:
     bad = dict(_facts().scorecard_provenance)
     bad["api_key"] = "SECRET"
-    bad_without_digest = {k: v for k, v in bad.items() if k != "projection_sha256"}
-    bad["projection_sha256"] = hashlib.sha256(
-        b"arcagi3-finalist-scorecard-projection-v1\0" + json.dumps(
-            bad_without_digest, sort_keys=True, separators=(",", ":"),
-            ensure_ascii=True, allow_nan=False,
-        ).encode("ascii")
-    ).hexdigest()
+    bad["projection_sha256"] = _projection_sha256(bad)
     violations = compare_replay(_facts(), replace(_facts(), scorecard_provenance=bad), now_utc=NOW)
     assert any("scorecard_provenance schema" in item for item in violations)
 
@@ -210,15 +218,25 @@ def test_compare_replay_rejects_self_consistent_but_malformed_scorecard_projecti
 def test_compare_replay_requires_scorecard_and_attestation_timestamp_agreement() -> None:
     bad = dict(_facts().scorecard_provenance)
     bad["timestamp_utc"] = "2026-08-17T11:59:00Z"
-    without_digest = {k: v for k, v in bad.items() if k != "projection_sha256"}
-    bad["projection_sha256"] = hashlib.sha256(
-        b"arcagi3-finalist-scorecard-projection-v1\0" + json.dumps(
-            without_digest, sort_keys=True, separators=(",", ":"),
-            ensure_ascii=True, allow_nan=False,
-        ).encode("ascii")
-    ).hexdigest()
+    bad["projection_sha256"] = _projection_sha256(bad)
     violations = compare_replay(_facts(), replace(_facts(), scorecard_provenance=bad), now_utc=NOW)
     assert "scorecard_provenance timestamp differs from replayed_utc" in violations
+
+
+def test_replay_nonce_and_time_are_chronology_metadata_not_authenticity_claims() -> None:
+    expected = _facts()
+    observed_projection = dict(expected.scorecard_provenance)
+    observed_projection["nonce"] = "different-valid-nonce"
+    observed_projection["timestamp_utc"] = "2026-08-17T12:01:00Z"
+    # The deterministic projection digest intentionally excludes nonce/time.
+    assert _projection_sha256(observed_projection) == expected.scorecard_provenance[
+        "projection_sha256"
+    ]
+    observed = replace(
+        expected, replayed_utc="2026-08-17T12:01:00Z",
+        scorecard_provenance=observed_projection,
+    )
+    assert compare_replay(expected, observed, now_utc=NOW) == []
 
 
 def test_validate_replay_set_requires_exact_clone_set_without_duplicates_or_extras() -> None:
@@ -429,6 +447,7 @@ def test_scorecard_outcome_is_compact_redacted_and_derived_from_closed_card() ->
         "schema_version": 1,
         "nonce": "nonce-1",
         "timestamp_utc": "2026-08-17T12:00:00Z",
+        "benchmark_score_visibility": "hidden",
         "source_id": "ar25-0c556536",
         "clone_id": "k000",
         "simulator_clone_id": "k000",
@@ -447,13 +466,7 @@ def test_scorecard_outcome_is_compact_redacted_and_derived_from_closed_card() ->
     assert "SECRET" not in serialized
     assert "guid" not in serialized
     assert "frame" not in serialized
-    without_digest = {k: v for k, v in projection.items() if k != "projection_sha256"}
-    assert projection["projection_sha256"] == hashlib.sha256(
-        b"arcagi3-finalist-scorecard-projection-v1\0" + json.dumps(
-            without_digest, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
-            allow_nan=False,
-        ).encode("ascii")
-    ).hexdigest()
+    assert projection["projection_sha256"] == _projection_sha256(projection)
 
 
 @pytest.mark.parametrize("mutation", [
@@ -501,9 +514,7 @@ def test_attest_replay_hashes_authoritative_files_before_decode_and_ignores_driv
     toolkit_scorecard.write_bytes(b"scorecard bytes\n")
     replay_code = tmp_path / "subject.py"
     replay_code.write_bytes(b"subject replay bytes\n")
-    arcengine_root = tmp_path / "arcengine"
-    arcengine_root.mkdir()
-    (arcengine_root / "__init__.py").write_bytes(b"__version__='test'\n")
+    runtime_scorecard, runtime_arcengine = replay_attestation._runtime_code_paths()
 
     class PoisonDriver:
         def __getattr__(self, name: str) -> object:
@@ -533,16 +544,18 @@ def test_attest_replay_hashes_authoritative_files_before_decode_and_ignores_driv
         clone_id="k000", source_id="ar25-0c556536", environment_seed=38101,
         environments_dir=environments,
         environment_manifest_sha256="e" * 64,
-        toolkit_revision="toolkit-rev", toolkit_scorecard_path=toolkit_scorecard,
+        toolkit_revision="toolkit-rev",
         replay_code_path=replay_code, arcengine_version="test",
-        arcengine_root=arcengine_root, replayed_utc="2026-08-17T12:00:00Z",
+        replayed_utc="2026-08-17T12:00:00Z",
         replay_runner=fake_replay, now_utc=NOW,
     )
     assert facts.result_sha256 == hashlib.sha256(result_path.read_bytes()).hexdigest()
     assert facts.benchmark_sha256 == hashlib.sha256(benchmark_path.read_bytes()).hexdigest()
     assert facts.action_history_sha256 == canonical_action_sha256(game_run)
     assert facts.source_environment_sha256 == hashlib.sha256(source_file.read_bytes()).hexdigest()
-    assert facts.toolkit_scorecard_sha256 == hashlib.sha256(toolkit_scorecard.read_bytes()).hexdigest()
+    assert facts.toolkit_scorecard_sha256 == hashlib.sha256(runtime_scorecard.read_bytes()).hexdigest()
+    assert facts.arcengine_code_sha256 == replay_attestation.code_tree_sha256(
+        runtime_arcengine)
     assert facts.replay_code_sha256 == hashlib.sha256(replay_code.read_bytes()).hexdigest()
     assert facts.levels_completed == 1
     assert facts.fresh_score == 12.5
@@ -566,8 +579,7 @@ def test_attest_replay_requires_full_source_id_and_exact_result_identity(tmp_pat
             run_id="run-1", experimental_arm="control", clone_id="k000",
             source_id="ar25", environment_seed=1,
             environments_dir=tmp_path, environment_manifest_sha256="e" * 64,
-            toolkit_revision="r", toolkit_scorecard_path=result,
-            replay_code_path=result, arcengine_version="x", arcengine_root=tmp_path,
+            toolkit_revision="r", replay_code_path=result, arcengine_version="x",
             replayed_utc="2026-08-17T12:00:00Z",
             now_utc=NOW,
         )
@@ -607,9 +619,7 @@ def test_sidecar_revalidation_detects_result_or_benchmark_mutation(tmp_path: Pat
     toolkit_path.write_bytes(b"toolkit\n")
     replay_code = tmp_path / "replay.py"
     replay_code.write_bytes(b"replay\n")
-    arcengine_root = tmp_path / "arcengine"
-    arcengine_root.mkdir()
-    (arcengine_root / "engine.py").write_bytes(b"engine\n")
+    runtime_scorecard, runtime_arcengine = replay_attestation._runtime_code_paths()
     facts = replace(
         _facts(),
         result_sha256=hashlib.sha256(result_path.read_bytes()).hexdigest(),
@@ -617,12 +627,10 @@ def test_sidecar_revalidation_detects_result_or_benchmark_mutation(tmp_path: Pat
         action_history_sha256=canonical_action_sha256(game_run),
         source_environment_sha256=hashlib.sha256(source_path.read_bytes()).hexdigest(),
         toolkit_revision="rev-1",
-        toolkit_scorecard_sha256=hashlib.sha256(toolkit_path.read_bytes()).hexdigest(),
+        toolkit_scorecard_sha256=hashlib.sha256(runtime_scorecard.read_bytes()).hexdigest(),
         replay_code_sha256=hashlib.sha256(replay_code.read_bytes()).hexdigest(),
         arcengine_version="test",
-        arcengine_code_sha256=__import__(
-            "offkaggle.replay_attestation", fromlist=["code_tree_sha256"]
-        ).code_tree_sha256(arcengine_root),
+        arcengine_code_sha256=replay_attestation.code_tree_sha256(runtime_arcengine),
         attestor_code_sha256=hashlib.sha256(
             Path(__import__("offkaggle.replay_attestation", fromlist=["x"]).__file__).read_bytes()
         ).hexdigest(),
@@ -637,9 +645,8 @@ def test_sidecar_revalidation_detects_result_or_benchmark_mutation(tmp_path: Pat
             experimental_arm="control", clone_map=(("k000", "ar25-0c556536"),),
             environments_dir=environments, environment_seed=38101,
             environment_manifest_sha256="e" * 64,
-        toolkit_revision="rev-1", toolkit_scorecard_path=toolkit_path,
-        replay_code_path=replay_code, arcengine_version="test",
-        arcengine_root=arcengine_root, now_utc=NOW,
+        toolkit_revision="rev-1", replay_code_path=replay_code,
+        arcengine_version="test", now_utc=NOW,
         replay_runner=lambda *args, **kwargs: ReplayOutcome(
             levels_completed=2, levels_total=8,
             actions_per_level=(64, 32, 9, 0, 0, 0, 0, 0),
@@ -752,9 +759,8 @@ def _strict_attest_kwargs(fixture: Mapping[str, object]) -> dict[str, object]:
         "environments_dir": fixture["environments_dir"],
         "environment_manifest_sha256": "e" * 64,
         "toolkit_revision": "rev-1",
-        "toolkit_scorecard_path": fixture["toolkit_scorecard_path"],
         "replay_code_path": fixture["replay_code_path"],
-        "arcengine_version": "test", "arcengine_root": fixture["arcengine_root"],
+        "arcengine_version": "test",
         "replayed_utc": "2026-08-17T12:00:00Z", "now_utc": NOW,
     }
 
@@ -765,7 +771,6 @@ def _strict_attest_kwargs(fixture: Mapping[str, object]) -> dict[str, object]:
     ("result", "levels_total", 3, "stored result levels_total"),
     ("result", "actions_per_level", [0, 1], "stored result actions_per_level"),
     ("result", "action_count", 2, "stored result action_count"),
-    ("benchmark", "final_score", 99.0, "benchmark final_score"),
     ("benchmark", "levels_completed", 0, "benchmark levels_completed"),
     ("benchmark", "number_of_levels", 3, "benchmark number_of_levels"),
     ("benchmark", "actions_per_level", [0, 1], "benchmark actions_per_level"),
@@ -884,9 +889,8 @@ def test_revalidate_sidecar_reruns_and_rejects_self_consistent_forged_score(
         clone_map=(("k000", "ar25-0c556536"),),
         environments_dir=fixture["environments_dir"], environment_seed=38101,
         environment_manifest_sha256="e" * 64, toolkit_revision="rev-1",
-        toolkit_scorecard_path=fixture["toolkit_scorecard_path"],
         replay_code_path=fixture["replay_code_path"], arcengine_version="test",
-        arcengine_root=fixture["arcengine_root"], now_utc=NOW,
+        now_utc=NOW,
         replay_runner=lambda *args, **kwargs: _strict_outcome(),
     )
     assert any("fresh_score mismatch" in item for item in violations)
@@ -911,8 +915,17 @@ def test_fresh_replay_rejects_outcome_count_that_differs_from_canonical_history(
     assert calls[-1] == "stop"
 
 
-def test_revalidate_sidecar_rejects_drift_created_by_fresh_rerun(tmp_path: Path) -> None:
+def test_revalidate_sidecar_rejects_drift_created_by_fresh_rerun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fixture = _strict_replay_fixture(tmp_path)
+    monkeypatch.setattr(
+        replay_attestation, "_runtime_code_paths",
+        lambda: (
+            Path(fixture["toolkit_scorecard_path"]),
+            Path(fixture["arcengine_root"]),
+        ),
+    )
     genuine = attest_replay(
         **_strict_attest_kwargs(fixture),
         replay_runner=lambda *args, **kwargs: _strict_outcome(),
@@ -933,10 +946,246 @@ def test_revalidate_sidecar_rejects_drift_created_by_fresh_rerun(tmp_path: Path)
         clone_map=(("k000", "ar25-0c556536"),),
         environments_dir=fixture["environments_dir"], environment_seed=38101,
         environment_manifest_sha256="e" * 64, toolkit_revision="rev-1",
-        toolkit_scorecard_path=fixture["toolkit_scorecard_path"],
         replay_code_path=fixture["replay_code_path"], arcengine_version="test",
-        arcengine_root=fixture["arcengine_root"], now_utc=NOW,
+        now_utc=NOW,
         replay_runner=mutate,
     )
     assert any("toolkit scorecard" in item and "changed during fresh replay" in item
                for item in violations)
+
+
+def test_attestation_api_cannot_bind_an_arbitrary_caller_scorecard_file(
+    tmp_path: Path,
+) -> None:
+    fixture = _strict_replay_fixture(tmp_path)
+    kwargs = _strict_attest_kwargs(fixture)
+    dummy = Path(fixture["toolkit_scorecard_path"])
+    assert dummy.read_bytes() == b"toolkit\n"
+    assert "toolkit_scorecard_path" not in inspect.signature(attest_replay).parameters
+    with pytest.raises(TypeError, match="toolkit_scorecard_path"):
+        attest_replay(
+            **kwargs, toolkit_scorecard_path=dummy,
+            replay_runner=lambda *args, **kwargs: _strict_outcome(),
+        )
+
+
+def test_runtime_code_paths_are_derived_from_the_loaded_replay_dependencies() -> None:
+    scorecard_path, engine_root = replay_attestation._runtime_code_paths()
+    import arc_agi.scorecard
+    import arcengine
+
+    assert scorecard_path.samefile(Path(arc_agi.scorecard.__file__))
+    assert Path(arcengine.__file__).resolve().is_relative_to(engine_root.resolve())
+
+
+def test_hidden_benchmark_score_does_not_override_positive_fresh_result_score(
+    tmp_path: Path,
+) -> None:
+    fixture = _strict_replay_fixture(tmp_path)
+    benchmark = json.loads(Path(fixture["benchmark_path"]).read_text(encoding="utf-8"))
+    benchmark["game_runs"][0]["final_score"] = 0.0
+    Path(fixture["benchmark_path"]).write_text(json.dumps(benchmark), encoding="utf-8")
+
+    facts = attest_replay(
+        **_strict_attest_kwargs(fixture),
+        replay_runner=lambda *args, **kwargs: _strict_outcome(),
+    )
+    assert facts.fresh_score == 12.5
+    assert facts.scorecard_provenance["benchmark_score_visibility"] == "hidden"
+
+
+def test_real_r4_ar25_hidden_score_attests_the_positive_stored_outcome(
+    tmp_path: Path,
+) -> None:
+    root = Path(
+        "offkaggle/results/qwen38-factorial-b1-38101-r4/control/"
+        "20260816-174404-shipped"
+    )
+    if not root.exists():
+        pytest.skip("local historical r4 evidence is not present")
+    historical_result = json.loads(
+        (root / "patch_closure_result.json").read_text(encoding="utf-8")
+    )
+    benchmark = json.loads(
+        (root / "taaf_harness_artifacts/benchmark.json").read_text(encoding="utf-8")
+    )
+    row = next(item for item in historical_result["rows"] if item["clone_id"] == "k000")
+    run = next(item for item in benchmark["game_runs"] if item["game_id"] == "k000")
+    assert row["score"] == 7.0833 and run["final_score"] == 0.0
+
+    result_path = tmp_path / "patch_closure_result.json"
+    attested_row = {**row, "source_id": "ar25-0c556536"}
+    result_path.write_text(json.dumps({
+        "block_id": "r4", "run_id": "r4-control", "experimental_arm": "control",
+        "ended_utc": "2026-08-17T11:58:00Z", "rows": [attested_row],
+    }), encoding="utf-8")
+    benchmark_path = tmp_path / "benchmark.json"
+    benchmark_path.write_text(json.dumps({"game_runs": [run]}), encoding="utf-8")
+    environments = tmp_path / "environments"
+    source = environments / "ar25/0c556536/ar25.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("class AR25: pass\n", encoding="utf-8")
+    (source.parent / "metadata.json").write_text("{}", encoding="utf-8")
+    replay_code = tmp_path / "replay.py"
+    replay_code.write_text("# replay subject\n", encoding="utf-8")
+
+    outcome = scorecard_outcome(
+        {"score": 7.0833, "environments": [{
+            "id": "k000", "level_count": 8, "runs": [{
+                "id": None, "score": 7.0833, "levels_completed": 2,
+                "actions": 105, "resets": 0, "state": "NOT_FINISHED",
+                "level_actions": [64, 32, 9, 0, 0, 0, 0, 0],
+                "level_baseline_actions": [1] * 8,
+            }],
+        }]}, clone_id="k000", declared_clone_id="k000",
+        source_id="ar25-0c556536", environment_seed=38101,
+        replayed_utc="2026-08-17T12:00:00Z", nonce="real-r4",
+    )
+    facts = attest_replay(
+        result_path=result_path, benchmark_path=benchmark_path,
+        block_id="r4", run_id="r4-control", experimental_arm="control",
+        clone_id="k000", source_id="ar25-0c556536", environment_seed=38101,
+        environments_dir=environments, environment_manifest_sha256="e" * 64,
+        toolkit_revision="historical-r4", replay_code_path=replay_code,
+        arcengine_version="runtime", replayed_utc="2026-08-17T12:00:00Z",
+        replay_runner=lambda *args, **kwargs: outcome, now_utc=NOW,
+    )
+    assert facts.fresh_score == 7.0833
+    assert facts.scorecard_provenance["benchmark_score_visibility"] == "hidden"
+
+
+def test_compare_replay_rebuilds_deterministic_scorecard_provenance_and_completion() -> None:
+    expected = _facts()
+    forged_projection = dict(expected.scorecard_provenance)
+    forged_play = dict(forged_projection["selected_play"])
+    forged_play.update({
+        "resets": 99,
+        "baseline_actions": [99] * 8,
+        "state": "FORGED_STATE",
+    })
+    forged_projection["selected_play"] = forged_play
+    forged_projection["projection_sha256"] = _projection_sha256(forged_projection)
+    observed = replace(
+        expected,
+        scorecard_provenance=forged_projection,
+        result_completed_utc="2026-08-17T11:59:00Z",
+    )
+
+    violations = compare_replay(expected, observed, now_utc=NOW)
+    assert any("scorecard_provenance deterministic projection mismatch" in item
+               for item in violations)
+    assert any("result_completed_utc mismatch" in item for item in violations)
+
+
+def test_sidecar_revalidation_rebuilds_provenance_and_bound_completion(
+    tmp_path: Path,
+) -> None:
+    fixture = _strict_replay_fixture(tmp_path)
+    genuine = attest_replay(
+        **_strict_attest_kwargs(fixture),
+        replay_runner=lambda *args, **kwargs: _strict_outcome(),
+    )
+    forged_projection = dict(genuine.scorecard_provenance)
+    forged_play = dict(forged_projection["selected_play"])
+    forged_play.update({
+        "resets": 99, "baseline_actions": [99, 99], "state": "FORGED_STATE",
+    })
+    forged_projection["selected_play"] = forged_play
+    forged_projection["projection_sha256"] = _projection_sha256(forged_projection)
+    forged = replace(
+        genuine, scorecard_provenance=forged_projection,
+        result_completed_utc="2026-08-17T11:59:00Z",
+    )
+    replay_path = Path(fixture["result_path"]).parent / "replay_attestation.json"
+    replay_path.write_text(json.dumps({
+        "schema_version": 1, "facts": [replay_facts_to_dict(forged)],
+    }), encoding="utf-8")
+
+    violations = revalidate_replay_sidecar(
+        replay_path=replay_path, result_path=fixture["result_path"],
+        benchmark_path=fixture["benchmark_path"], arm_root=tmp_path / "arm",
+        block_id="block-1", run_id="run-1", experimental_arm="control",
+        clone_map=(("k000", "ar25-0c556536"),),
+        environments_dir=fixture["environments_dir"], environment_seed=38101,
+        environment_manifest_sha256="e" * 64, toolkit_revision="rev-1",
+        replay_code_path=fixture["replay_code_path"], arcengine_version="test",
+        now_utc=NOW, replay_runner=lambda *args, **kwargs: _strict_outcome(),
+    )
+    assert any("scorecard_provenance deterministic projection mismatch" in item
+               for item in violations)
+    assert any("result_completed_utc mismatch" in item for item in violations)
+
+
+@pytest.mark.parametrize(
+    "bad", [10 ** 10000, -(10 ** 10000)], ids=("huge-positive", "huge-negative"),
+)
+def test_huge_numeric_scores_return_stable_violations_without_overflow(bad: int) -> None:
+    first = compare_replay(_facts(), replace(_facts(), fresh_score=bad), now_utc=NOW)
+    second = compare_replay(_facts(), replace(_facts(), fresh_score=bad), now_utc=NOW)
+    assert first == second
+    assert any("fresh_score" in item for item in first)
+
+
+def test_huge_nested_scorecard_integer_is_rejected_at_its_field_boundary() -> None:
+    closed = {
+        "score": 0.0,
+        "environments": [{
+            "id": "k000", "level_count": 1,
+            "runs": [{
+                "id": None, "score": 0.0, "levels_completed": 0,
+                "actions": 0, "resets": 10 ** 10000,
+                "state": "NOT_FINISHED", "level_actions": [0],
+                "level_baseline_actions": [1],
+            }],
+        }],
+    }
+    with pytest.raises(ValueError, match="closed scorecard resets is invalid"):
+        scorecard_outcome(
+            closed, clone_id="k000", source_id="ar25-0c556536",
+            environment_seed=1, replayed_utc="2026-08-17T12:00:00Z",
+            nonce="n",
+        )
+
+
+def test_noncanonical_nested_provenance_returns_violations_instead_of_type_error() -> None:
+    bad = dict(_facts().scorecard_provenance)
+    play = dict(bad["selected_play"])
+    play["state"] = object()
+    bad["selected_play"] = play
+
+    first = compare_replay(_facts(), replace(_facts(), scorecard_provenance=bad), now_utc=NOW)
+    second = compare_replay(_facts(), replace(_facts(), scorecard_provenance=bad), now_utc=NOW)
+    assert first == second
+    assert any("scorecard_provenance selected_play state is invalid" in item
+               for item in first)
+    assert any("scorecard_provenance projection is not canonical JSON" in item
+               for item in first)
+
+
+def test_huge_numeric_scorecard_state_is_a_stable_field_error() -> None:
+    closed = {
+        "score": 0.0,
+        "environments": [{
+            "id": "k000", "level_count": 1,
+            "runs": [{
+                "id": None, "score": 0.0, "levels_completed": 0,
+                "actions": 0, "resets": 0, "state": 10 ** 10000,
+                "level_actions": [0], "level_baseline_actions": [1],
+            }],
+        }],
+    }
+    with pytest.raises(ValueError, match="closed scorecard state is invalid"):
+        scorecard_outcome(
+            closed, clone_id="k000", source_id="ar25-0c556536",
+            environment_seed=1, replayed_utc="2026-08-17T12:00:00Z",
+            nonce="n",
+        )
+
+
+@pytest.mark.parametrize("action_id", [["ACTION2"], {"ACTION2": True}])
+def test_unhashable_non_string_action_ids_are_stable_validation_errors(
+    action_id: object,
+) -> None:
+    bad = {"history": [{"action": {"id": action_id, "data": {}}}]}
+    with pytest.raises(ValueError, match="action.id is invalid"):
+        canonical_action_history(bad)
