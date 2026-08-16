@@ -49,6 +49,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import importlib
 import importlib.util
 import io
 import json
@@ -143,7 +144,7 @@ def validate_cli_endpoint(url: str, expected: dict[str, str]) -> str:
 
 
 def _official_games() -> tuple[str, ...]:
-    if str(AB) not in sys.path:
+    if "patch_closure_config" not in sys.modules and str(AB) not in sys.path:
         sys.path.insert(0, str(AB))
     from patch_closure_config import OFFICIAL_GAMES
 
@@ -414,6 +415,124 @@ def materialize_verified_source_graph(root: Path, captured: dict[str, bytes]) ->
         target.write_bytes(content)
 
 
+_SNAPSHOT_PATH_LABELS = ("ab", "rig", "toolkit", "inference", "taaf")
+
+
+def _resolved_origin(value: object) -> Path | None:
+    """Resolve a real-looking import path; None/pseudo origins have no file."""
+    if value is None:
+        return None
+    try:
+        raw = os.fspath(value)
+    except TypeError:
+        return None
+    if isinstance(raw, bytes):
+        raw = os.fsdecode(raw)
+    if not raw or (raw.startswith("<") and raw.endswith(">")):
+        return None
+    return Path(raw).resolve(strict=False)
+
+
+def _is_beneath(path: Path, roots: tuple[Path, ...]) -> bool:
+    for root in roots:
+        try:
+            path.relative_to(root)
+        except ValueError:
+            continue
+        return True
+    return False
+
+
+def _module_package_paths(module: object) -> tuple[Path, ...]:
+    package_path = getattr(module, "__path__", None)
+    if package_path is None:
+        return ()
+    try:
+        values = tuple(package_path)
+    except TypeError:
+        return ()
+    return tuple(path for value in values if (path := _resolved_origin(value)) is not None)
+
+
+def evict_live_source_modules(live_roots: tuple[Path, ...]) -> None:
+    """Remove cached live modules, including packages and namespace packages.
+
+    File-backed modules are live when ``__file__`` resolves beneath a live
+    source root. Packages with no file origin are live when any ``__path__``
+    entry resolves beneath one. Unrelated modules and modules with neither a
+    file nor package-path origin are preserved. Descendants of an evicted live
+    package are removed too, and retained parents are detached from evicted
+    children so ``from parent import child`` cannot recover a stale object.
+    """
+    direct: set[str] = set()
+    live_packages: set[str] = set()
+    for name, module in tuple(sys.modules.items()):
+        if module is None:
+            continue
+        origin = _resolved_origin(getattr(module, "__file__", None))
+        package_paths = _module_package_paths(module)
+        if ((origin is not None and _is_beneath(origin, live_roots))
+                or any(_is_beneath(path, live_roots) for path in package_paths)):
+            direct.add(name)
+            if getattr(module, "__path__", None) is not None:
+                live_packages.add(name)
+
+    evicted = set(direct)
+    for name in tuple(sys.modules):
+        if any(name.startswith(package + ".") for package in live_packages):
+            evicted.add(name)
+
+    for name in sorted(evicted, key=lambda value: value.count("."), reverse=True):
+        module = sys.modules.get(name)
+        parent_name, separator, child_name = name.rpartition(".")
+        parent = sys.modules.get(parent_name) if separator else None
+        if parent is not None and getattr(parent, child_name, None) is module:
+            try:
+                delattr(parent, child_name)
+            except (AttributeError, TypeError):
+                pass
+        sys.modules.pop(name, None)
+
+
+def _snapshot_top_level_modules(snapshot_root: Path) -> frozenset[str]:
+    names: set[str] = set()
+    for label in _SNAPSHOT_PATH_LABELS:
+        root = snapshot_root / label
+        for child in root.iterdir():
+            if child.is_file() and child.suffix == ".py" and child.stem != "__init__":
+                if child.stem.isidentifier():
+                    names.add(child.stem)
+            elif child.is_dir() and child.name.isidentifier():
+                if any(path.is_file() for path in child.rglob("*.py")):
+                    names.add(child.name)
+    return frozenset(names)
+
+
+def verify_loaded_snapshot_modules(snapshot_root: Path) -> None:
+    """Fail closed if any loaded module owned by the source graph is unbound.
+
+    Normal packages/submodules need a file beneath the snapshot. A namespace
+    package (``__file__`` is None) is accepted only when it has at least one
+    path and every path is beneath the snapshot. Other None/non-file origins
+    are rejected for relevant names and ignored for unrelated modules.
+    """
+    root = snapshot_root.resolve(strict=True)
+    relevant = _snapshot_top_level_modules(root)
+    for name, module in tuple(sys.modules.items()):
+        if name.partition(".")[0] not in relevant:
+            continue
+        if module is None:
+            raise RuntimeError(f"module loaded outside verified snapshot: {name}")
+        origin = _resolved_origin(getattr(module, "__file__", None))
+        if origin is not None:
+            if not _is_beneath(origin, (root,)):
+                raise RuntimeError(f"module loaded outside verified snapshot: {name}")
+            continue
+        package_paths = _module_package_paths(module)
+        if not package_paths or not all(_is_beneath(path, (root,)) for path in package_paths):
+            raise RuntimeError(f"module loaded outside verified snapshot: {name}")
+
+
 def verify_imported_snapshot_origins(snapshot_root: Path, names: tuple[str, ...]) -> None:
     root = snapshot_root.resolve(strict=True)
     for name in names:
@@ -517,7 +636,8 @@ def result_dir(out_root: Path | str, arm: str, ts: str) -> Path:
 def arm_contract(arm: str) -> dict:
     """The frozen per-arm contract, resolved from the rig's own config modules
     (never re-declared here — the rig files are the source of truth)."""
-    if str(AB) not in sys.path:
+    required = {"patch_closure_config", "shipped_screen_config"}
+    if not required.issubset(sys.modules) and str(AB) not in sys.path:
         sys.path.insert(0, str(AB))
     from patch_closure_config import ARM_ENV, HYPOTHESIS
     from shipped_screen_config import (
@@ -579,12 +699,20 @@ def _install_env(
 
 
 def _install_paths(snapshot_root: Path) -> None:
-    live = {str(path) for path in verified_source_roots().values()}
-    sys.path[:] = [entry for entry in sys.path if entry not in live]
-    for label in ("ab", "rig", "toolkit", "inference", "taaf"):
+    live = tuple(path.resolve(strict=False) for path in verified_source_roots().values())
+    evict_live_source_modules(live)
+    retained = []
+    for entry in sys.path:
+        if entry and _resolved_origin(entry) in live:
+            continue
+        retained.append(entry)
+    sys.path[:] = retained
+    for label in _SNAPSHOT_PATH_LABELS:
         path = snapshot_root / label
         assert path.is_dir(), f"missing verified snapshot path {path}"
         sys.path.insert(0, str(path))
+    importlib.invalidate_caches()
+    verify_loaded_snapshot_modules(snapshot_root)
 
 
 # --- preflight --------------------------------------------------------------
@@ -638,6 +766,7 @@ def _preflight(base_url: str, token: str, deadline_s: float) -> None:
 
 def _setup_arm(arm: str, workdir: Path, execution_inputs: dict[str, bytes], snapshot_root: Path) -> dict:
     bound_ab, bound_rig = snapshot_root / "ab", snapshot_root / "rig"
+    verify_loaded_snapshot_modules(snapshot_root)
     module_from_verified_bytes(
         "patch_closure_config", bound_ab / "patch_closure_config.py",
         execution_inputs["patch_closure_config"])
@@ -649,6 +778,7 @@ def _setup_arm(arm: str, workdir: Path, execution_inputs: dict[str, bytes], snap
     bld._patches_bytes = lambda: execution_inputs["duck_patches"]
     dry = module_from_verified_bytes("dry_run", bound_ab / "dry_run.py", execution_inputs["dry_run"])
     load_duck_patches_like_the_kernel = dry.load_duck_patches_like_the_kernel
+    verify_loaded_snapshot_modules(snapshot_root)
 
     if arm == "shipped":
         # Clean-process anti-apply guard: the shipped arm must see virgin
@@ -656,13 +786,16 @@ def _setup_arm(arm: str, workdir: Path, execution_inputs: dict[str, bytes], snap
         assert "duck_patches" not in sys.modules, (
             "duck_patches already loaded — the shipped arm needs a fresh process")
         from inference.framework import solver as duck_solver
+        verify_loaded_snapshot_modules(snapshot_root)
         cls = duck_solver._HarnessGameSession
         for name in ("should_stop", "step_env", "_execute_action", "play"):
             markers = [a for a in vars(getattr(cls, name)) if a.endswith("_patched")]
             assert not markers, f"clean-process guard: {name} carries {markers}"
         print("[wave] anti-apply guard: patch layer verifiably ABSENT", flush=True)
     else:
+        verify_loaded_snapshot_modules(snapshot_root)
         dp = load_duck_patches_like_the_kernel()
+        verify_loaded_snapshot_modules(snapshot_root)
         results = dp.apply_all()
         expected_skips = ("patch9 hud-sandbox:", "patch6 tool_agent_analyze:")
         bad = [line for line in results
@@ -675,6 +808,7 @@ def _setup_arm(arm: str, workdir: Path, execution_inputs: dict[str, bytes], snap
         print("[wave] base arm: apply_all() OK (expected SKIPs verified)", flush=True)
 
     from inference.agent import python_tool_sandbox as ptx
+    verify_loaded_snapshot_modules(snapshot_root)
     sbx = ptx.run_sandboxed_python(
         code="print('sandbox-alive')", timeout_seconds=20,
         initial_state={"current_frame": [[0]], "valid_actions": [], "history": []},
@@ -684,10 +818,12 @@ def _setup_arm(arm: str, workdir: Path, execution_inputs: dict[str, bytes], snap
 
     behav_probe = module_from_verified_bytes(
         "behav_probe", bound_rig / "behav_probe.py", execution_inputs["behav_probe"])
+    verify_loaded_snapshot_modules(snapshot_root)
     assert behav_probe.install(), "behavioural probe failed to install"
 
     drv = module_from_verified_bytes(
         "pc_driver", bound_ab / "pc_driver.py", execution_inputs["driver"])
+    verify_loaded_snapshot_modules(snapshot_root)
     bld.BASE_NB = resolve_checkout_path(
         REPO, _git_common_dir(REPO), Path("submission/_duck_base/duck-base.ipynb"))
     source_hash, patch_hash = bld._source_hashes()
@@ -700,8 +836,11 @@ def _setup_arm(arm: str, workdir: Path, execution_inputs: dict[str, bytes], snap
         REPO, _git_common_dir(REPO), Path("scratchpad/taaf_scored_ref/benchmark_initial.pkl"))
     target_pickle = resolve_checkout_path(
         REPO, _git_common_dir(REPO), Path("scratchpad/taaf_scored_ref/deploy_target.pkl"))
+    verify_loaded_snapshot_modules(snapshot_root)
     bm = pickle.load(io.BytesIO(execution_inputs["harness_pickle"]))
+    verify_loaded_snapshot_modules(snapshot_root)
     target = pickle.load(io.BytesIO(execution_inputs["deploy_target_pickle"]))
+    verify_loaded_snapshot_modules(snapshot_root)
     artifacts_dir = isolate_solver_artifacts(bm.solver, workdir)
     target.actual_run_as_submission = False   # kernel cell 10 with
     target.is_competition_rerun = False       # TRUE_SUBMISSION=False
@@ -717,6 +856,7 @@ def _setup_arm(arm: str, workdir: Path, execution_inputs: dict[str, bytes], snap
             "build_shipped_screen", bound_ab / "build_shipped_screen.py",
             execution_inputs["build_shipped_screen"])
         SHIPPED_PRELUDE = shipped.SHIPPED_PRELUDE
+        verify_loaded_snapshot_modules(snapshot_root)
         exec(compile(SHIPPED_PRELUDE, "<shipped-prelude>", "exec"), drv.__dict__)  # noqa: S102
 
     return {"drv": drv, "behav_probe": behav_probe, "bm": bm, "target": target,
@@ -817,14 +957,17 @@ def main(argv: list[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     snapshot_root = out_dir / ".verified_source_snapshot"
     materialize_verified_source_graph(snapshot_root, source_graph)
+    _install_paths(snapshot_root)
 
+    bound_ab = snapshot_root / "ab"
     module_from_verified_bytes(
-        "patch_closure_config", AB / "patch_closure_config.py",
+        "patch_closure_config", bound_ab / "patch_closure_config.py",
         execution_inputs["patch_closure_config"])
     module_from_verified_bytes(
-        "shipped_screen_config", AB / "shipped_screen_config.py",
+        "shipped_screen_config", bound_ab / "shipped_screen_config.py",
         execution_inputs["shipped_screen_config"])
-    contract = arm_contract(args.arm)          # also puts AB on sys.path
+    verify_loaded_snapshot_modules(snapshot_root)
+    contract = arm_contract(args.arm)
     overrides = {}
     if args.analyzer_temperature is not None:
         overrides["LOCAL_ANALYZER_TEMPERATURE"] = str(args.analyzer_temperature)
@@ -837,8 +980,8 @@ def main(argv: list[str] | None = None) -> int:
         focus_games = parse_focus_games(args.games) if args.games.strip() else ()
     except ValueError as exc:
         parser.error(str(exc))
+    verify_loaded_snapshot_modules(snapshot_root)
     _install_env(args.arm, base_url, token, out_dir, overrides)
-    _install_paths(snapshot_root)
     environment_root = Path(os.environ["ARC_ENVIRONMENTS_DIR"])
     revision = toolkit_revision()
     provenance["actual_hashes"] = {

@@ -4,9 +4,11 @@ import base64
 import asyncio
 import hashlib
 import io
+import importlib
 import importlib.util
 import json
 import math
+import pickle
 from pathlib import Path
 import subprocess
 import sys
@@ -912,6 +914,136 @@ def test_transitive_import_uses_verified_snapshot_after_live_mutate_restore(
     helper.write_text("VALUE = 'verified'\n", encoding="utf-8")
     assert pkg.VALUE == "verified"
     assert Path(pkg.__file__).is_relative_to(snapshot)
+
+
+def _snapshot_layout(tmp_path: Path) -> Path:
+    snapshot = tmp_path / "snapshot"
+    for label in ("ab", "rig", "toolkit", "inference", "taaf"):
+        (snapshot / label).mkdir(parents=True)
+    return snapshot
+
+
+def test_install_paths_removes_relative_dot_and_symlink_live_root_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live = tmp_path / "live"
+    live.mkdir()
+    alias = tmp_path / "live-alias"
+    alias.symlink_to(live, target_is_directory=True)
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    snapshot = _snapshot_layout(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(run_wave, "verified_source_roots", lambda: {"live": live})
+    monkeypatch.setattr(
+        sys, "path", ["", "live", "./live", str(alias), str(unrelated)]
+    )
+
+    run_wave._install_paths(snapshot)
+
+    assert "" in sys.path
+    assert str(unrelated) in sys.path
+    assert all(
+        not entry or Path(entry).resolve(strict=False) != live.resolve(strict=False)
+        for entry in sys.path
+    )
+
+
+def test_install_paths_evicts_preloaded_live_package_and_submodule_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live = tmp_path / "live"
+    package = live / "fidelity_live_package"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("from . import child\n", encoding="utf-8")
+    (package / "child.py").write_text("VALUE = 'live'\n", encoding="utf-8")
+    live_namespace = live / "fidelity_live_namespace"
+    live_namespace.mkdir()
+    snapshot = _snapshot_layout(tmp_path)
+    unrelated_file = tmp_path / "unrelated.py"
+    unrelated_file.write_text("VALUE = 'keep'\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend("live")
+    imported = importlib.import_module("fidelity_live_package.child")
+    imported_package = sys.modules["fidelity_live_package"]
+    unrelated = types.ModuleType("fidelity_unrelated_module")
+    unrelated.__file__ = str(unrelated_file)
+    no_origin = types.ModuleType("fidelity_no_origin_module")
+    namespace = types.ModuleType("fidelity_live_namespace")
+    namespace.__file__ = None
+    namespace.__path__ = [str(live_namespace)]
+    monkeypatch.setitem(sys.modules, unrelated.__name__, unrelated)
+    monkeypatch.setitem(sys.modules, no_origin.__name__, no_origin)
+    monkeypatch.setitem(sys.modules, namespace.__name__, namespace)
+    monkeypatch.setattr(run_wave, "verified_source_roots", lambda: {"live": live})
+
+    run_wave._install_paths(snapshot)
+
+    assert imported.VALUE == "live"
+    assert not hasattr(imported_package, "child")
+    assert "fidelity_live_package" not in sys.modules
+    assert "fidelity_live_package.child" not in sys.modules
+    assert "fidelity_live_namespace" not in sys.modules
+    assert sys.modules[unrelated.__name__] is unrelated
+    assert sys.modules[no_origin.__name__] is no_origin
+
+
+def test_preloaded_live_pickle_global_resolves_to_snapshot_behavior(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live = tmp_path / "live"
+    live_package = live / "fidelity_pickle_package"
+    live_package.mkdir(parents=True)
+    (live_package / "__init__.py").write_text("", encoding="utf-8")
+    (live_package / "payload.py").write_text(
+        "class Payload:\n"
+        "    def behavior(self):\n"
+        "        return 'live'\n",
+        encoding="utf-8",
+    )
+    snapshot = _snapshot_layout(tmp_path)
+    snapshot_package = snapshot / "inference" / "fidelity_pickle_package"
+    snapshot_package.mkdir()
+    (snapshot_package / "__init__.py").write_text("", encoding="utf-8")
+    (snapshot_package / "payload.py").write_text(
+        "class Payload:\n"
+        "    def behavior(self):\n"
+        "        return 'snapshot'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend("live")
+    payload_module = importlib.import_module("fidelity_pickle_package.payload")
+    serialized = pickle.dumps(payload_module.Payload())
+    monkeypatch.setattr(run_wave, "verified_source_roots", lambda: {"live": live})
+
+    run_wave._install_paths(snapshot)
+    restored = pickle.loads(serialized)
+
+    assert restored.behavior() == "snapshot"
+    assert Path(sys.modules[restored.__class__.__module__].__file__).is_relative_to(snapshot)
+
+
+def test_install_paths_rejects_relevant_preloaded_module_outside_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live = tmp_path / "live"
+    live.mkdir()
+    snapshot = _snapshot_layout(tmp_path)
+    snapshot_inference = snapshot / "inference" / "inference"
+    snapshot_inference.mkdir()
+    (snapshot_inference / "__init__.py").write_text("", encoding="utf-8")
+    outside = tmp_path / "outside" / "inference" / "__init__.py"
+    outside.parent.mkdir(parents=True)
+    outside.write_text("", encoding="utf-8")
+    rogue = types.ModuleType("inference")
+    rogue.__file__ = str(outside)
+    rogue.__path__ = [str(outside.parent)]
+    monkeypatch.setitem(sys.modules, "inference", rogue)
+    monkeypatch.setattr(run_wave, "verified_source_roots", lambda: {"live": live})
+
+    with pytest.raises(RuntimeError, match="outside verified snapshot"):
+        run_wave._install_paths(snapshot)
 
 
 def test_runner_rejects_endpoint_drift_before_creating_output_or_installing_env(

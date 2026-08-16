@@ -174,3 +174,56 @@ above.
   origin.
 
 Fresh focused verification: `113 passed in 1.20s`.
+
+## Fix round 4 — canonical import isolation and pre-pickle origin checks
+
+- `_install_paths` now resolves every nonempty `sys.path` entry before comparing
+  it with resolved live roots, so relative, dot-component, and symlink aliases
+  are all removed. The empty current-directory entry and unrelated paths remain
+  unchanged.
+- Before snapshot imports, cached file-backed live modules are evicted by
+  resolved `__file__` origin. Live regular packages, their loaded descendants,
+  and namespace packages whose `__path__` points beneath a live root are
+  removed; retained parents are detached from evicted children. Unrelated
+  project, stdlib/site-package, and originless non-package modules are
+  preserved.
+- The installed snapshot defines its owned top-level module names. Any loaded
+  owned module must have a file beneath the snapshot; namespace packages are
+  accepted only when every nonempty package path is beneath it. Owned modules
+  with None, pseudo, or outside origins fail closed.
+- Snapshot paths are installed before verified config imports. Origin checks
+  now run before harness behavior calls, before each scored pickle load, after
+  each load, and before the shipped prelude. The prior post-setup explicit
+  origin list remains as an additional assertion.
+
+RED command and result:
+
+```text
+/Users/ahmed/Documents/ArcAGI3/.venv/bin/python -m pytest -q --import-mode=importlib \
+  offkaggle/test_qwen38_screen.py \
+  -k 'install_paths_removes_relative or install_paths_evicts_preloaded or preloaded_live_pickle_global or install_paths_rejects_relevant'
+4 failed, 69 deselected in 0.13s
+```
+
+The failures independently showed retained relative/dot/symlink aliases,
+retained live package/submodule cache entries, a pickle global executing the
+live (`"live"`) implementation instead of the snapshot (`"snapshot"`), and no
+fail-closed rejection for a relevant preloaded outside module.
+
+GREEN commands and results:
+
+```text
+/Users/ahmed/Documents/ArcAGI3/.venv/bin/python -m pytest -q --import-mode=importlib \
+  offkaggle/test_qwen38_screen.py \
+  -k 'install_paths_removes_relative or install_paths_evicts_preloaded or preloaded_live_pickle_global or install_paths_rejects_relevant'
+4 passed, 69 deselected in 0.17s
+
+/Users/ahmed/Documents/ArcAGI3/.venv/bin/python -m pytest -q --import-mode=importlib \
+  offkaggle/test_qwen38_result_contract.py offkaggle/test_qwen38_screen.py
+117 passed in 1.51s
+```
+
+The prescribed three-file run reported `121 passed, 8 failed`. The same eight
+pre-existing banked-wave rescoring cases fail with `ZeroDivisionError` because
+the worktree lacks the rescoring environment path, matching the earlier report;
+no scoring code or fixture was changed in this round.
