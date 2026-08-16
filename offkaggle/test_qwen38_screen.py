@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import io
 import importlib.util
 import json
 import math
@@ -9,6 +12,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
 _RUN_WAVE_PATH = Path(__file__).with_name("run_wave.py")
 _SPEC = importlib.util.spec_from_file_location("qwen38_test_run_wave", _RUN_WAVE_PATH)
@@ -181,6 +185,489 @@ def test_wave_benchmark_preserves_isolated_solver_job_dir(tmp_path: Path) -> Non
     assert wave.solver is solver
 
 
+def test_environment_manifest_hash_binds_full_ids_bytes_and_toolkit_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "environment_files"
+    game = root / "ar25" / "0c556536"
+    game.mkdir(parents=True)
+    metadata = game / "metadata.json"
+    implementation = game / "ar25.py"
+    metadata.write_text(
+        json.dumps({"game_id": "ar25-0c556536", "baseline_actions": [3, 4]}),
+        encoding="utf-8",
+    )
+    implementation.write_text("VALUE = 1\n", encoding="utf-8")
+    monkeypatch.setattr(run_wave, "toolkit_revision", lambda: "toolkit-a")
+
+    original = run_wave.environment_manifest_sha256(root)
+    implementation.write_text("VALUE = 2\n", encoding="utf-8")
+    bytes_changed = run_wave.environment_manifest_sha256(root)
+    monkeypatch.setattr(run_wave, "toolkit_revision", lambda: "toolkit-b")
+    revision_changed = run_wave.environment_manifest_sha256(root)
+
+    assert len(original) == 64
+    assert len({original, bytes_changed, revision_changed}) == 3
+
+
+def test_effective_config_reads_imported_runtime_constants() -> None:
+    driver = load_pc_driver_module()
+    effective_module = SimpleNamespace(
+        _LOCAL_ANALYZER_TEMPERATURE=0.73,
+        _LOCAL_ANALYZER_TOP_P=0.91,
+        _LOCAL_ANALYZER_TOP_K=17,
+        _LOCAL_ANALYZER_SEED=38101,
+        _LOCAL_ANALYZER_CONTEXT_WINDOW=32768,
+        _LOCAL_ANALYZER_MAX_OUTPUT=0,
+        _LOCAL_ANALYZER_TOOL_STEPS=0,
+        _LOCAL_ANALYZER_TOOL_TIMEOUT=30,
+        _LOCAL_ANALYZER_TOOL_OUTPUT_TOKENS=1024,
+        _LOCAL_ANALYZER_YIELD_SECONDS=60.0,
+        _LOCAL_ANALYZER_ENABLE_THINKING=True,
+        _LOCAL_ANALYZER_TIMEOUT=0.0,
+    )
+    solver = SimpleNamespace(
+        analyzer_model=SimpleNamespace(model_id="effective-model"),
+        analyzer_timeout=900,
+        max_runtime_s_per_game=3600,
+        max_actions_per_game=None,
+        concurrency=7,
+    )
+
+    observed = driver._pc_effective_config(effective_module, solver, upscale=8)
+
+    assert observed == {
+        "temperature": 0.73,
+        "top_p": 0.91,
+        "top_k": 17,
+        "seed": 38101,
+        "context_window": 32768,
+        "max_output_tokens": None,
+        "stop_tokens": [],
+        "thinking": True,
+        "multimodal_upscale": 8,
+        "tool_steps": None,
+        "tool_timeout_s": 30,
+        "tool_output_tokens": 1024,
+        "yield_seconds": 60.0,
+        "request_timeout_s": 900.0,
+        "retry_policy": "context_overflow_single_retry",
+        "cancellation_policy": "benchmark_no_soft_end_time",
+        "per_game_s": 3600.0,
+        "max_actions_per_game": None,
+        "concurrency": 7,
+        "model": "effective-model",
+        "quantization": "unknown_not_exposed_by_models",
+        "dtype": "unknown_not_exposed_by_models",
+        "tokenizer_sha256": "unknown_remote_runtime_not_exposed",
+        "processor_sha256": "unknown_remote_runtime_not_exposed",
+        "tool_parser": "unknown_remote_runtime_not_exposed",
+        "reasoning_parser": "unknown_remote_runtime_not_exposed",
+        "chat_template_sha256": "unknown_remote_runtime_not_exposed",
+        "vllm_version": "unknown_remote_runtime_not_exposed",
+        "runtime_versions_status": "ineligible_unknown_remote_runtime",
+        "launch_flags": "unknown_remote_runtime_not_exposed",
+        "scorecard_cleanup_mode": "local_server_does_not_start_cleanup_loop",
+    }
+
+
+def test_request_sample_is_actual_sanitized_and_accounts_for_image_and_tokens() -> None:
+    driver = load_pc_driver_module()
+    image = Image.new("RGB", (12, 8), (255, 0, 0))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    image_url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    payload = {
+        "model": "effective-model",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "secret prompt text"},
+                {"type": "image_url", "image_url": {"url": image_url}},
+            ],
+        }],
+        "stream": False,
+        "temperature": 0.73,
+        "top_p": 0.91,
+        "top_k": 17,
+        "seed": 38101,
+        "chat_template_kwargs": {"enable_thinking": True},
+        "tools": [{"type": "function", "function": {"name": "python"}}],
+        "tool_choice": "required",
+    }
+
+    sample = driver._pc_sanitize_request_sample(
+        "https://user:password@secret.example/v1/chat/completions?token=bad",
+        {"Authorization": "Bearer super-secret", "Content-Type": "application/json"},
+        payload,
+        {"prompt_tokens": 123, "completion_tokens": 45, "total_tokens": 168},
+    )
+
+    assert sample["payload"] == {
+        "model": "effective-model",
+        "stream": False,
+        "temperature": 0.73,
+        "top_p": 0.91,
+        "top_k": 17,
+        "seed": 38101,
+        "max_tokens": None,
+        "thinking": True,
+        "tool_choice": "required",
+        "message_roles": ["user"],
+        "tool_names": ["python"],
+    }
+    assert sample["endpoint"] == {
+        "scheme": "https",
+        "path": "/v1/chat/completions",
+        "authority_sha256": "71128b90cf647493d2398f8c2bdd34bcc15d548b6f2c18a00fba4dd7f258b2a2",
+    }
+    assert sample["authorization_present"] is True
+    assert sample["header_names"] == ["Content-Type"]
+    assert sample["images"] == [{"width": 12, "height": 8, "png_bytes": len(buffer.getvalue())}]
+    assert sample["tokens"] == {
+        "input": 123,
+        "visual": None,
+        "output": 45,
+        "total": 168,
+        "visual_status": "unknown_not_reported_by_endpoint",
+    }
+    serialized = json.dumps(sample)
+    assert "super-secret" not in serialized
+    assert "password" not in serialized
+    assert "secret prompt text" not in serialized
+    assert image_url not in serialized
+
+
+@pytest.mark.parametrize("replacement", ["none", "outside", "symlink", "shared"])
+def test_wave_benchmark_rejects_r3_inner_solver_path_replacement(
+    tmp_path: Path, replacement: str
+) -> None:
+    driver = load_pc_driver_module()
+    arm_root = tmp_path / "block" / "control"
+    isolated = arm_root / "taaf_harness_artifacts"
+    isolated.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    shared = tmp_path / "block" / "candidate" / "taaf_harness_artifacts"
+    shared.mkdir(parents=True)
+    alias = arm_root / "alias"
+    alias.symlink_to(outside, target_is_directory=True)
+    values = {"none": None, "outside": outside, "symlink": alias, "shared": shared}
+
+    class ReplacingBenchmark:
+        def __init__(self, **kwargs):
+            self.job_dir = kwargs["job_dir"]
+            self.solver = SimpleNamespace(job_dir=values[replacement])
+
+    benchmark_module = SimpleNamespace(Benchmark=ReplacingBenchmark)
+    outer = SimpleNamespace(solver=SimpleNamespace(job_dir=isolated))
+
+    with pytest.raises(RuntimeError, match="effective wave solver"):
+        driver._pc_make_wave_benchmark(
+            benchmark_module, outer, [], "shipped"
+        )
+
+
+def test_session_artifact_attestation_records_paths_and_unique_reread_nonces(
+    tmp_path: Path
+) -> None:
+    driver = load_pc_driver_module()
+    arm_root = tmp_path / "block" / "control"
+    artifacts = arm_root / "taaf_harness_artifacts" / "artifacts"
+    transcripts = arm_root / "taaf_harness_artifacts" / "transcripts"
+    artifacts.mkdir(parents=True)
+    transcripts.mkdir(parents=True)
+    sessions = []
+    for index in range(2):
+        state_path = artifacts / f"k{index:03d}_tool_runtime_state.json"
+        viewer_path = artifacts / f"k{index:03d}_viewer_data.json"
+        transcript_path = transcripts / f"k{index:03d}.txt"
+        state_path.write_text("{}", encoding="utf-8")
+        viewer_path.write_text("{}", encoding="utf-8")
+        transcript_path.write_text("", encoding="utf-8")
+        sessions.append(SimpleNamespace(
+            state_path=state_path,
+            viewer_data_path=viewer_path,
+            transcript_path=transcript_path,
+            solver=SimpleNamespace(job_dir=arm_root / "taaf_harness_artifacts"),
+        ))
+
+    attestations = driver._pc_attest_sessions(
+        sessions,
+        arm_root,
+        lambda state_path: state_path.parent / f"{state_path.stem}_requests.jsonl",
+    )
+
+    assert len(attestations) == 2
+    assert len({item["nonce"] for item in attestations}) == 2
+    for item in attestations:
+        assert item["nonce_reread"] is True
+        assert Path(item["nonce_path"]).read_text(encoding="ascii") == item["nonce"]
+        assert Path(item["runtime_state_path"]).is_relative_to(arm_root)
+        assert Path(item["transcript_path"]).is_relative_to(arm_root)
+        assert Path(item["viewer_path"]).is_relative_to(arm_root)
+        assert Path(item["request_log_path"]).is_relative_to(arm_root)
+
+
+def test_session_artifact_attestation_rejects_played_solver_escape(tmp_path: Path) -> None:
+    driver = load_pc_driver_module()
+    arm_root = tmp_path / "block" / "control"
+    artifacts = arm_root / "taaf_harness_artifacts" / "artifacts"
+    artifacts.mkdir(parents=True)
+    state_path = artifacts / "k000_tool_runtime_state.json"
+    state_path.write_text("{}", encoding="utf-8")
+    session = SimpleNamespace(
+        state_path=state_path,
+        viewer_data_path=artifacts / "k000_viewer_data.json",
+        transcript_path=arm_root / "taaf_harness_artifacts/transcripts/k000.txt",
+        solver=SimpleNamespace(job_dir=tmp_path / "shared-artifacts"),
+    )
+
+    with pytest.raises(RuntimeError, match="played solver"):
+        driver._pc_attest_sessions(
+            [session], arm_root, lambda state: state.parent / "requests.jsonl"
+        )
+
+
+def test_registered_identity_config_pins_request_runtime_and_serving_controls() -> None:
+    assert run_wave.registered_identity_config(
+        temperature=0.6, seed=38101, upscale=4, per_game_s=3600, concurrency=7
+    ) == {
+        "model": "Qwen/Qwen3.8-27B-FP8",
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "seed": 38101,
+        "context_window": 32768,
+        "max_output_tokens": None,
+        "stop_tokens": [],
+        "thinking": True,
+        "multimodal_upscale": 4,
+        "tool_steps": None,
+        "tool_timeout_s": 30,
+        "tool_output_tokens": 1024,
+        "yield_seconds": 60.0,
+        "request_timeout_s": 900.0,
+        "retry_policy": "context_overflow_single_retry",
+        "cancellation_policy": "benchmark_no_soft_end_time",
+        "per_game_s": 3600.0,
+        "max_actions_per_game": None,
+        "concurrency": 7,
+        "quantization": "unknown_not_exposed_by_models",
+        "dtype": "unknown_not_exposed_by_models",
+        "tokenizer_sha256": "unknown_remote_runtime_not_exposed",
+        "processor_sha256": "unknown_remote_runtime_not_exposed",
+        "tool_parser": "unknown_remote_runtime_not_exposed",
+        "reasoning_parser": "unknown_remote_runtime_not_exposed",
+        "chat_template_sha256": "unknown_remote_runtime_not_exposed",
+        "vllm_version": "unknown_remote_runtime_not_exposed",
+        "runtime_versions_status": "ineligible_unknown_remote_runtime",
+        "launch_flags": "unknown_remote_runtime_not_exposed",
+        "scorecard_cleanup_mode": "local_server_does_not_start_cleanup_loop",
+    }
+
+
+def test_identity_code_hashes_bind_content_not_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {}
+    for name in (
+        "source", "evaluator", "driver", "notebook", "bundle", "harness_pickle",
+        "replay_code", "runner", "serving", "tool_agent", "request_builder",
+        "vision_encoder",
+    ):
+        path = tmp_path / name
+        path.write_text(f"{name}-one\n", encoding="utf-8")
+        files[name] = path
+    monkeypatch.setattr(run_wave, "identity_code_paths", lambda runner: files)
+
+    original = run_wave.identity_code_hashes(files["runner"])
+    files["request_builder"].write_text("request-builder-two\n", encoding="utf-8")
+    changed = run_wave.identity_code_hashes(files["runner"])
+
+    assert set(original) == set(files)
+    assert all(len(value) == 64 for value in original.values())
+    assert original["request_builder"] != changed["request_builder"]
+    assert all("/" not in value for value in original.values())
+
+
+def test_screen_commands_pass_external_manifest_and_experimental_arm(tmp_path: Path) -> None:
+    screen = load_screen_module()
+    specs = screen.build_screen_commands(
+        python=Path("python3"),
+        runner=Path("offkaggle/run_wave.py"),
+        base_url="https://example--q38.modal.run/v1",
+        output_root=tmp_path,
+        seed=38101,
+    )
+
+    for spec in specs:
+        manifest_index = spec.argv.index("--contract-manifest")
+        arm_index = spec.argv.index("--experimental-arm")
+        assert spec.argv[manifest_index + 1] == str(tmp_path / "screen_manifest.json")
+        assert spec.argv[arm_index + 1] == spec.name
+
+
+def test_screen_rejects_secret_bearing_endpoint_before_manifest(tmp_path: Path) -> None:
+    screen = load_screen_module()
+
+    with pytest.raises(ValueError, match="credentials"):
+        screen.build_screen_commands(
+            python=Path("python3"),
+            runner=Path("offkaggle/run_wave.py"),
+            base_url="https://user:password@example.invalid/v1",
+            output_root=tmp_path,
+            seed=38101,
+        )
+
+
+def test_block_expectation_pins_full_environment_and_code_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    screen = load_screen_module()
+    specs = screen.build_screen_commands(
+        python=Path("python3"),
+        runner=Path("offkaggle/run_wave.py"),
+        base_url="https://example--q38.modal.run/v1",
+        output_root=tmp_path,
+        seed=38101,
+    )
+    full_ids = (
+        "ar25-0c556536", "cd82-fb555c5d", "sc25-635fd71a", "vc33-5430563c",
+        "ft09-0d8bbf25", "dc22-fdcac232", "tr87-cd924810",
+    )
+    code_hashes = {
+        name: str(index) * 64
+        for index, name in enumerate(
+            ("source", "evaluator", "driver", "notebook", "bundle", "harness_pickle",
+             "replay_code", "runner", "serving", "tool_agent", "request_builder",
+             "vision_encoder", "toolkit_checkout"),
+            start=1,
+        )
+    }
+    monkeypatch.setattr(screen, "screen_environment_identity", lambda: {
+        "full_game_ids": full_ids,
+        "environment_manifest_sha256": "e" * 64,
+        "toolkit_revision": "f12822c4d550121c35a275008d964afbbed47d2f",
+    })
+    monkeypatch.setattr(screen, "identity_code_hashes", lambda runner: code_hashes)
+
+    expectation = screen.build_block_expectation(
+        specs, block_id="block-effective", created_utc="2026-08-16T12:00:00Z"
+    )
+    control = expectation.arms[0]
+
+    assert control.source_ids == full_ids
+    assert control.clone_map == tuple(
+        (f"k{index:03d}", source_id) for index, source_id in enumerate(full_ids)
+    )
+    assert control.geometry == {"clones": 7, "concurrency": 7, "per_game_s": 3600}
+    assert control.config == run_wave.registered_identity_config(
+        temperature=0.6, seed=38101, upscale=4, per_game_s=3600, concurrency=7
+    )
+    assert control.mandatory_hashes == {
+        **code_hashes,
+        "environment_manifest_sha256": "e" * 64,
+        "toolkit_revision_sha256": "fb37dfdea599ffa285cb11f485bffb946a081e0c153e1e729ca317e851c1fe1d",
+    }
+
+
+def test_runner_loads_ids_and_contract_hash_from_external_manifest(tmp_path: Path) -> None:
+    screen = load_screen_module()
+    arm_root = tmp_path / "block" / "control"
+    arm_root.mkdir(parents=True)
+    arm = screen.ArmExpectation(
+        experimental_arm="control",
+        runner_arm="shipped",
+        block_id="block-effective",
+        run_id="run-control-unique",
+        source_ids=("ar25-0c556536",),
+        clone_map=(("k000", "ar25-0c556536"),),
+        geometry={"clones": 1, "concurrency": 1, "per_game_s": 60},
+        model=screen.QWEN38_MODEL,
+        config={"seed": 38101},
+        mandatory_hashes={"driver": "d" * 64},
+        arm_root=arm_root,
+        result_root=arm_root,
+        endpoint="https://example.invalid/v1",
+        endpoint_policy="shared_allowed",
+        run_start_utc="2026-08-16T12:00:00Z",
+        run_end_utc="2026-08-16T13:00:00Z",
+    )
+    block = screen.BlockExpectation(
+        block_id="block-effective",
+        purpose="queue_stress",
+        created_utc="2026-08-16T11:59:00Z",
+        block_root=tmp_path / "block",
+        arm_roots={"control": arm_root},
+        arms=(arm,),
+    )
+    manifest = tmp_path / "block/screen_manifest.json"
+    manifest.write_text(
+        json.dumps({"contract": screen.expectation_to_dict(block)}), encoding="utf-8"
+    )
+
+    observed = run_wave.load_arm_provenance(manifest, "control")
+
+    assert observed == {
+        "schema_version": 2,
+        "block_id": "block-effective",
+        "run_id": "run-control-unique",
+        "experimental_arm": "control",
+        "runner_arm": "shipped",
+        "contract_sha256": screen.canonical_contract_sha256(arm),
+        "arm_root": str(arm_root),
+        "source_ids": ["ar25-0c556536"],
+        "clone_map": [["k000", "ar25-0c556536"]],
+        "expected_model": screen.QWEN38_MODEL,
+        "expected_config": {"seed": 38101},
+        "expected_hashes": {"driver": "d" * 64},
+    }
+
+
+def test_request_recorder_observes_real_post_without_serializing_secrets() -> None:
+    driver = load_pc_driver_module()
+    calls = []
+
+    class Response:
+        def json(self):
+            return {"usage": {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}}
+
+    def real_post(url, **kwargs):
+        calls.append((url, kwargs))
+        return Response()
+
+    effective_module = SimpleNamespace(requests=SimpleNamespace(post=real_post))
+    sink = {"sample": None}
+    driver._pc_install_request_recorder(effective_module, sink)
+
+    response = effective_module.requests.post(
+        "https://user:password@secret.example/v1/chat/completions?token=nope",
+        headers={"Authorization": "Bearer hidden", "Content-Type": "application/json"},
+        json={
+            "model": "effective-model",
+            "messages": [{"role": "user", "content": "private prompt"}],
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "seed": 38101,
+            "stream": False,
+            "chat_template_kwargs": {"enable_thinking": True},
+        },
+        timeout=900,
+    )
+
+    assert isinstance(response, Response)
+    assert len(calls) == 1
+    assert sink["sample"]["payload"]["seed"] == 38101
+    assert sink["sample"]["tokens"]["input"] == 9
+    serialized = json.dumps(sink)
+    assert "hidden" not in serialized
+    assert "password" not in serialized
+    assert "private prompt" not in serialized
+    assert "token=nope" not in serialized
+
+
 def test_qwen38_web_function_timeout_covers_long_analyzer_calls() -> None:
     serve = load_qwen38_serve_module()
     source = Path(serve.__file__).read_text(encoding="utf-8")
@@ -343,8 +830,17 @@ def _contracted_block(screen, tmp_path: Path):
             clone_map=((f"{name}-0", "full/ar25.json"), (f"{name}-1", "full/cd82.json")),
             geometry={"clones": 2, "concurrency": 2, "per_game_s": 3600},
             model=screen.QWEN38_MODEL,
-            config={"temperature": 0.6, "upscale": 4},
-            mandatory_hashes={"driver": "a" * 64},
+            config={
+                "model": screen.QWEN38_MODEL,
+                "temperature": 0.6,
+                "multimodal_upscale": 4,
+                "scorecard_cleanup_mode": "local_server_does_not_start_cleanup_loop",
+            },
+            mandatory_hashes={
+                "driver": "a" * 64,
+                "environment_manifest_sha256": "b" * 64,
+                "toolkit_revision_sha256": hashlib.sha256(b"toolkit-rev").hexdigest(),
+            },
             arm_root=arm_root,
             result_root=arm_root,
             endpoint=f"https://{name}.example/v1",
@@ -362,6 +858,23 @@ def _contracted_block(screen, tmp_path: Path):
         arms=tuple(arms),
     )
     for index, arm in enumerate(arms):
+        nonce_paths = []
+        sessions = []
+        for session_index in range(2):
+            nonce_path = arm.arm_root / f"session-{session_index}.run-nonce"
+            nonce = f"nonce-{arm.experimental_arm}-{session_index}"
+            nonce_path.write_text(nonce, encoding="ascii")
+            nonce_paths.append(nonce_path)
+            sessions.append({
+                "played_solver_root": str(arm.arm_root / "artifacts"),
+                "runtime_state_path": str(arm.arm_root / f"artifacts/state-{session_index}.json"),
+                "transcript_path": str(arm.arm_root / f"transcripts/{session_index}.txt"),
+                "viewer_path": str(arm.arm_root / f"artifacts/viewer-{session_index}.json"),
+                "request_log_path": str(arm.arm_root / f"requests-{session_index}.jsonl"),
+                "nonce_path": str(nonce_path),
+                "nonce": nonce,
+                "nonce_reread": True,
+            })
         rows = [
             {
                 "clone_id": clone_id,
@@ -388,10 +901,42 @@ def _contracted_block(screen, tmp_path: Path):
             "contract_sha256": screen.canonical_contract_sha256(arm),
             "started_utc": f"2026-08-16T{12 + index:02d}:00:01Z",
             "ended_utc": f"2026-08-16T{12 + index:02d}:00:03Z",
+            "started_monotonic_s": 100.0,
+            "ended_monotonic_s": 102.0,
             "stage": "done",
             "error": None,
             "geometry": dict(arm.geometry),
-            "identity": {"model": arm.model, "config": dict(arm.config)},
+            "identity": {
+                "model": arm.model,
+                "config": dict(arm.config),
+                "serving": {"served_ids": [arm.model], "expected_id": arm.model,
+                            "ok": True},
+                "request_sample": {
+                    "payload": {"model": arm.model, "temperature": 0.6},
+                    "images": [{"width": 12, "height": 8, "png_bytes": 71}],
+                    "tokens": {"input": 10, "output": 2, "total": 12},
+                    "header_names": ["Content-Type"],
+                },
+                "runtime": {
+                    "scorecard_cleanup_mode": "local_server_does_not_start_cleanup_loop",
+                    "post_construction": {
+                        "outer_solver_root": str(arm.arm_root / "artifacts"),
+                        "wave_benchmark_root": str(arm.arm_root / "artifacts"),
+                        "wave_solver_root": str(arm.arm_root / "artifacts"),
+                    },
+                    "post_run": {
+                        "wave_benchmark_root": str(arm.arm_root / "artifacts"),
+                        "wave_solver_root": str(arm.arm_root / "artifacts"),
+                        "sessions": sessions,
+                    },
+                },
+                "code": dict(arm.mandatory_hashes),
+                "environment": {
+                    "manifest_sha256": arm.mandatory_hashes["environment_manifest_sha256"],
+                    "toolkit_revision": "toolkit-rev",
+                    "full_game_ids": list(arm.source_ids),
+                },
+            },
             "hashes": dict(arm.mandatory_hashes),
             "rows": rows,
             "rows_by_source": {

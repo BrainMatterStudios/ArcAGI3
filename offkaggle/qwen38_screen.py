@@ -19,6 +19,7 @@ import sys
 import time
 from typing import Any
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -49,6 +50,27 @@ except ModuleNotFoundError:  # Importlib tests load this file outside the packag
         validate_block_quarantine,
         validate_block_results,
         write_complete_valid_summary,
+    )
+
+try:
+    from run_wave import (  # type: ignore[import-not-found]
+        environment_manifest_sha256,
+        full_environment_ids,
+        identity_code_hashes,
+        registered_identity_config,
+        resolve_environment_files,
+        toolkit_revision,
+        _git_common_dir,
+    )
+except ModuleNotFoundError:
+    from offkaggle.run_wave import (
+        environment_manifest_sha256,
+        full_environment_ids,
+        identity_code_hashes,
+        registered_identity_config,
+        resolve_environment_files,
+        toolkit_revision,
+        _git_common_dir,
     )
 
 
@@ -115,6 +137,11 @@ def build_screen_commands(
     per_game_s: int = MAX_INITIAL_PER_GAME_S,
 ) -> list[LaunchSpec]:
     base_url = base_url.rstrip("/")
+    parsed_endpoint = urllib.parse.urlsplit(base_url)
+    if parsed_endpoint.username is not None or parsed_endpoint.password is not None:
+        raise ValueError("base URL must not contain credentials")
+    if parsed_endpoint.query or parsed_endpoint.fragment:
+        raise ValueError("base URL must not contain query parameters or fragments")
     if not base_url.endswith("/v1"):
         raise ValueError(f"base URL must end in /v1, got {base_url!r}")
     if per_game_s <= 0 or per_game_s > MAX_INITIAL_PER_GAME_S:
@@ -137,6 +164,8 @@ def build_screen_commands(
             "--analyzer-seed", str(seed),
             "--multimodal-upscale", str(upscale),
             "--out", str(arm_out),
+            "--contract-manifest", str(output_root / "screen_manifest.json"),
+            "--experimental-arm", name,
             "--skip-preflight",
         )
         specs.append(
@@ -275,15 +304,27 @@ def build_block_expectation(
     """Pre-register a non-promotion queue-stress block before any launch."""
     created = created_utc or datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     created_dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
-    source_ids = tuple(f"environment/{game}" for game in FOCUS_GAMES)
+    environment = screen_environment_identity()
+    by_stem = {game_id.split("-", 1)[0]: game_id
+               for game_id in environment["full_game_ids"]}
+    missing = [stem for stem in FOCUS_GAMES if stem not in by_stem]
+    if missing:
+        raise RuntimeError(f"environment manifest lacks focus game IDs: {missing}")
+    source_ids = tuple(by_stem[stem] for stem in FOCUS_GAMES)
     immutable_block_id = block_id or f"qwen38-{uuid.uuid4()}"
+    runner_path = Path(specs[0].argv[1]) if specs else DEFAULT_RUNNER
+    if not runner_path.is_absolute():
+        runner_path = REPO / runner_path
+    code_hashes = identity_code_hashes(runner_path)
+    mandatory_hashes = {
+        **code_hashes,
+        "environment_manifest_sha256": environment["environment_manifest_sha256"],
+        "toolkit_revision_sha256": hashlib.sha256(
+            environment["toolkit_revision"].encode("utf-8")).hexdigest(),
+    }
     arms: list[ArmExpectation] = []
-    for index, spec in enumerate(specs):
-        runner_path = Path(spec.argv[1])
-        if not runner_path.is_absolute():
-            runner_path = REPO / runner_path
-        runner_sha256 = hashlib.sha256(runner_path.read_bytes()).hexdigest()
-        start = created_dt + timedelta(seconds=index * MAX_INITIAL_PER_GAME_S)
+    for spec in specs:
+        start = created_dt
         end = start + timedelta(seconds=MAX_INITIAL_PER_GAME_S * 2)
         arms.append(ArmExpectation(
             experimental_arm=spec.name,
@@ -294,11 +335,12 @@ def build_block_expectation(
             clone_map=tuple((f"k{clone:03d}", source_id)
                             for clone, source_id in enumerate(source_ids)),
             geometry={"clones": spec.clones, "concurrency": spec.concurrency,
-                      "per_game_s": spec.per_game_s, "source_ids": list(source_ids)},
+                      "per_game_s": spec.per_game_s},
             model=QWEN38_MODEL,
-            config={"temperature": spec.temperature, "upscale": spec.upscale,
-                    "seed": spec.seed},
-            mandatory_hashes={"runner_sha256": runner_sha256},
+            config=registered_identity_config(
+                temperature=spec.temperature, seed=spec.seed, upscale=spec.upscale,
+                per_game_s=spec.per_game_s, concurrency=spec.concurrency),
+            mandatory_hashes=mandatory_hashes,
             arm_root=spec.output_root,
             result_root=spec.output_root,
             endpoint=spec.endpoint,
@@ -316,6 +358,15 @@ def build_block_expectation(
         allow_deadline_cancellation=False,
         promotion_mode=False,
     )
+
+
+def screen_environment_identity() -> dict[str, Any]:
+    root = resolve_environment_files(REPO, _git_common_dir(REPO))
+    return {
+        "full_game_ids": full_environment_ids(root),
+        "environment_manifest_sha256": environment_manifest_sha256(root),
+        "toolkit_revision": toolkit_revision(),
+    }
 
 
 def manifest_for(

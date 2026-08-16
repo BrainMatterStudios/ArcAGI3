@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -36,8 +37,27 @@ def _expectations(contract, tmp_path: Path):
             clone_map=((f"{name}-0", "full/ar25.json"), (f"{name}-1", "full/cd82.json")),
             geometry={"clones": 2, "concurrency": 2, "per_game_s": 3600},
             model="Qwen/Qwen3.8-27B-FP8",
-            config={"temperature": 0.6, "upscale": 4},
-            mandatory_hashes={"driver": "a" * 64, "environment": "b" * 64},
+            config={
+                "model": "Qwen/Qwen3.8-27B-FP8",
+                "temperature": 0.6,
+                "top_p": 0.95,
+                "top_k": 20,
+                "seed": 38101,
+                "thinking": True,
+                "context_window": 32768,
+                "max_output_tokens": None,
+                "multimodal_upscale": 4,
+                "request_timeout_s": 900.0,
+                "retry_policy": "context_overflow_single_retry",
+                "tool_parser": "unknown_remote_runtime_not_exposed",
+                "chat_template_sha256": "unknown_remote_runtime_not_exposed",
+                "quantization": "unknown_not_exposed_by_models",
+            },
+            mandatory_hashes={
+                "driver": "a" * 64,
+                "environment_manifest_sha256": "b" * 64,
+                "toolkit_revision_sha256": hashlib.sha256(b"toolkit-rev").hexdigest(),
+            },
             arm_root=arm_root,
             result_root=arm_root,
             endpoint=f"https://{name}.example/v1",
@@ -74,6 +94,8 @@ def _result(contract, arm):
         }
         for clone_id, source_id in arm.clone_map
     ]
+    nonce_path = arm.arm_root / f"{arm.experimental_arm}.run-nonce"
+    nonce_path.write_text(f"nonce-{arm.experimental_arm}", encoding="ascii")
     return {
         "schema_version": 2,
         "block_id": arm.block_id,
@@ -83,10 +105,67 @@ def _result(contract, arm):
         "contract_sha256": contract.canonical_contract_sha256(arm),
         "started_utc": "2026-08-16T12:00:01Z",
         "ended_utc": "2026-08-16T12:00:03Z",
+        "started_monotonic_s": 100.0,
+        "ended_monotonic_s": 102.0,
         "stage": "done",
         "error": None,
         "geometry": dict(arm.geometry),
-        "identity": {"model": arm.model, "config": dict(arm.config)},
+        "identity": {
+            "model": arm.model,
+            "config": dict(arm.config),
+            "serving": {
+                "served_ids": [arm.model],
+                "expected_id": arm.model,
+                "quantization": "unknown_not_exposed_by_models",
+                "dtype": "unknown_not_exposed_by_models",
+                "remote_runtime_status": "ineligible_unknown_remote_runtime",
+                "ok": True,
+            },
+            "request_sample": {
+                "payload": {
+                    "model": arm.model,
+                    "temperature": 0.6,
+                    "top_p": 0.95,
+                    "top_k": 20,
+                    "seed": 38101,
+                    "max_tokens": None,
+                    "thinking": True,
+                },
+                "images": [{"width": 12, "height": 8, "png_bytes": 71}],
+                "tokens": {"input": 123, "visual": None, "output": 45, "total": 168,
+                           "visual_status": "unknown_not_reported_by_endpoint"},
+                "authorization_present": True,
+                "header_names": ["Content-Type"],
+            },
+            "runtime": {
+                "scorecard_cleanup_mode": "local_server_does_not_start_cleanup_loop",
+                "post_construction": {
+                    "outer_solver_root": str(arm.arm_root / "artifacts"),
+                    "wave_benchmark_root": str(arm.arm_root / "artifacts"),
+                    "wave_solver_root": str(arm.arm_root / "artifacts"),
+                },
+                "post_run": {
+                    "wave_benchmark_root": str(arm.arm_root / "artifacts"),
+                    "wave_solver_root": str(arm.arm_root / "artifacts"),
+                    "sessions": [{
+                        "played_solver_root": str(arm.arm_root / "artifacts"),
+                        "runtime_state_path": str(arm.arm_root / "artifacts/state.json"),
+                        "transcript_path": str(arm.arm_root / "artifacts/transcript.txt"),
+                        "viewer_path": str(arm.arm_root / "artifacts/viewer.json"),
+                        "request_log_path": str(arm.arm_root / "artifacts/requests.jsonl"),
+                        "nonce_path": str(nonce_path),
+                        "nonce": f"nonce-{arm.experimental_arm}",
+                        "nonce_reread": True,
+                    }],
+                },
+            },
+            "code": dict(arm.mandatory_hashes),
+            "environment": {
+                "manifest_sha256": arm.mandatory_hashes["environment_manifest_sha256"],
+                "toolkit_revision": "toolkit-rev",
+                "full_game_ids": list(arm.source_ids),
+            },
+        },
         "hashes": dict(arm.mandatory_hashes),
         "rows": rows,
         "rows_by_source": {
@@ -101,6 +180,40 @@ def _result(contract, arm):
 
 def _write(path: Path, result: dict) -> None:
     path.write_text(json.dumps(result), encoding="utf-8")
+
+
+@pytest.mark.parametrize("mutate,fragment", [
+    (lambda result: result["identity"]["serving"].update({"served_ids": ["wrong"]}),
+     "serving.served_ids"),
+    (lambda result: result["identity"]["request_sample"]["payload"].update(
+        {"temperature": 1.0}), "request_sample.payload.temperature"),
+    (lambda result: result["identity"]["config"].update({"tool_parser": "wrong"}),
+     "identity.config"),
+    (lambda result: result["identity"]["environment"].update(
+        {"manifest_sha256": "0" * 64}), "environment.manifest_sha256"),
+    (lambda result: result["identity"]["environment"].update(
+        {"toolkit_revision": "other"}), "environment.toolkit_revision"),
+    (lambda result: result["identity"]["code"].update({"driver": "0" * 64}),
+     "identity.code"),
+    (lambda result: result["identity"]["config"].update({"request_timeout_s": 30.0}),
+     "identity.config"),
+    (lambda result: result["identity"]["runtime"]["post_run"].update(
+        {"wave_solver_root": "/tmp/shared"}), "runtime.post_run.wave_solver_root"),
+])
+def test_arm_contract_rejects_effective_identity_drift(
+    tmp_path: Path, mutate, fragment: str
+) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    arm = expectation.arms[0]
+    result = _result(contract, arm)
+    mutate(result)
+
+    violations = contract.validate_arm_result(
+        expectation, arm, result, arm.result_root / "result.json"
+    )
+
+    assert any(fragment in violation for violation in violations), violations
 
 
 @pytest.mark.parametrize("field,value", [

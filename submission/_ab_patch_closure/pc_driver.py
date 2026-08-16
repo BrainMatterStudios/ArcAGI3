@@ -19,12 +19,18 @@
 # SHARED BASE, byte-identical in both arms.
 # ============================================================================
 import glob as _pc_glob
+import base64 as _pc_base64
+import hashlib as _pc_hashlib
 import json as _pc_json
 import os as _pc_os
+import pathlib as _pc_pathlib
+import secrets as _pc_secrets
+import struct as _pc_struct
 import sys as _pc_sys
 import time as _pc_time
 import traceback as _pc_traceback
 import urllib.request as _pc_urlreq
+import urllib.parse as _pc_urlparse
 
 PC_SESSIONS = []                 # (run_token, session) — filled by the registry
 _PC_RUN = {"token": None}
@@ -285,6 +291,150 @@ def _pc_compact_snapshot():
 # --- serving probe --------------------------------------------------------------
 
 
+def _pc_effective_config(tool_agent_module, solver, upscale):
+    """Snapshot values from imported analyzer objects, not intended env text."""
+    max_output = int(getattr(tool_agent_module, "_LOCAL_ANALYZER_MAX_OUTPUT", 0))
+    tool_steps = int(getattr(tool_agent_module, "_LOCAL_ANALYZER_TOOL_STEPS", 0))
+    model = str(getattr(getattr(solver, "analyzer_model", None), "model_id", ""))
+    return {
+        "temperature": float(tool_agent_module._LOCAL_ANALYZER_TEMPERATURE),
+        "top_p": float(tool_agent_module._LOCAL_ANALYZER_TOP_P),
+        "top_k": int(tool_agent_module._LOCAL_ANALYZER_TOP_K),
+        "seed": int(tool_agent_module._LOCAL_ANALYZER_SEED),
+        "context_window": int(tool_agent_module._LOCAL_ANALYZER_CONTEXT_WINDOW),
+        "max_output_tokens": None if max_output <= 0 else max_output,
+        "stop_tokens": [],
+        "thinking": bool(tool_agent_module._LOCAL_ANALYZER_ENABLE_THINKING),
+        "multimodal_upscale": int(upscale),
+        "tool_steps": None if tool_steps <= 0 else tool_steps,
+        "tool_timeout_s": int(tool_agent_module._LOCAL_ANALYZER_TOOL_TIMEOUT),
+        "tool_output_tokens": int(tool_agent_module._LOCAL_ANALYZER_TOOL_OUTPUT_TOKENS),
+        "yield_seconds": float(tool_agent_module._LOCAL_ANALYZER_YIELD_SECONDS),
+        "request_timeout_s": float(getattr(solver, "analyzer_timeout")),
+        "retry_policy": "context_overflow_single_retry",
+        "cancellation_policy": "benchmark_no_soft_end_time",
+        "per_game_s": float(getattr(solver, "max_runtime_s_per_game")),
+        "max_actions_per_game": getattr(solver, "max_actions_per_game"),
+        "concurrency": int(getattr(solver, "concurrency")),
+        "model": model,
+        "quantization": "unknown_not_exposed_by_models",
+        "dtype": "unknown_not_exposed_by_models",
+        "tokenizer_sha256": "unknown_remote_runtime_not_exposed",
+        "processor_sha256": "unknown_remote_runtime_not_exposed",
+        "tool_parser": "unknown_remote_runtime_not_exposed",
+        "reasoning_parser": "unknown_remote_runtime_not_exposed",
+        "chat_template_sha256": "unknown_remote_runtime_not_exposed",
+        "vllm_version": "unknown_remote_runtime_not_exposed",
+        "runtime_versions_status": "ineligible_unknown_remote_runtime",
+        "launch_flags": "unknown_remote_runtime_not_exposed",
+        "scorecard_cleanup_mode": "local_server_does_not_start_cleanup_loop",
+    }
+
+
+def _pc_sanitized_endpoint(url):
+    parsed = _pc_urlparse.urlsplit(str(url))
+    authority = (parsed.hostname or "").lower()
+    if parsed.port is not None:
+        authority = f"{authority}:{parsed.port}"
+    return {
+        "scheme": parsed.scheme.lower(),
+        "path": parsed.path,
+        "authority_sha256": _pc_hashlib.sha256(authority.encode()).hexdigest(),
+    }
+
+
+def _pc_png_dimensions(data_url):
+    prefix = "data:image/png;base64,"
+    if not isinstance(data_url, str) or not data_url.startswith(prefix):
+        return None
+    raw = _pc_base64.b64decode(data_url[len(prefix):], validate=True)
+    if len(raw) < 24 or raw[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("request image is not a valid PNG data URL")
+    width, height = _pc_struct.unpack(">II", raw[16:24])
+    return {"width": width, "height": height, "png_bytes": len(raw)}
+
+
+def _pc_sanitize_request_sample(url, headers, payload, usage):
+    """Retain request controls and accounting while dropping all secret/content data."""
+    images = []
+    for message in payload.get("messages") or []:
+        content = message.get("content") if isinstance(message, dict) else None
+        for part in content if isinstance(content, list) else []:
+            if not isinstance(part, dict) or part.get("type") != "image_url":
+                continue
+            image_url = part.get("image_url") or {}
+            dimensions = _pc_png_dimensions(image_url.get("url"))
+            if dimensions is not None:
+                images.append(dimensions)
+    tools = payload.get("tools") or []
+    safe_headers = sorted(
+        str(name) for name in headers
+        if str(name).lower() not in {"authorization", "proxy-authorization", "cookie", "set-cookie"}
+    )
+    safe_payload = {
+        "model": payload.get("model"),
+        "stream": payload.get("stream"),
+        "temperature": payload.get("temperature"),
+        "top_p": payload.get("top_p"),
+        "top_k": payload.get("top_k"),
+        "seed": payload.get("seed"),
+        "max_tokens": payload.get("max_tokens"),
+        "thinking": bool((payload.get("chat_template_kwargs") or {}).get("enable_thinking")),
+        "tool_choice": payload.get("tool_choice"),
+        "message_roles": [
+            message.get("role") for message in payload.get("messages") or []
+            if isinstance(message, dict)
+        ],
+        "tool_names": [
+            (tool.get("function") or {}).get("name") for tool in tools
+            if isinstance(tool, dict)
+        ],
+    }
+    usage = usage if isinstance(usage, dict) else {}
+    visual = usage.get("visual_tokens")
+    return {
+        "endpoint": _pc_sanitized_endpoint(url),
+        "authorization_present": any(str(name).lower() == "authorization" for name in headers),
+        "header_names": safe_headers,
+        "payload": safe_payload,
+        "images": images,
+        "tokens": {
+            "input": usage.get("prompt_tokens", usage.get("input_tokens")),
+            "visual": visual,
+            "output": usage.get("completion_tokens", usage.get("output_tokens")),
+            "total": usage.get("total_tokens"),
+            "visual_status": ("reported" if visual is not None
+                              else "unknown_not_reported_by_endpoint"),
+        },
+    }
+
+
+def _pc_install_request_recorder(tool_agent_module, sink):
+    """Wrap the effective requests object and retain only the first safe sample."""
+    original = tool_agent_module.requests.post
+    if getattr(original, "_pc_identity_recorder", False):
+        return
+
+    def post(url, *args, **kwargs):
+        response = original(url, *args, **kwargs)
+        if sink.get("sample") is None:
+            try:
+                response_payload = response.json()
+                usage = response_payload.get("usage") if isinstance(response_payload, dict) else None
+            except Exception:  # noqa: BLE001
+                usage = None
+            sink["sample"] = _pc_sanitize_request_sample(
+                url,
+                kwargs.get("headers") or {},
+                kwargs.get("json") or {},
+                usage,
+            )
+        return response
+
+    post._pc_identity_recorder = True
+    tool_agent_module.requests.post = post
+
+
 def _pc_serving_probe():
     """Both arms serve the SAME base weights, so a light identity probe
     suffices: endpoint configured + /models answers with the expected alias.
@@ -295,10 +445,25 @@ def _pc_serving_probe():
     if not base_url:
         raise RuntimeError("[pc] no analyzer base URL configured")
     with _pc_urlreq.urlopen(base_url + "/models", timeout=30) as r:
-        ids = [m.get("id", "") for m in _pc_json.loads(r.read().decode()).get("data", [])]
+        models = _pc_json.loads(r.read().decode()).get("data", [])
+        ids = [m.get("id", "") for m in models]
     if not ids or (expected_id and expected_id not in ids):
         raise RuntimeError(f"[pc] /models does not serve {expected_id!r}: {ids}")
-    return {"base_url": base_url, "served_ids": ids, "expected_id": expected_id, "ok": True}
+    safe_fields = ("id", "object", "created", "owned_by", "root", "parent", "max_model_len")
+    return {
+        "endpoint": _pc_sanitized_endpoint(base_url),
+        "served_ids": ids,
+        "expected_id": expected_id,
+        "models": [
+            {key: model.get(key) for key in safe_fields if key in model}
+            for model in models if isinstance(model, dict)
+        ],
+        "authorization_sent": False,
+        "quantization": "unknown_not_exposed_by_models",
+        "dtype": "unknown_not_exposed_by_models",
+        "remote_runtime_status": "ineligible_unknown_remote_runtime",
+        "ok": True,
+    }
 
 
 # --- per-session diagnostics (the _ab_wmr collector, compact section dropped) ---
@@ -476,7 +641,80 @@ def _pc_make_wave_benchmark(benchmark_module, bm, games, arm):
         raise RuntimeError(
             f"[pc] wave benchmark dropped isolated job_dir: "
             f"expected={job_dir} actual={wave_bm.job_dir}")
+    effective_solver_root = getattr(wave_bm.solver, "job_dir", None)
+    expected = _pc_pathlib.Path(job_dir)
+    if effective_solver_root is None:
+        raise RuntimeError("[pc] effective wave solver job_dir is missing")
+    effective = _pc_pathlib.Path(effective_solver_root)
+    if (effective != expected or effective.is_symlink()
+            or effective.resolve(strict=False) != expected.resolve(strict=False)):
+        raise RuntimeError(
+            f"[pc] effective wave solver replaced isolated job_dir: "
+            f"expected={expected} actual={effective}")
     return wave_bm
+
+
+def _pc_path_under(path, root, label):
+    if path is None:
+        raise RuntimeError(f"[pc] {label} path is missing")
+    candidate = _pc_pathlib.Path(path)
+    resolved_root = _pc_pathlib.Path(root).resolve(strict=False)
+    resolved = candidate.resolve(strict=False)
+    try:
+        resolved.relative_to(resolved_root)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"[pc] {label} escapes arm root: path={candidate} root={root}") from exc
+    current = candidate
+    while current != _pc_pathlib.Path(root) and current != current.parent:
+        if current.is_symlink():
+            raise RuntimeError(f"[pc] {label} uses a symlink: {current}")
+        current = current.parent
+    return resolved
+
+
+def _pc_attest_sessions(sessions, arm_root, request_log_resolver):
+    """Prove played solver/session paths and persist unique re-read nonces."""
+    attestations = []
+    seen = set()
+    for index, session in enumerate(sessions):
+        played_root = getattr(getattr(session, "solver", None), "job_dir", None)
+        _pc_path_under(played_root, arm_root, f"session[{index}] played solver")
+        state_path = getattr(session, "state_path", None)
+        runtime_state = _pc_path_under(
+            state_path, arm_root, f"session[{index}] runtime state")
+        transcript = _pc_path_under(
+            getattr(session, "transcript_path", None), arm_root,
+            f"session[{index}] transcript")
+        viewer = _pc_path_under(
+            getattr(session, "viewer_data_path", None), arm_root,
+            f"session[{index}] viewer")
+        request_log = _pc_path_under(
+            request_log_resolver(_pc_pathlib.Path(state_path)), arm_root,
+            f"session[{index}] request log")
+        nonce = _pc_secrets.token_hex(32)
+        if nonce in seen:
+            raise RuntimeError("[pc] duplicate session run nonce generated")
+        seen.add(nonce)
+        nonce_path = _pc_pathlib.Path(state_path).parent / (
+            f"{_pc_pathlib.Path(state_path).stem}.run-nonce")
+        _pc_path_under(nonce_path, arm_root, f"session[{index}] nonce")
+        with nonce_path.open("x", encoding="ascii") as handle:
+            handle.write(nonce)
+        reread = nonce_path.read_text(encoding="ascii")
+        if reread != nonce:
+            raise RuntimeError(f"[pc] session[{index}] nonce did not re-read exactly")
+        attestations.append({
+            "played_solver_root": str(_pc_pathlib.Path(played_root).resolve(strict=False)),
+            "runtime_state_path": str(runtime_state),
+            "transcript_path": str(transcript),
+            "viewer_path": str(viewer),
+            "request_log_path": str(request_log),
+            "nonce_path": str(nonce_path.resolve(strict=False)),
+            "nonce": nonce,
+            "nonce_reread": True,
+        })
+    return attestations
 
 
 # --- main -----------------------------------------------------------------------
@@ -485,7 +723,7 @@ def _pc_make_wave_benchmark(benchmark_module, bm, games, arm):
 async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
                   source_base_sha256, patch_sha256,
                   behav_report=None, behav_assert=None,
-                  dry_run=False, dry_exercise=None, reading=None):
+                  dry_run=False, dry_exercise=None, reading=None, provenance=None):
     """Run ONE arm at the given geometry and write patch_closure_result.json.
 
     `dry_exercise(sessions)` is a dry-run-only seam invoked after the wave and
@@ -496,9 +734,25 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
 
     working_dir = Path(working_dir)
     t0 = _pc_time.time()
+    monotonic_start = _pc_time.monotonic()
+    started_utc = _pc_time.strftime("%Y-%m-%dT%H:%M:%SZ", _pc_time.gmtime())
+    if not dry_run and not isinstance(provenance, dict):
+        raise RuntimeError("[pc] external manifest provenance is required")
+    provenance = dict(provenance or {})
+    if provenance:
+        _pc_path_under(working_dir, provenance["arm_root"], "result working directory")
     stage = {"s": "init"}
     result = {
-        "schema_version": 1,
+        "schema_version": provenance.get("schema_version", 1),
+        "block_id": provenance.get("block_id"),
+        "run_id": provenance.get("run_id"),
+        "experimental_arm": provenance.get("experimental_arm"),
+        "runner_arm": provenance.get("runner_arm", arm),
+        "contract_sha256": provenance.get("contract_sha256"),
+        "started_utc": started_utc,
+        "started_monotonic_s": monotonic_start,
+        "ended_utc": None,
+        "ended_monotonic_s": None,
         "hypothesis": hypothesis,
         "arm": arm,
         "arm_env": dict(arm_env),
@@ -506,6 +760,7 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
         "patch_sha256": patch_sha256,
         "geometry": dict(geometry),
         "identity": {},
+        "hashes": dict(provenance.get("actual_hashes") or {}),
         "rows": [],
         "rows_by_source": {},
         "behavior": None,
@@ -537,25 +792,19 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
         if bad_markers:
             raise RuntimeError(f"[pc] patch layer incomplete on live classes: {bad_markers}")
         identity["animation_prompt_probe"] = _pc_animation_probe(arm, arm_env)
+        identity["model"] = provenance.get("expected_model")
+        identity["code"] = dict(provenance.get("actual_hashes") or {})
+        identity["environment"] = dict(provenance.get("actual_environment") or {})
         result["identity"] = identity
         print(f"[pc] arm={arm} env verified; patch markers all present; "
               f"animation prompt {'PRESENT' if identity['animation_prompt_probe']['present'] else 'absent'}",
               flush=True)
 
         stage["s"] = "config_snapshot"
-        try:
-            from inference.agent import tool_agent as _ta
-            identity["config"] = {
-                "temperature": float(getattr(_ta, "_LOCAL_ANALYZER_TEMPERATURE", float("nan"))),
-                "top_p": float(getattr(_ta, "_LOCAL_ANALYZER_TOP_P", float("nan"))),
-                "top_k": int(getattr(_ta, "_LOCAL_ANALYZER_TOP_K", -1)),
-                "context_window": int(getattr(_ta, "_LOCAL_ANALYZER_CONTEXT_WINDOW", -1)),
-                "model": str(getattr(getattr(bm.solver, "analyzer_model", None), "model_id", ""))
-                         or _pc_os.environ.get("LOCAL_ANALYZER_MODEL_ID"),
-            }
-        except Exception as e:  # noqa: BLE001
-            identity["config"] = {"error": repr(e)}
-        print(f"[pc] config {identity['config']}", flush=True)
+        from inference.agent import tool_agent as _ta
+        from inference.agent import vision_context as _vision
+        request_evidence = {"sample": None}
+        _pc_install_request_recorder(_ta, request_evidence)
 
         stage["s"] = "serving_probe"
         identity["serving"] = _pc_serving_probe()
@@ -650,6 +899,24 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
                     setattr(wave_bm.solver, attr, float(geometry["per_game_s"]))
             if hasattr(wave_bm.solver, "concurrency"):
                 wave_bm.solver.concurrency = int(geometry["concurrency"])
+            identity["config"] = _pc_effective_config(
+                _ta, wave_bm.solver, _vision.current_grid_image_upscale())
+            identity["model"] = identity["config"]["model"]
+            arm_root = provenance.get("arm_root", working_dir)
+            identity["runtime"] = {
+                "start_monotonic_s": monotonic_start,
+                "scorecard_cleanup_mode": "local_server_does_not_start_cleanup_loop",
+                "post_construction": {
+                    "outer_solver_root": str(_pc_path_under(
+                        getattr(bm.solver, "job_dir", None), arm_root, "outer solver")),
+                    "wave_benchmark_root": str(_pc_path_under(
+                        wave_bm.job_dir, arm_root, "wave benchmark")),
+                    "wave_solver_root": str(_pc_path_under(
+                        getattr(wave_bm.solver, "job_dir", None), arm_root, "wave solver")),
+                },
+                "post_run": None,
+            }
+            print(f"[pc] config {identity['config']}", flush=True)
             _PC_RUN["token"] = f"pc_{arm}_{int(t0)}"
             print(f"[pc] arm {arm}: {len(games)} clones @ {geometry['per_game_s']}s "
                   f"concurrency={getattr(wave_bm.solver, 'concurrency', None)} "
@@ -659,6 +926,31 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
 
             stage["s"] = "collect"
             sessions = [s for tok, s in PC_SESSIONS if tok == _PC_RUN["token"]]
+            if sessions:
+                played_solver = sessions[0].solver
+                identity["config"] = _pc_effective_config(
+                    _ta, played_solver, _vision.current_grid_image_upscale())
+                effective_model = getattr(
+                    getattr(sessions[0].analyzer, "_model", None), "model_id", None)
+                if effective_model:
+                    identity["config"]["model"] = str(effective_model)
+                    identity["model"] = str(effective_model)
+                if provenance and identity["config"] != provenance.get("expected_config"):
+                    raise RuntimeError(
+                        "[pc] effective imported runtime config drifted from immutable manifest")
+            session_paths = _pc_attest_sessions(
+                sessions, arm_root, _ta._resolve_request_log_path)
+            identity["runtime"]["post_run"] = {
+                "wave_benchmark_root": str(_pc_path_under(
+                    wave_bm.job_dir, arm_root, "post-run wave benchmark")),
+                "wave_solver_root": str(_pc_path_under(
+                    getattr(wave_bm.solver, "job_dir", None), arm_root,
+                    "post-run wave solver")),
+                "sessions": session_paths,
+            }
+            if request_evidence["sample"] is None:
+                raise RuntimeError("[pc] no analyzer request was observed for identity sampling")
+            identity["request_sample"] = request_evidence["sample"]
             if callable(dry_exercise):
                 dry_exercise(sessions)
             diag_by_run = {}
@@ -677,11 +969,13 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
                 nl = int(getattr(gr, "number_of_levels", 0) or 0)
                 row = {
                     "clone_id": getattr(gr, "game_id", None),
+                    "source_id": src,
                     "source_game": stem,
                     "levels_completed": lv,
                     "levels_total": nl,
                     "actions_per_level": apl,
                     "actions_total": hist,
+                    "action_count": hist,
                     "apl_sum_matches_history": (sum(apl) == hist),
                     "state": str(getattr(gr, "state", None)),
                     "wallclock_s": getattr(gr, "final_wallclock_seconds", None),
@@ -693,7 +987,7 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
                 row.update(diag_by_run.get(id(gr), {}))
                 rows.append(row)
                 slot = rows_by_source.setdefault(
-                    stem, {"levels": 0, "levels_total": nl, "n_clones": 0,
+                    src, {"levels": 0, "levels_total": nl, "n_clones": 0,
                            "actions_total": 0, "clone_ids": []})
                 slot["levels"] = max(slot["levels"], lv)
                 slot["n_clones"] += 1
@@ -764,6 +1058,8 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
         result["error"] = _pc_traceback.format_exc()
         print(f"[pc] FAILED at stage={stage['s']}:\n{result['error']}", flush=True)
 
+    result["ended_utc"] = _pc_time.strftime("%Y-%m-%dT%H:%M:%SZ", _pc_time.gmtime())
+    result["ended_monotonic_s"] = _pc_time.monotonic()
     dump()
     lvl = [r.get("levels_completed") or 0 for r in result["rows"]]
     pd = result.get("patch_diagnostics") or {}

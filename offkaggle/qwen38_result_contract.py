@@ -248,6 +248,144 @@ def _validate_row(
     return violations
 
 
+def _validate_effective_identity(
+    arm: ArmExpectation, identity: Mapping[str, Any]
+) -> list[str]:
+    prefix = f"{arm.experimental_arm}: identity"
+    violations: list[str] = []
+    for section in ("config", "serving", "request_sample", "runtime", "code", "environment"):
+        if not isinstance(identity.get(section), Mapping):
+            violations.append(f"{prefix}.{section} is missing")
+
+    serving = identity.get("serving")
+    if isinstance(serving, Mapping):
+        served_ids = serving.get("served_ids")
+        if not isinstance(served_ids, list) or arm.model not in served_ids:
+            violations.append(f"{prefix}.serving.served_ids does not contain manifest model")
+        if serving.get("expected_id") != arm.model:
+            violations.append(f"{prefix}.serving.expected_id does not match manifest model")
+        if serving.get("ok") is not True:
+            violations.append(f"{prefix}.serving.ok is not literal True")
+        endpoint = serving.get("endpoint")
+        if endpoint is not None:
+            if not isinstance(endpoint, Mapping) or set(endpoint) != {
+                "scheme", "path", "authority_sha256"
+            }:
+                violations.append(f"{prefix}.serving.endpoint is not sanitized")
+
+    request = identity.get("request_sample")
+    config = dict(arm.config)
+    if isinstance(request, Mapping):
+        payload = request.get("payload")
+        if not isinstance(payload, Mapping):
+            violations.append(f"{prefix}.request_sample.payload is missing")
+        else:
+            request_to_config = {
+                "model": "model", "temperature": "temperature", "top_p": "top_p",
+                "top_k": "top_k", "seed": "seed", "max_tokens": "max_output_tokens",
+                "thinking": "thinking",
+            }
+            for request_key, config_key in request_to_config.items():
+                if config_key in config and payload.get(request_key) != config[config_key]:
+                    violations.append(
+                        f"{prefix}.request_sample.payload.{request_key} does not match manifest")
+        images = request.get("images")
+        if not isinstance(images, list) or not images:
+            violations.append(f"{prefix}.request_sample.images has no encoded image evidence")
+        else:
+            for index, image in enumerate(images):
+                if (not isinstance(image, Mapping)
+                        or any(not _integer(image.get(key)) or image[key] <= 0
+                               for key in ("width", "height", "png_bytes"))):
+                    violations.append(
+                        f"{prefix}.request_sample.images[{index}] has invalid dimensions/accounting")
+        tokens = request.get("tokens")
+        if not isinstance(tokens, Mapping):
+            violations.append(f"{prefix}.request_sample.tokens is missing")
+        else:
+            for key in ("input", "output", "total"):
+                if not _integer(tokens.get(key)) or tokens[key] < 0:
+                    violations.append(f"{prefix}.request_sample.tokens.{key} is invalid")
+        header_names = request.get("header_names")
+        if (not isinstance(header_names, list)
+                or any(str(name).lower() in {"authorization", "proxy-authorization", "cookie"}
+                       for name in header_names)):
+            violations.append(f"{prefix}.request_sample.header_names contains secret headers")
+
+    code = identity.get("code")
+    if isinstance(code, Mapping) and dict(code) != dict(arm.mandatory_hashes):
+        violations.append(f"{prefix}.code does not match manifest mandatory_hashes")
+
+    environment = identity.get("environment")
+    if isinstance(environment, Mapping):
+        expected_manifest = arm.mandatory_hashes.get("environment_manifest_sha256")
+        if environment.get("manifest_sha256") != expected_manifest:
+            violations.append(f"{prefix}.environment.manifest_sha256 does not match manifest")
+        revision = environment.get("toolkit_revision")
+        revision_digest = (
+            hashlib.sha256(revision.encode("utf-8")).hexdigest()
+            if isinstance(revision, str) else None
+        )
+        if revision_digest != arm.mandatory_hashes.get("toolkit_revision_sha256"):
+            violations.append(f"{prefix}.environment.toolkit_revision does not match manifest")
+        full_ids = environment.get("full_game_ids")
+        if (not isinstance(full_ids, list)
+                or not set(arm.source_ids).issubset(set(full_ids))):
+            violations.append(f"{prefix}.environment.full_game_ids omits selected sources")
+
+    runtime = identity.get("runtime")
+    if isinstance(runtime, Mapping):
+        if runtime.get("scorecard_cleanup_mode") != config.get("scorecard_cleanup_mode", runtime.get("scorecard_cleanup_mode")):
+            violations.append(f"{prefix}.runtime.scorecard_cleanup_mode does not match manifest")
+        for phase, required_paths in (
+            ("post_construction", ("outer_solver_root", "wave_benchmark_root", "wave_solver_root")),
+            ("post_run", ("wave_benchmark_root", "wave_solver_root")),
+        ):
+            snapshot = runtime.get(phase)
+            if not isinstance(snapshot, Mapping):
+                violations.append(f"{prefix}.runtime.{phase} is missing")
+                continue
+            for key in required_paths:
+                raw_path = snapshot.get(key)
+                if not isinstance(raw_path, str) or not _under(Path(raw_path), arm.arm_root):
+                    violations.append(f"{prefix}.runtime.{phase}.{key} escapes arm root")
+        post_run = runtime.get("post_run")
+        sessions = post_run.get("sessions") if isinstance(post_run, Mapping) else None
+        if not isinstance(sessions, list) or len(sessions) != arm.geometry.get("clones"):
+            violations.append(f"{prefix}.runtime.post_run.sessions does not match clone count")
+        else:
+            nonces: list[str] = []
+            for index, session in enumerate(sessions):
+                if not isinstance(session, Mapping):
+                    violations.append(f"{prefix}.runtime.post_run.sessions[{index}] is invalid")
+                    continue
+                for key in ("played_solver_root", "runtime_state_path", "transcript_path",
+                            "viewer_path", "request_log_path", "nonce_path"):
+                    raw_path = session.get(key)
+                    if not isinstance(raw_path, str) or not _under(Path(raw_path), arm.arm_root):
+                        violations.append(
+                            f"{prefix}.runtime.post_run.sessions[{index}].{key} escapes arm root")
+                nonce = session.get("nonce")
+                nonce_path = session.get("nonce_path")
+                if not isinstance(nonce, str) or not nonce:
+                    violations.append(f"{prefix}.runtime.post_run.sessions[{index}].nonce is missing")
+                else:
+                    nonces.append(nonce)
+                if session.get("nonce_reread") is not True:
+                    violations.append(
+                        f"{prefix}.runtime.post_run.sessions[{index}].nonce_reread is not true")
+                try:
+                    reread = Path(nonce_path).read_text(encoding="ascii")
+                except (OSError, TypeError):
+                    reread = None
+                if reread != nonce:
+                    violations.append(
+                        f"{prefix}.runtime.post_run.sessions[{index}].nonce file differs")
+            if len(nonces) != len(set(nonces)):
+                violations.append(f"{prefix}.runtime.post_run.sessions has duplicate nonces")
+    return violations
+
+
 def validate_arm_result(
     block: BlockExpectation, arm: ArmExpectation, result: Any, result_path: Path
 ) -> list[str]:
@@ -278,6 +416,7 @@ def validate_arm_result(
             violations.append(f"{prefix} identity.model does not match manifest")
         if identity.get("config") != dict(arm.config):
             violations.append(f"{prefix} identity.config does not match manifest")
+        violations.extend(_validate_effective_identity(arm, identity))
     if result.get("hashes") != dict(arm.mandatory_hashes):
         violations.append(f"{prefix} hashes do not match manifest mandatory_hashes")
     created = _utc(block.created_utc, f"{prefix} manifest created_utc", violations)
@@ -287,6 +426,12 @@ def validate_arm_result(
     ended = _utc(result.get("ended_utc"), f"{prefix} ended_utc", violations)
     if started is not None and ended is not None and ended < started:
         violations.append(f"{prefix} ended_utc precedes started_utc")
+    started_monotonic = result.get("started_monotonic_s")
+    ended_monotonic = result.get("ended_monotonic_s")
+    if (not _finite_number(started_monotonic)
+            or not _finite_number(ended_monotonic)
+            or ended_monotonic < started_monotonic):
+        violations.append(f"{prefix} monotonic start/end times are invalid")
     for label, observed in (("started_utc", started), ("ended_utc", ended)):
         if observed is not None and created is not None and observed < created:
             violations.append(f"{prefix} {label} precedes manifest created_utc")

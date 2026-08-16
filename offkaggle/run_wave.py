@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import importlib.util
 import json
 import math
@@ -120,6 +121,7 @@ EXPERIMENT_ENV_KEYS = frozenset({
     "LOCAL_ANALYZER_SEED",
     "MULTIMODAL_UPSCALE",
 })
+QWEN38_MODEL_NAME = "Qwen/Qwen3.8-27B-FP8"
 
 
 def _official_games() -> tuple[str, ...]:
@@ -190,6 +192,176 @@ def _git_common_dir(repo: Path) -> Path:
         ["git", "-C", str(repo), "rev-parse", "--git-common-dir"], text=True).strip()
     path = Path(raw)
     return path if path.is_absolute() else (repo / path).resolve()
+
+
+def toolkit_revision() -> str:
+    """Return the effective toolkit checkout revision used by this runner."""
+    toolkit = resolve_checkout_path(
+        REPO, _git_common_dir(REPO), Path("reference/arc-agi-toolkit"))
+    return subprocess.check_output(
+        ["git", "-C", str(toolkit), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+
+def environment_manifest_sha256(root: Path) -> str:
+    """Hash canonical environment bytes, full IDs, and toolkit revision."""
+    root = Path(root).resolve(strict=True)
+    entries: list[dict[str, str]] = []
+    full_ids: list[str] = []
+    for path in sorted(item for item in root.rglob("*") if item.is_file()):
+        relative = path.relative_to(root).as_posix()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        entries.append({"path": relative, "sha256": digest})
+        if path.name == "metadata.json":
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            game_id = payload.get("game_id")
+            if not isinstance(game_id, str) or not game_id:
+                raise ValueError(f"environment metadata lacks full game_id: {path}")
+            full_ids.append(game_id)
+    if not entries or not full_ids:
+        raise ValueError(f"environment manifest is empty or lacks metadata: {root}")
+    canonical = json.dumps(
+        {
+            "files": entries,
+            "full_game_ids": sorted(full_ids),
+            "toolkit_revision": toolkit_revision(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def full_environment_ids(root: Path) -> tuple[str, ...]:
+    ids = []
+    for metadata in sorted(Path(root).rglob("metadata.json")):
+        payload = json.loads(metadata.read_text(encoding="utf-8"))
+        game_id = payload.get("game_id")
+        if not isinstance(game_id, str) or not game_id:
+            raise ValueError(f"environment metadata lacks full game_id: {metadata}")
+        ids.append(game_id)
+    if len(ids) != len(set(ids)):
+        raise ValueError("environment metadata contains duplicate full game IDs")
+    return tuple(ids)
+
+
+def _sha256_content(path: Path) -> str:
+    path = Path(path)
+    if path.is_file():
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    if path.is_dir():
+        entries = [
+            {
+                "path": item.relative_to(path).as_posix(),
+                "sha256": hashlib.sha256(item.read_bytes()).hexdigest(),
+            }
+            for item in sorted(candidate for candidate in path.rglob("*") if candidate.is_file())
+        ]
+        encoded = json.dumps(
+            entries, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+    raise FileNotFoundError(path)
+
+
+def identity_code_paths(runner: Path) -> dict[str, Path]:
+    common = _git_common_dir(REPO)
+    toolkit = resolve_checkout_path(REPO, common, Path("reference/arc-agi-toolkit"))
+    return {
+        "source": AB / "build_patch_closure.py",
+        "evaluator": REPO / "offkaggle/qwen38_result_contract.py",
+        "driver": AB / "pc_driver.py",
+        "notebook": resolve_checkout_path(
+            REPO, common, Path("submission/_duck_base/duck-base.ipynb")),
+        "bundle": TAAF_ROOT / "setup_commands.json",
+        "harness_pickle": resolve_checkout_path(
+            REPO, common, Path("scratchpad/taaf_scored_ref/benchmark_initial.pkl")),
+        "replay_code": TAAF_ROOT / "src/ARC3-Inference/inference/framework/geodesic_postpass.py",
+        "runner": Path(runner),
+        "serving": REPO / "offkaggle/modal_vllm_serve_qwen38.py",
+        "tool_agent": TAAF_ROOT / "src/ARC3-Inference/inference/agent/tool_agent.py",
+        "request_builder": TAAF_ROOT / "src/ARC3-Inference/inference/utils/openai_compat.py",
+        "vision_encoder": TAAF_ROOT / "src/ARC3-Inference/inference/agent/vision_context.py",
+        "toolkit_checkout": toolkit,
+    }
+
+
+def identity_code_hashes(runner: Path) -> dict[str, str]:
+    return {
+        name: _sha256_content(path)
+        for name, path in identity_code_paths(runner).items()
+    }
+
+
+def registered_identity_config(
+    *, temperature: float, seed: int, upscale: int, per_game_s: int, concurrency: int
+) -> dict[str, object]:
+    """Immutable expectations later checked against effective runtime evidence."""
+    return {
+        "model": QWEN38_MODEL_NAME,
+        "temperature": float(temperature),
+        "top_p": 0.95,
+        "top_k": 20,
+        "seed": int(seed),
+        "context_window": 32768,
+        "max_output_tokens": None,
+        "stop_tokens": [],
+        "thinking": True,
+        "multimodal_upscale": int(upscale),
+        "tool_steps": None,
+        "tool_timeout_s": 30,
+        "tool_output_tokens": 1024,
+        "yield_seconds": 60.0,
+        "request_timeout_s": 900.0,
+        "retry_policy": "context_overflow_single_retry",
+        "cancellation_policy": "benchmark_no_soft_end_time",
+        "per_game_s": float(per_game_s),
+        "max_actions_per_game": None,
+        "concurrency": int(concurrency),
+        "quantization": "unknown_not_exposed_by_models",
+        "dtype": "unknown_not_exposed_by_models",
+        "tokenizer_sha256": "unknown_remote_runtime_not_exposed",
+        "processor_sha256": "unknown_remote_runtime_not_exposed",
+        "tool_parser": "unknown_remote_runtime_not_exposed",
+        "reasoning_parser": "unknown_remote_runtime_not_exposed",
+        "chat_template_sha256": "unknown_remote_runtime_not_exposed",
+        "vllm_version": "unknown_remote_runtime_not_exposed",
+        "runtime_versions_status": "ineligible_unknown_remote_runtime",
+        "launch_flags": "unknown_remote_runtime_not_exposed",
+        "scorecard_cleanup_mode": "local_server_does_not_start_cleanup_loop",
+    }
+
+
+def load_arm_provenance(manifest_path: Path, experimental_arm: str) -> dict[str, object]:
+    """Load immutable IDs and expectations; CLI arguments never supply them."""
+    try:
+        from qwen38_result_contract import (  # type: ignore[import-not-found]
+            block_expectation_from_dict, canonical_contract_sha256)
+    except ModuleNotFoundError:
+        from offkaggle.qwen38_result_contract import (
+            block_expectation_from_dict, canonical_contract_sha256)
+    payload = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    block = block_expectation_from_dict(payload["contract"])
+    matches = [arm for arm in block.arms if arm.experimental_arm == experimental_arm]
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"manifest must contain exactly one arm {experimental_arm!r}, got {len(matches)}")
+    arm = matches[0]
+    return {
+        "schema_version": 2,
+        "block_id": arm.block_id,
+        "run_id": arm.run_id,
+        "experimental_arm": arm.experimental_arm,
+        "runner_arm": arm.runner_arm,
+        "contract_sha256": canonical_contract_sha256(arm),
+        "arm_root": str(arm.arm_root),
+        "source_ids": list(arm.source_ids),
+        "clone_map": [list(pair) for pair in arm.clone_map],
+        "expected_model": arm.model,
+        "expected_config": dict(arm.config),
+        "expected_hashes": dict(arm.mandatory_hashes),
+    }
 
 
 def isolate_solver_artifacts(solver: object, workdir: Path) -> Path:
@@ -447,6 +619,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="derate if the endpoint saturates — but a derated "
                              "wave cannot certify (geometry contract)")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--contract-manifest", type=Path,
+                        help="immutable screen manifest written before launch")
+    parser.add_argument("--experimental-arm",
+                        help="experimental arm name in --contract-manifest")
     parser.add_argument("--games", default="",
                         help="comma-separated official game stems for a screening subset")
     parser.add_argument("--analyzer-temperature", type=float)
@@ -460,6 +636,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.token and not args.host_check:
         parser.error("--token or $ARC3_VLLM_TOKEN is required")
+    if args.contract_manifest is None or not args.experimental_arm:
+        parser.error("--contract-manifest and --experimental-arm are required")
+    try:
+        provenance = load_arm_provenance(
+            args.contract_manifest, args.experimental_arm)
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+        parser.error(f"cannot load immutable arm provenance: {exc}")
+    if provenance["runner_arm"] != args.arm:
+        parser.error("--arm does not match immutable manifest runner_arm")
+    if provenance["expected_model"] != SERVED_MODEL_NAME:
+        parser.error("effective imported served model does not match immutable manifest")
+    if Path(provenance["arm_root"]).resolve(strict=False) != args.out.resolve(strict=False):
+        parser.error("--out does not match immutable manifest arm_root")
     token = args.token or "host-check-placeholder"
     base_url = args.base_url.rstrip("/")
     if not base_url.endswith("/v1"):
@@ -484,6 +673,21 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
     _install_env(args.arm, base_url, token, out_dir, overrides)
     _install_paths()
+    environment_root = Path(os.environ["ARC_ENVIRONMENTS_DIR"])
+    revision = toolkit_revision()
+    provenance["actual_hashes"] = {
+        **identity_code_hashes(Path(__file__).resolve()),
+        "environment_manifest_sha256": environment_manifest_sha256(environment_root),
+        "toolkit_revision_sha256": hashlib.sha256(revision.encode("utf-8")).hexdigest(),
+    }
+    provenance["actual_environment"] = {
+        "root": str(environment_root.resolve(strict=False)),
+        "manifest_sha256": provenance["actual_hashes"]["environment_manifest_sha256"],
+        "toolkit_revision": revision,
+        "full_game_ids": list(full_environment_ids(environment_root)),
+    }
+    if provenance["actual_hashes"] != provenance["expected_hashes"]:
+        raise RuntimeError("effective code/environment digests drifted from immutable manifest")
 
     from patch_closure_config import GEOMETRY  # the registered contract
     geometry = {"clones": args.clones, "per_game_s": args.per_game_s,
@@ -518,7 +722,8 @@ def main(argv: list[str] | None = None) -> int:
         patch_sha256=patch_sha,
         reading=contract["reading"],
         behav_report=state["behav_probe"].report,
-        behav_assert=state["behav_probe"].assert_observed))
+        behav_assert=state["behav_probe"].assert_observed,
+        provenance=provenance))
 
     _post_asserts(args.arm, result, geometry)
     artifact = out_dir / RESULT_FILENAME
