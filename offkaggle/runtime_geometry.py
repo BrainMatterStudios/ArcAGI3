@@ -188,6 +188,17 @@ _TIMESTAMP_KINDS_BY_DOMAIN: dict[str, frozenset[str]] = {
     ),
     "game": frozenset({"game_lifecycle_start", "game_lifecycle_end"}),
 }
+_AUTHORIZED_DURATION_PAIRS: frozenset[tuple[str, str, str]] = frozenset(
+    {
+        ("harness", "harness_wait_start", "harness_slot_launch"),
+        ("harness", "harness_slot_launch", "harness_slot_completion"),
+        ("client", "client_request_start", "client_response"),
+        ("endpoint", "endpoint_request_received", "endpoint_service_start"),
+        ("endpoint", "endpoint_service_start", "endpoint_service_end"),
+        ("endpoint", "endpoint_generation_start", "endpoint_generation_end"),
+        ("game", "game_lifecycle_start", "game_lifecycle_end"),
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -309,9 +320,6 @@ def derive_same_clock_duration(
     start: Timestamp,
     end: Timestamp,
     *,
-    expected_domain: TimestampDomain,
-    expected_start_kind: TimestampKind,
-    expected_end_kind: TimestampKind,
     provenance: str,
 ) -> TelemetryComponent:
     """Derive a duration from one explicitly authorized semantic pair."""
@@ -319,13 +327,10 @@ def derive_same_clock_duration(
     if not isinstance(start, Timestamp) or not isinstance(end, Timestamp):
         raise TypeError("start and end must be Timestamp values")
     _nonblank_string(provenance, "provenance")
-    if start.domain != expected_domain or end.domain != expected_domain:
+    pair = (start.domain, start.kind, end.kind)
+    if start.domain != end.domain or pair not in _AUTHORIZED_DURATION_PAIRS:
         raise ValueError(
-            f"duration endpoints must belong to expected domain {expected_domain!r}"
-        )
-    if start.kind != expected_start_kind or end.kind != expected_end_kind:
-        raise ValueError(
-            "duration endpoint kind does not match its authorized semantic pair"
+            "duration endpoints do not form an authorized semantic pair"
         )
     if start.clock_id != end.clock_id:
         raise ValueError("duration endpoints must use the same clock")
@@ -397,9 +402,6 @@ def _paired_duration(
     return derive_same_clock_duration(
         start,
         end,
-        expected_domain=expected_domain,
-        expected_start_kind=expected_start_kind,
-        expected_end_kind=expected_end_kind,
         provenance=provenance,
     )
 
@@ -603,6 +605,13 @@ def schedule_fifo(
     reserve = _finite_nonnegative(reserve_s, "reserve_s")
     if reserve > deadline:
         raise ValueError("reserve_s cannot exceed deadline_s")
+    effective_deadline = deadline - reserve
+    if not math.isfinite(effective_deadline):
+        raise ValueError("derived effective deadline must remain finite")
+    if reserve > 0 and effective_deadline >= deadline:
+        raise ValueError(
+            "positive reserve must reduce the derived effective deadline"
+        )
     if reserve > 0:
         if reserve_label is None:
             raise ValueError("reserve_label is required when reserve_s is positive")
@@ -630,7 +639,6 @@ def schedule_fifo(
     if len(names) != len(set(names)):
         raise ValueError("job names must be unique within a schedule")
 
-    effective_deadline = deadline - reserve
     slots = [(0.0, slot_index) for slot_index in range(concurrency)]
     heapq.heapify(slots)
     scheduled: list[ScheduledJob] = []

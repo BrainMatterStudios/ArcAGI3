@@ -233,6 +233,18 @@ def test_nonzero_reserve_requires_explicit_label_and_provenance() -> None:
         )
 
 
+def test_positive_reserve_must_reduce_effective_deadline_in_float_arithmetic() -> None:
+    with pytest.raises(ValueError, match="effective deadline"):
+        schedule_fifo(
+            [],
+            concurrency=1,
+            deadline_s=1e308,
+            reserve_s=1,
+            reserve_label="absorbed-reserve-probe",
+            reserve_provenance="max-float regression",
+        )
+
+
 def test_zero_reserve_has_clear_default_scenario_identity() -> None:
     report = schedule_fifo([], concurrency=1, deadline_s=10)
 
@@ -346,9 +358,6 @@ def test_same_clock_timestamps_can_derive_a_duration() -> None:
             "client_response",
             "response log",
         ),
-        expected_domain="client",
-        expected_start_kind="client_request_start",
-        expected_end_kind="client_response",
         provenance="request/response timestamps",
     )
 
@@ -374,15 +383,12 @@ def test_different_clock_timestamps_cannot_be_subtracted() -> None:
                 "client_response",
                 "server log",
             ),
-            expected_domain="client",
-            expected_start_kind="client_request_start",
-            expected_end_kind="client_response",
             provenance="invalid cross-clock duration",
         )
 
 
 def test_same_clock_with_wrong_semantic_kind_cannot_be_subtracted() -> None:
-    with pytest.raises(ValueError, match="kind"):
+    with pytest.raises(ValueError, match="authorized"):
         derive_same_clock_duration(
             Timestamp(
                 10,
@@ -398,10 +404,28 @@ def test_same_clock_with_wrong_semantic_kind_cannot_be_subtracted() -> None:
                 "client_request_start",
                 "second",
             ),
-            expected_domain="client",
-            expected_start_kind="client_request_start",
-            expected_end_kind="client_response",
             provenance="semantically invalid pair",
+        )
+
+
+def test_caller_cannot_authorize_an_unsupported_semantic_pair() -> None:
+    with pytest.raises(ValueError, match="authorized"):
+        derive_same_clock_duration(
+            Timestamp(
+                10,
+                "endpoint-monotonic",
+                "endpoint",
+                "endpoint_service_end",
+                "service end",
+            ),
+            Timestamp(
+                12,
+                "endpoint-monotonic",
+                "endpoint",
+                "endpoint_generation_end",
+                "generation end",
+            ),
+            provenance="caller-invented authority",
         )
 
 
