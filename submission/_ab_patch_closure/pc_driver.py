@@ -464,6 +464,21 @@ def pc_load_baselines(env_dir):
     return out
 
 
+def _pc_make_wave_benchmark(benchmark_module, bm, games, arm):
+    """Carry the caller's isolated artifact root into the played benchmark."""
+    job_dir = getattr(bm.solver, "job_dir", None)
+    if job_dir is None:
+        raise RuntimeError("[pc] solver job_dir missing before wave construction")
+    wave_bm = benchmark_module.Benchmark(
+        label=f"pc_{arm}", games=games, solver=bm.solver, n_passes=1,
+        job_dir=job_dir)
+    if wave_bm.job_dir != job_dir:
+        raise RuntimeError(
+            f"[pc] wave benchmark dropped isolated job_dir: "
+            f"expected={job_dir} actual={wave_bm.job_dir}")
+    return wave_bm
+
+
 # --- main -----------------------------------------------------------------------
 
 
@@ -628,8 +643,8 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
             stage["s"] = "run"
             games = [taaf.game_api.GameAPI(env_name=c, arcade_spec=srv.arcade_spec)
                      for c in clones]
-            wave_bm = taaf.benchmark.Benchmark(
-                label=f"pc_{arm}", games=games, solver=bm.solver, n_passes=1)
+            wave_bm = _pc_make_wave_benchmark(
+                taaf.benchmark, bm, games, arm)
             for attr in ("max_runtime_s_per_game", "max_runtime_s"):
                 if hasattr(wave_bm.solver, attr):
                     setattr(wave_bm.solver, attr, float(geometry["per_game_s"]))

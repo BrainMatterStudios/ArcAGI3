@@ -36,6 +36,15 @@ def load_qwen38_serve_module():
     return module
 
 
+def load_pc_driver_module():
+    path = run_wave.AB / "pc_driver.py"
+    spec = importlib.util.spec_from_file_location("qwen38_test_pc_driver", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_parse_focus_games_preserves_requested_order() -> None:
     assert run_wave.parse_focus_games("ar25,cd82,ft09") == (
         "ar25",
@@ -153,6 +162,22 @@ def test_solver_artifacts_are_isolated_under_the_arm_workdir(tmp_path: Path) -> 
 
     assert path == tmp_path / "control-run" / "taaf_harness_artifacts"
     assert solver.job_dir == path
+
+
+def test_wave_benchmark_preserves_isolated_solver_job_dir(tmp_path: Path) -> None:
+    import taaf.benchmark
+
+    driver = load_pc_driver_module()
+    isolated = tmp_path / "control" / "taaf_harness_artifacts"
+    solver = SimpleNamespace(job_dir=isolated)
+    source_benchmark = SimpleNamespace(solver=solver)
+
+    wave = driver._pc_make_wave_benchmark(
+        taaf.benchmark, source_benchmark, [], "shipped"
+    )
+
+    assert wave.job_dir == isolated
+    assert wave.solver is solver
 
 
 def test_qwen38_web_function_timeout_covers_long_analyzer_calls() -> None:
