@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from enum import IntEnum
 import ast
 import hashlib
 import inspect
@@ -1189,3 +1190,49 @@ def test_unhashable_non_string_action_ids_are_stable_validation_errors(
     bad = {"history": [{"action": {"id": action_id, "data": {}}}]}
     with pytest.raises(ValueError, match="action.id is invalid"):
         canonical_action_history(bad)
+
+
+def test_canonical_actions_accept_runtime_reset_with_exact_empty_data() -> None:
+    assert canonical_action_history({
+        "history": [{"action": {"id": "RESET", "data": {}}}],
+    }) == ({"index": 1, "action_id": "RESET", "data": {}},)
+    with pytest.raises(ValueError, match="RESET data must be empty"):
+        canonical_action_history({
+            "history": [{"action": {"id": "RESET", "data": {"x": 1}}}],
+        })
+
+
+def test_canonical_actions_fail_closed_if_runtime_enum_drifts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import arcengine
+
+    class DriftedGameAction(IntEnum):
+        ACTION1 = 1
+        ACTION2 = 2
+
+    monkeypatch.setattr(arcengine, "GameAction", DriftedGameAction)
+    with pytest.raises(ValueError, match="runtime GameAction enum does not match"):
+        canonical_action_history({
+            "history": [{"action": {"id": "ACTION2", "data": {}}}],
+        })
+
+
+@pytest.mark.parametrize(
+    "bad_apl", [[True, 0], [1.0, 0.0]], ids=("bool", "float"),
+)
+def test_attest_replay_rejects_nonliteral_benchmark_action_counts(
+    tmp_path: Path, bad_apl: list[object],
+) -> None:
+    fixture = _strict_replay_fixture(tmp_path)
+    benchmark = json.loads(Path(fixture["benchmark_path"]).read_text(encoding="utf-8"))
+    benchmark["game_runs"][0]["actions_per_level"] = bad_apl
+    Path(fixture["benchmark_path"]).write_text(json.dumps(benchmark), encoding="utf-8")
+
+    with pytest.raises(
+        ValueError, match="benchmark actions_per_level must be a literal list",
+    ):
+        attest_replay(
+            **_strict_attest_kwargs(fixture),
+            replay_runner=lambda *args, **kwargs: _strict_outcome(),
+        )

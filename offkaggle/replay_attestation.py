@@ -31,7 +31,9 @@ from typing import Any, Callable, Iterable, Mapping
 REPLAY_SCHEMA_VERSION = 1
 ACTION_HISTORY_DOMAIN = b"arcagi3-finalist-action-history-v1\0"
 ATTESTATION_DOMAIN = b"arcagi3-finalist-replay-attestation-v1\0"
-VALID_ACTION_IDS = frozenset(f"ACTION{index}" for index in range(1, 8))
+SUPPORTED_ACTION_IDS = frozenset(
+    {"RESET"} | {f"ACTION{index}" for index in range(1, 8)}
+)
 MAX_FUTURE_SKEW = timedelta(minutes=5)
 MAX_CONTRACT_INTEGER = (1 << 63) - 1
 SCORECARD_PROJECTION_DOMAIN = b"arcagi3-finalist-scorecard-projection-v1\0"
@@ -114,8 +116,25 @@ def _canonical_json(value: Any) -> bytes:
     ).encode("ascii")
 
 
+def _runtime_action_ids() -> frozenset[str]:
+    """Fail closed if the loaded engine action enum drifts from this adapter."""
+    arcengine = importlib.import_module("arcengine")
+    game_action = getattr(arcengine, "GameAction", None)
+    members = getattr(game_action, "__members__", None)
+    if not isinstance(members, Mapping) or any(
+        not isinstance(name, str) for name in members
+    ):
+        raise ValueError("runtime GameAction enum members are invalid")
+    names = frozenset(members)
+    if names != SUPPORTED_ACTION_IDS:
+        raise ValueError(
+            "runtime GameAction enum does not match supported replay actions")
+    return names
+
+
 def canonical_action_history(game_run: Any) -> tuple[dict[str, Any], ...]:
     """Validate and project one benchmark GameRun's ordered engine actions."""
+    runtime_action_ids = _runtime_action_ids()
     if not isinstance(game_run, Mapping) or not isinstance(game_run.get("history"), list):
         raise ValueError("game run must contain a history list")
     out: list[dict[str, Any]] = []
@@ -127,7 +146,7 @@ def canonical_action_history(game_run: Any) -> tuple[dict[str, Any], ...]:
             raise ValueError(f"history[{index - 1}].action schema is not exact")
         action_id = action.get("id")
         data = action.get("data")
-        if not isinstance(action_id, str) or action_id not in VALID_ACTION_IDS:
+        if not isinstance(action_id, str) or action_id not in runtime_action_ids:
             raise ValueError(f"history[{index - 1}].action.id is invalid")
         if not isinstance(data, Mapping):
             raise ValueError(f"history[{index - 1}].action.data is not an object")
@@ -535,6 +554,18 @@ def _exact_int(value: Any) -> bool:
     return type(value) is int and 0 <= value <= MAX_CONTRACT_INTEGER
 
 
+def _benchmark_actions_per_level(game_run: Mapping[str, Any]) -> list[int]:
+    apl = game_run.get("actions_per_level")
+    if (
+        not isinstance(apl, list)
+        or any(not _exact_int(item) for item in apl)
+    ):
+        raise ValueError(
+            "benchmark actions_per_level must be a literal list of bounded "
+            "nonnegative built-in integers")
+    return apl
+
+
 def _require_outcome_parity(
     outcome: ReplayOutcome, row: Mapping[str, Any], game_run: Mapping[str, Any],
 ) -> None:
@@ -543,6 +574,7 @@ def _require_outcome_parity(
     Competition benchmark ``final_score`` is intentionally zero/redacted when
     baselines are hidden, so it is not a score authority.
     """
+    benchmark_apl = _benchmark_actions_per_level(game_run)
     comparisons = (
         ("stored result score", _normalized_score(row.get("score")),
          _normalized_score(outcome.score)),
@@ -556,7 +588,7 @@ def _require_outcome_parity(
          outcome.levels_completed),
         ("benchmark number_of_levels", game_run.get("number_of_levels"),
          outcome.levels_total),
-        ("benchmark actions_per_level", game_run.get("actions_per_level"),
+        ("benchmark actions_per_level", benchmark_apl,
          list(outcome.actions_per_level)),
     )
     for label, observed, expected in comparisons:
@@ -567,7 +599,7 @@ def _require_outcome_parity(
     canonical_count = len(canonical_action_history(game_run))
     if canonical_count != outcome.action_count:
         raise ValueError("benchmark history action count does not match fresh scorecard")
-    if sum(game_run.get("actions_per_level") or ()) != canonical_count:
+    if sum(benchmark_apl) != canonical_count:
         raise ValueError("benchmark actions_per_level does not match history action count")
     for label, value in (
         ("stored result levels_completed", row.get("levels_completed")),
