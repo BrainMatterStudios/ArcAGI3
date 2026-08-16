@@ -1,17 +1,18 @@
 from __future__ import annotations
 
-import hashlib
 import importlib.util
+import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 import sys
+import threading
 
 import pytest
 
 
 def _load_module():
     path = Path(__file__).with_name("evaluation_panels.py")
-    assert path.is_file(), f"missing evaluation panels module: {path}"
     spec = importlib.util.spec_from_file_location("qwen38_test_evaluation_panels", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -21,84 +22,130 @@ def _load_module():
 
 
 panels = _load_module()
-AccessLedger = panels.AccessLedger
-PanelAccessError = panels.PanelAccessError
+AccessDenied = panels.AccessDenied
+AnchoredLedgerBackend = panels.AnchoredLedgerBackend
+MemoryRootAnchor = panels.MemoryRootAnchor
+PanelAccessController = panels.PanelAccessController
 PinnedEnvironment = panels.PinnedEnvironment
+PrivilegedPanelStore = panels.PrivilegedPanelStore
+StaleLedgerRoot = panels.StaleLedgerRoot
 audit_panel_capacity = panels.audit_panel_capacity
 create_split_manifest = panels.create_split_manifest
 
 
+CAPABILITY = b"literal-external-capability"
+SIGNING_KEY = b"literal-external-signing-key-32b"
 OFFICIAL_IDS = tuple(f"official-protected-{index:02d}" for index in range(18))
 
 
 def _pin(tmp_path: Path, identity: str, family: str, body: bytes) -> PinnedEnvironment:
     path = tmp_path / f"{identity}.env"
     path.write_bytes(body)
-    return PinnedEnvironment.from_file(identity=identity, family=family, path=path)
+    return PinnedEnvironment.from_path(identity=identity, family=family, path=path)
 
 
-def test_family_cannot_cross_development_and_final_folds(tmp_path: Path) -> None:
-    records = (
-        _pin(tmp_path, "literal-dev-a", "literal-family-a", b"one"),
-        _pin(tmp_path, "literal-final-a", "literal-family-a", b"two"),
+def _records(tmp_path: Path, family_sizes: tuple[int, ...]) -> tuple[PinnedEnvironment, ...]:
+    records = []
+    for family_index, size in enumerate(family_sizes):
+        for member in range(size):
+            records.append(_pin(
+                tmp_path,
+                f"literal-{family_index}-{member}",
+                f"family-{family_index}",
+                f"body-{family_index}-{member}".encode(),
+            ))
+    return tuple(records)
+
+
+def _ready_bundle(tmp_path: Path):
+    records = _records(tmp_path, (2, 2))
+    store = PrivilegedPanelStore(
+        external_key=b"literal-sealing-key-with-enough-entropy",
+        capability_token=CAPABILITY,
+        allow_unblinding=True,
     )
+    bundle = create_split_manifest(
+        records,
+        development_ids=("literal-0-0", "literal-0-1"),
+        final_ids=("literal-1-0", "literal-1-1"),
+        protected_official_ids=OFFICIAL_IDS,
+        minimum_games_per_fold=2,
+        privileged_store=store,
+        capability=CAPABILITY,
+    )
+    return records, store, bundle
 
-    with pytest.raises(ValueError, match="family leakage"):
-        create_split_manifest(
-            records,
-            development_ids=("literal-dev-a",),
-            final_ids=("literal-final-a",),
-            minimum_games_per_fold=1,
-            protected_official_ids=OFFICIAL_IDS,
+
+def _backend(tmp_path: Path, *, allow_unblinding: bool = True):
+    anchor = MemoryRootAnchor()
+    backend = AnchoredLedgerBackend(
+        tmp_path / "ledger.json",
+        anchor=anchor,
+        signing_key=SIGNING_KEY,
+        capability_token=CAPABILITY,
+        allow_unblinding=allow_unblinding,
+    )
+    return anchor, backend
+
+
+def test_public_view_is_random_and_has_no_dictionary_or_tuple_oracle(tmp_path: Path) -> None:
+    records = _records(tmp_path, (2, 2))
+    first_store = PrivilegedPanelStore(
+        external_key=b"first-literal-sealing-key-32-bytes",
+        capability_token=CAPABILITY,
+        allow_unblinding=True,
+    )
+    second_store = PrivilegedPanelStore(
+        external_key=b"second-literal-sealing-key-32-byte",
+        capability_token=CAPABILITY,
+        allow_unblinding=True,
+    )
+    kwargs = dict(
+        records=records,
+        development_ids=("literal-0-0", "literal-0-1"),
+        final_ids=("literal-1-0", "literal-1-1"),
+        protected_official_ids=OFFICIAL_IDS,
+        minimum_games_per_fold=2,
+        capability=CAPABILITY,
+    )
+    first = create_split_manifest(privileged_store=first_store, **kwargs)
+    second = create_split_manifest(privileged_store=second_store, **kwargs)
+
+    first_public = first.public_view.to_dict()
+    visible = json.dumps(first_public, sort_keys=True)
+    assert first.public_view.opaque_panel_id != second.public_view.opaque_panel_id
+    assert "sha256" not in visible
+    assert "commit" not in visible
+    assert all(identity not in visible for identity in OFFICIAL_IDS)
+    assert all(record.identity not in visible for record in records)
+    assert not hasattr(first.public_view, "final_ids")
+    assert not hasattr(first.public_view, "protected_official_ids")
+    assert not hasattr(first.sealed_handle, "final_ids")
+    assert not hasattr(first.sealed_handle, "protected_official_ids")
+
+
+def test_candidate_universe_enumeration_cannot_reproduce_public_identifier(tmp_path: Path) -> None:
+    records, _, bundle = _ready_bundle(tmp_path)
+    observed = bundle.public_view.opaque_panel_id
+    guesses = {
+        hashlib.sha256(json.dumps(
+            sorted(record.identity for record in subset),
+            separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+        for subset in (
+            records[:1], records[:2], records[1:3], records[2:], records
         )
+    }
+    assert observed not in guesses
 
 
-def test_manifest_pins_content_and_detects_later_drift(tmp_path: Path) -> None:
-    records = tuple(
-        _pin(tmp_path, f"literal-{index}", f"family-{index}", f"body-{index}".encode())
-        for index in range(4)
-    )
-    manifest = create_split_manifest(
-        records,
-        development_ids=("literal-0", "literal-1"),
-        final_ids=("literal-2", "literal-3"),
-        minimum_games_per_fold=2,
-        protected_official_ids=OFFICIAL_IDS,
-    )
-    first_digest = manifest.manifest_sha256
+def test_insufficient_panel_assigns_no_sealed_or_final_identity(tmp_path: Path) -> None:
+    records = _records(tmp_path, tuple(1 for _ in range(13)))
+    bundle = audit_panel_capacity(records, minimum_games_per_fold=7)
 
-    assert manifest.verify_content() == ()
-    assert create_split_manifest(
-        records,
-        development_ids=("literal-0", "literal-1"),
-        final_ids=("literal-2", "literal-3"),
-        minimum_games_per_fold=2,
-        protected_official_ids=OFFICIAL_IDS,
-    ).manifest_sha256 == first_digest
-
-    records[0].path.write_bytes(b"changed")
-    assert manifest.verify_content() == ("content_hash_mismatch",)
-
-
-def test_thirteen_games_fail_closed_without_assigning_final_fold(tmp_path: Path) -> None:
-    records = tuple(
-        _pin(tmp_path, f"literal-{index:02d}", f"family-{index:02d}", b"x")
-        for index in range(13)
-    )
-
-    manifest = audit_panel_capacity(
-        records,
-        minimum_games_per_fold=7,
-        protected_official_ids=OFFICIAL_IDS,
-    )
-
-    assert manifest.status == "insufficient_panel"
-    assert manifest.final_state == "unopened"
-    assert manifest.development_count == 0
-    assert manifest.final_count == 0
-    assert manifest.ordinary_summary() == {
+    assert bundle.public_view.to_dict() == {
+        "opaque_panel_id": bundle.public_view.opaque_panel_id,
         "status": "insufficient_panel",
-        "manifest_sha256": manifest.manifest_sha256,
         "candidate_game_count": 13,
         "candidate_family_count": 13,
         "development_game_count": 0,
@@ -110,98 +157,37 @@ def test_thirteen_games_fail_closed_without_assigning_final_fold(tmp_path: Path)
             "identity_exposure": "withheld",
         },
     }
+    assert bundle.sealed_handle is None
 
 
-def test_aggregate_access_reveals_no_identity_and_unblinding_retires_fold(
-    tmp_path: Path,
-) -> None:
-    records = tuple(
-        _pin(tmp_path, f"literal-{index}", f"family-{index}", f"v{index}".encode())
-        for index in range(4)
+def test_exact_family_partition_finds_8_and_7_for_4_2_8_1(tmp_path: Path) -> None:
+    records = _records(tmp_path, (4, 2, 8, 1))
+    store = PrivilegedPanelStore(
+        external_key=b"literal-exact-partition-key-32-byte",
+        capability_token=CAPABILITY,
+        allow_unblinding=True,
     )
-    manifest = create_split_manifest(
+
+    bundle = audit_panel_capacity(
         records,
-        development_ids=("literal-0", "literal-1"),
-        final_ids=("literal-2", "literal-3"),
-        minimum_games_per_fold=2,
+        minimum_games_per_fold=7,
+        privileged_store=store,
         protected_official_ids=OFFICIAL_IDS,
+        capability=CAPABILITY,
     )
-    ledger_path = tmp_path / "ledger.json"
-    ledger_path.write_text('{"schema_version":1,"events":[]}', encoding="utf-8")
-    ledger = AccessLedger(ledger_path)
 
-    summary = ledger.record_aggregate_access(
-        manifest,
-        control_mean=10.0,
-        candidate_mean=12.5,
-        exact_score_delta=2.5,
-        game_count=2,
-    )
-    visible = json.dumps(summary, sort_keys=True) + ledger_path.read_text(encoding="utf-8")
-    assert "literal-2" not in visible
-    assert "literal-3" not in visible
-    assert summary == {
-        "access": "aggregate_only",
-        "panel": "final",
-        "game_count": 2,
-        "control_mean": 10.0,
-        "candidate_mean": 12.5,
-        "exact_score_delta": 2.5,
-        "final_state": "unopened",
-    }
-
-    assert ledger.unblind_per_game(manifest) == ("literal-2", "literal-3")
-    assert ledger.state_for(manifest) == "retired"
-    retired_ledger = ledger_path.read_text(encoding="utf-8")
-    assert "literal-2" not in retired_ledger
-    assert "literal-3" not in retired_ledger
-    with pytest.raises(PanelAccessError, match="retired"):
-        ledger.unblind_per_game(manifest)
-    with pytest.raises(PanelAccessError, match="retired"):
-        ledger.record_aggregate_access(
-            manifest,
-            control_mean=1.0,
-            candidate_mean=1.0,
-            exact_score_delta=0.0,
-            game_count=2,
-        )
+    assert bundle.public_view.status == "ready"
+    assert sorted((
+        bundle.public_view.development_game_count,
+        bundle.public_view.final_game_count,
+    )) == [7, 8]
+    private = store.resolve_private(bundle.sealed_handle, capability=CAPABILITY)
+    dev_families = {item.family for item in private.records if item.identity in private.development_ids}
+    final_families = {item.family for item in private.records if item.identity in private.final_ids}
+    assert dev_families.isdisjoint(final_families)
 
 
-def test_ledger_rejects_tampering_without_echoing_panel_identities(tmp_path: Path) -> None:
-    records = tuple(
-        _pin(tmp_path, f"literal-{index}", f"family-{index}", b"same")
-        for index in range(4)
-    )
-    manifest = create_split_manifest(
-        records,
-        development_ids=("literal-0", "literal-1"),
-        final_ids=("literal-2", "literal-3"),
-        minimum_games_per_fold=2,
-        protected_official_ids=OFFICIAL_IDS,
-    )
-    ledger_path = tmp_path / "ledger.json"
-    ledger_path.write_text('{"schema_version":1,"events":[]}', encoding="utf-8")
-    ledger = AccessLedger(ledger_path)
-    ledger.record_aggregate_access(
-        manifest,
-        control_mean=1.0,
-        candidate_mean=2.0,
-        exact_score_delta=1.0,
-        game_count=2,
-    )
-    payload = json.loads(ledger_path.read_text(encoding="utf-8"))
-    payload["events"][0]["event_sha256"] = hashlib.sha256(b"tampered").hexdigest()
-    ledger_path.write_text(json.dumps(payload), encoding="utf-8")
-
-    with pytest.raises(PanelAccessError) as caught:
-        ledger.state_for(manifest)
-    assert "literal-2" not in str(caught.value)
-    assert "literal-3" not in str(caught.value)
-
-
-def test_environment_directory_hash_covers_metadata_but_ignores_runtime_cache(
-    tmp_path: Path,
-) -> None:
+def test_directory_pin_covers_metadata_and_ignores_runtime_cache(tmp_path: Path) -> None:
     environment = tmp_path / "literal-environment"
     environment.mkdir()
     (environment / "game.py").write_text("VALUE = 1\n", encoding="utf-8")
@@ -209,42 +195,214 @@ def test_environment_directory_hash_covers_metadata_but_ignores_runtime_cache(
     pin = PinnedEnvironment.from_path(
         identity="literal-env", family="literal-family", path=environment
     )
-
-    cache = environment / "__pycache__"
-    cache.mkdir()
-    (cache / "game.pyc").write_bytes(b"runtime-specific")
+    (environment / "__pycache__").mkdir()
+    (environment / "__pycache__" / "game.pyc").write_bytes(b"runtime-specific")
     assert pin.verify_content() is True
-
     (environment / "metadata.json").write_text('{"title":"changed"}', encoding="utf-8")
     assert pin.verify_content() is False
 
 
-def test_official_validation_is_pinned_but_withheld_from_ordinary_summary(
-    tmp_path: Path,
-) -> None:
-    records = tuple(
-        _pin(tmp_path, f"literal-{index}", f"family-{index}", b"pin")
-        for index in range(4)
+def test_missing_or_invalid_capability_cannot_seal_or_access(tmp_path: Path) -> None:
+    records = _records(tmp_path, (2, 2))
+    store = PrivilegedPanelStore(
+        external_key=b"literal-capability-sealing-key-32b",
+        capability_token=CAPABILITY,
+        allow_unblinding=True,
     )
-    manifest = create_split_manifest(
-        records,
-        development_ids=("literal-0", "literal-1"),
-        final_ids=("literal-2", "literal-3"),
-        minimum_games_per_fold=2,
-        protected_official_ids=OFFICIAL_IDS,
-    )
-
-    visible = json.dumps(manifest.ordinary_summary(), sort_keys=True)
-    assert manifest.protected_official_sha256 == hashlib.sha256(
-        json.dumps(list(OFFICIAL_IDS), separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    assert all(identity not in visible for identity in OFFICIAL_IDS)
-
-    with pytest.raises(ValueError, match="exactly 18"):
+    with pytest.raises(AccessDenied):
         create_split_manifest(
             records,
-            development_ids=("literal-0", "literal-1"),
-            final_ids=("literal-2", "literal-3"),
+            development_ids=("literal-0-0", "literal-0-1"),
+            final_ids=("literal-1-0", "literal-1-1"),
+            protected_official_ids=OFFICIAL_IDS,
             minimum_games_per_fold=2,
-            protected_official_ids=OFFICIAL_IDS[:-1],
+            privileged_store=store,
+            capability=b"wrong",
         )
+    _, backend = _backend(tmp_path)
+    with pytest.raises(AccessDenied):
+        backend.commit_spec(
+            panel_id="opaque-literal",
+            spec_sha256="a" * 64,
+            expected_root=backend.current_root(),
+            capability=b"wrong",
+        )
+
+    (tmp_path / "sealed").mkdir()
+    _, sealed_store, sealed_bundle = _ready_bundle(tmp_path / "sealed")
+    forged_handle = replace(sealed_bundle.sealed_handle, keyed_commitment="0" * 64)
+    with pytest.raises(AccessDenied, match="handle"):
+        sealed_store.resolve_private(forged_handle, capability=CAPABILITY)
+
+
+def test_pinned_content_drift_blocks_spec_commit_without_identity_error(tmp_path: Path) -> None:
+    records, store, bundle = _ready_bundle(tmp_path)
+    records[0].path.write_bytes(b"drifted-after-sealing")
+    _, backend = _backend(tmp_path)
+    controller = PanelAccessController(store=store, backend=backend)
+
+    with pytest.raises(AccessDenied) as caught:
+        controller.commit_spec(
+            bundle,
+            spec_sha256="9" * 64,
+            expected_root=backend.current_root(),
+            capability=CAPABILITY,
+        )
+    assert all(record.identity not in str(caught.value) for record in records)
+
+
+def test_aggregate_output_and_audit_ledger_have_no_sealed_identity(tmp_path: Path) -> None:
+    records, store, bundle = _ready_bundle(tmp_path)
+    _, backend = _backend(tmp_path)
+    controller = PanelAccessController(store=store, backend=backend)
+    committed = controller.commit_spec(
+        bundle,
+        spec_sha256="8" * 64,
+        expected_root=backend.current_root(),
+        capability=CAPABILITY,
+    )
+    summary, _ = controller.record_aggregate_access(
+        bundle,
+        spec_sha256="8" * 64,
+        expected_root=committed.new_root,
+        capability=CAPABILITY,
+        control_mean=1.0,
+        candidate_mean=2.0,
+        exact_score_delta=1.0,
+        game_count=2,
+    )
+    visible = json.dumps(summary, sort_keys=True) + backend.path.read_text(encoding="utf-8")
+    assert all(record.identity not in visible for record in records)
+    assert all(identity not in visible for identity in OFFICIAL_IDS)
+
+def test_default_local_authority_refuses_unblinding(tmp_path: Path) -> None:
+    _, store, bundle = _ready_bundle(tmp_path)
+    _, backend = _backend(tmp_path, allow_unblinding=False)
+    controller = PanelAccessController(store=store, backend=backend)
+    root = backend.current_root()
+    committed = controller.commit_spec(
+        bundle, spec_sha256="a" * 64, expected_root=root, capability=CAPABILITY
+    )
+    with pytest.raises(AccessDenied, match="permanent authority"):
+        controller.unblind_per_game(
+            bundle,
+            spec_sha256="a" * 64,
+            expected_root=committed.new_root,
+            capability=CAPABILITY,
+        )
+
+
+def test_unblinding_retires_before_resolving_and_stale_writer_fails(tmp_path: Path) -> None:
+    _, store, bundle = _ready_bundle(tmp_path)
+    _, backend = _backend(tmp_path)
+    controller = PanelAccessController(store=store, backend=backend)
+    initial = backend.current_root()
+    spec_receipt = controller.commit_spec(
+        bundle, spec_sha256="b" * 64, expected_root=initial, capability=CAPABILITY
+    )
+    identities = controller.unblind_per_game(
+        bundle,
+        spec_sha256="b" * 64,
+        expected_root=spec_receipt.new_root,
+        capability=CAPABILITY,
+    )
+    assert identities == ("literal-1-0", "literal-1-1")
+    assert backend.panel_state(bundle.public_view.opaque_panel_id) == "retired"
+    with pytest.raises(StaleLedgerRoot):
+        controller.record_aggregate_access(
+            bundle,
+            spec_sha256="b" * 64,
+            expected_root=spec_receipt.new_root,
+            capability=CAPABILITY,
+            control_mean=1.0,
+            candidate_mean=2.0,
+            exact_score_delta=1.0,
+            game_count=2,
+        )
+
+
+def test_concurrent_aggregate_and_unblind_use_one_atomic_cas(tmp_path: Path) -> None:
+    _, store, bundle = _ready_bundle(tmp_path)
+    _, backend = _backend(tmp_path)
+    controller = PanelAccessController(store=store, backend=backend)
+    receipt = controller.commit_spec(
+        bundle,
+        spec_sha256="c" * 64,
+        expected_root=backend.current_root(),
+        capability=CAPABILITY,
+    )
+    barrier = threading.Barrier(3)
+    outcomes: list[str] = []
+
+    def aggregate() -> None:
+        barrier.wait()
+        try:
+            controller.record_aggregate_access(
+                bundle,
+                spec_sha256="c" * 64,
+                expected_root=receipt.new_root,
+                capability=CAPABILITY,
+                control_mean=1.0,
+                candidate_mean=2.0,
+                exact_score_delta=1.0,
+                game_count=2,
+            )
+            outcomes.append("aggregate")
+        except StaleLedgerRoot:
+            outcomes.append("stale")
+
+    def unblind() -> None:
+        barrier.wait()
+        try:
+            controller.unblind_per_game(
+                bundle,
+                spec_sha256="c" * 64,
+                expected_root=receipt.new_root,
+                capability=CAPABILITY,
+            )
+            outcomes.append("unblind")
+        except StaleLedgerRoot:
+            outcomes.append("stale")
+
+    threads = [threading.Thread(target=aggregate), threading.Thread(target=unblind)]
+    for thread in threads:
+        thread.start()
+    barrier.wait()
+    for thread in threads:
+        thread.join()
+    assert sorted(outcomes) in (["aggregate", "stale"], ["stale", "unblind"])
+
+
+def test_valid_whole_chain_replacement_is_rejected_by_external_anchor(tmp_path: Path) -> None:
+    anchor, backend = _backend(tmp_path)
+    original = backend.commit_spec(
+        panel_id="opaque-original",
+        spec_sha256="d" * 64,
+        expected_root=backend.current_root(),
+        capability=CAPABILITY,
+    )
+
+    alternate_path = tmp_path / "alternate.json"
+    alternate = AnchoredLedgerBackend(
+        alternate_path,
+        anchor=MemoryRootAnchor(),
+        signing_key=SIGNING_KEY,
+        capability_token=CAPABILITY,
+        allow_unblinding=True,
+    )
+    alternate.commit_spec(
+        panel_id="opaque-alternate",
+        spec_sha256="e" * 64,
+        expected_root=alternate.current_root(),
+        capability=CAPABILITY,
+    )
+    backend.path.write_bytes(alternate_path.read_bytes())
+
+    with pytest.raises(AccessDenied, match="external anchor"):
+        backend.commit_spec(
+            panel_id="opaque-next",
+            spec_sha256="f" * 64,
+            expected_root=original.new_root,
+            capability=CAPABILITY,
+        )
+    assert anchor.read() == original.new_root
