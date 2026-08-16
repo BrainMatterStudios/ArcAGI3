@@ -28,9 +28,12 @@ try:  # Direct execution puts offkaggle itself on sys.path.
         ArmExpectation,
         BlockExpectation,
         COMPLETE_VALID_STATUS,
+        INELIGIBLE_PREFIX,
+        INELIGIBLE_STATUS,
         atomic_write_json,
         block_expectation_from_dict,
         canonical_contract_sha256,
+        canonical_endpoint_fingerprint,
         create_running_state,
         expectation_to_dict,
         validate_block_quarantine,
@@ -42,9 +45,12 @@ except ModuleNotFoundError:  # Importlib tests load this file outside the packag
         ArmExpectation,
         BlockExpectation,
         COMPLETE_VALID_STATUS,
+        INELIGIBLE_PREFIX,
+        INELIGIBLE_STATUS,
         atomic_write_json,
         block_expectation_from_dict,
         canonical_contract_sha256,
+        canonical_endpoint_fingerprint,
         create_running_state,
         expectation_to_dict,
         validate_block_quarantine,
@@ -279,14 +285,18 @@ def summarize_block(
         try:
             decoded = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
-            read_errors.append(f"{arm.experimental_arm}: cannot read result: {exc}")
+            read_errors.append(
+                f"{arm.experimental_arm}: result_read_failed:{type(exc).__name__}")
             continue
         results[arm.experimental_arm] = decoded
     violations = [*read_errors, *validate_block_results(expectation, results, result_paths)]
     if violations:
+        status = (INELIGIBLE_STATUS if all(
+            item.startswith(INELIGIBLE_PREFIX) for item in violations
+        ) else "invalid")
         return {
             "block_id": expectation.block_id,
-            "status": "invalid",
+            "status": status,
             "promotion_ready": False,
             "violations": violations,
         }
@@ -311,6 +321,7 @@ def build_block_expectation(
     if missing:
         raise RuntimeError(f"environment manifest lacks focus game IDs: {missing}")
     source_ids = tuple(by_stem[stem] for stem in FOCUS_GAMES)
+    environment_ids = tuple(environment["full_game_ids"])
     immutable_block_id = block_id or f"qwen38-{uuid.uuid4()}"
     runner_path = Path(specs[0].argv[1]) if specs else DEFAULT_RUNNER
     if not runner_path.is_absolute():
@@ -332,10 +343,11 @@ def build_block_expectation(
             block_id=immutable_block_id,
             run_id=f"{immutable_block_id}-{spec.name}-{uuid.uuid4()}",
             source_ids=source_ids,
+            environment_ids=environment_ids,
             clone_map=tuple((f"k{clone:03d}", source_id)
                             for clone, source_id in enumerate(source_ids)),
             geometry={"clones": spec.clones, "concurrency": spec.concurrency,
-                      "per_game_s": spec.per_game_s},
+                      "per_game_s": spec.per_game_s, "games": list(spec.games)},
             model=QWEN38_MODEL,
             config=registered_identity_config(
                 temperature=spec.temperature, seed=spec.seed, upscale=spec.upscale,
@@ -344,6 +356,7 @@ def build_block_expectation(
             arm_root=spec.output_root,
             result_root=spec.output_root,
             endpoint=spec.endpoint,
+            endpoint_fingerprint=canonical_endpoint_fingerprint(spec.endpoint),
             endpoint_policy="shared_allowed",
             run_start_utc=start.isoformat().replace("+00:00", "Z"),
             run_end_utc=end.isoformat().replace("+00:00", "Z"),
@@ -354,6 +367,7 @@ def build_block_expectation(
         created_utc=created,
         block_root=specs[0].output_root.parent if specs else Path("."),
         arm_roots={arm.experimental_arm: arm.arm_root for arm in arms},
+        environment_ids=environment_ids,
         arms=tuple(arms),
         allow_deadline_cancellation=False,
         promotion_mode=False,

@@ -28,7 +28,6 @@ import secrets as _pc_secrets
 import struct as _pc_struct
 import sys as _pc_sys
 import time as _pc_time
-import traceback as _pc_traceback
 import urllib.request as _pc_urlreq
 import urllib.parse as _pc_urlparse
 
@@ -143,7 +142,7 @@ def _pc_animation_probe(arm, arm_env):
     if present != expected:
         raise RuntimeError(
             f"[pc] arm {arm} animation prompt probe mismatch: present={present} "
-            f"expected={expected} (prompt tail: ...{prompt[-300:]!r})")
+            f"expected={expected}")
     return {"marker": "last_animation", "present": present, "expected": expected,
             "prompt_sha256": _hl.sha256(prompt.encode()).hexdigest(),
             "prompt_chars": len(prompt)}
@@ -311,23 +310,10 @@ def _pc_effective_config(tool_agent_module, solver, upscale):
         "tool_output_tokens": int(tool_agent_module._LOCAL_ANALYZER_TOOL_OUTPUT_TOKENS),
         "yield_seconds": float(tool_agent_module._LOCAL_ANALYZER_YIELD_SECONDS),
         "request_timeout_s": float(getattr(solver, "analyzer_timeout")),
-        "retry_policy": "context_overflow_single_retry",
-        "cancellation_policy": "benchmark_no_soft_end_time",
         "per_game_s": float(getattr(solver, "max_runtime_s_per_game")),
         "max_actions_per_game": getattr(solver, "max_actions_per_game"),
         "concurrency": int(getattr(solver, "concurrency")),
         "model": model,
-        "quantization": "unknown_not_exposed_by_models",
-        "dtype": "unknown_not_exposed_by_models",
-        "tokenizer_sha256": "unknown_remote_runtime_not_exposed",
-        "processor_sha256": "unknown_remote_runtime_not_exposed",
-        "tool_parser": "unknown_remote_runtime_not_exposed",
-        "reasoning_parser": "unknown_remote_runtime_not_exposed",
-        "chat_template_sha256": "unknown_remote_runtime_not_exposed",
-        "vllm_version": "unknown_remote_runtime_not_exposed",
-        "runtime_versions_status": "ineligible_unknown_remote_runtime",
-        "launch_flags": "unknown_remote_runtime_not_exposed",
-        "scorecard_cleanup_mode": "local_server_does_not_start_cleanup_loop",
     }
 
 
@@ -338,7 +324,7 @@ def _pc_sanitized_endpoint(url):
         authority = f"{authority}:{parsed.port}"
     return {
         "scheme": parsed.scheme.lower(),
-        "path": parsed.path,
+        "path": parsed.path.rstrip("/") or "/",
         "authority_sha256": _pc_hashlib.sha256(authority.encode()).hexdigest(),
     }
 
@@ -367,10 +353,9 @@ def _pc_sanitize_request_sample(url, headers, payload, usage):
             if dimensions is not None:
                 images.append(dimensions)
     tools = payload.get("tools") or []
-    safe_headers = sorted(
-        str(name) for name in headers
-        if str(name).lower() not in {"authorization", "proxy-authorization", "cookie", "set-cookie"}
-    )
+    safe_headers = (["Content-Type"] if any(
+        str(name).lower() == "content-type" for name in headers) else [])
+    allowed_roles = {"system", "user", "assistant", "tool"}
     safe_payload = {
         "model": payload.get("model"),
         "stream": payload.get("stream"),
@@ -380,13 +365,17 @@ def _pc_sanitize_request_sample(url, headers, payload, usage):
         "seed": payload.get("seed"),
         "max_tokens": payload.get("max_tokens"),
         "thinking": bool((payload.get("chat_template_kwargs") or {}).get("enable_thinking")),
-        "tool_choice": payload.get("tool_choice"),
+        "tool_choice": (payload.get("tool_choice")
+                        if payload.get("tool_choice") in {None, "auto", "none", "required"}
+                        else "invalid"),
         "message_roles": [
-            message.get("role") for message in payload.get("messages") or []
+            (message.get("role") if message.get("role") in allowed_roles else "invalid")
+            for message in payload.get("messages") or []
             if isinstance(message, dict)
         ],
         "tool_names": [
-            (tool.get("function") or {}).get("name") for tool in tools
+            ("python" if (tool.get("function") or {}).get("name") == "python" else "invalid")
+            for tool in tools
             if isinstance(tool, dict)
         ],
     }
@@ -413,17 +402,22 @@ def _pc_install_request_recorder(tool_agent_module, sink):
     """Wrap the effective requests object and retain only the first safe sample."""
     original = tool_agent_module.requests.post
     if getattr(original, "_pc_identity_recorder", False):
-        return
+        state = original._pc_identity_recorder_state
+        state["sink"] = sink
+        return lambda: None
+
+    state = {"sink": sink}
 
     def post(url, *args, **kwargs):
         response = original(url, *args, **kwargs)
-        if sink.get("sample") is None:
+        current_sink = state["sink"]
+        if current_sink.get("sample") is None:
             try:
                 response_payload = response.json()
                 usage = response_payload.get("usage") if isinstance(response_payload, dict) else None
             except Exception:  # noqa: BLE001
                 usage = None
-            sink["sample"] = _pc_sanitize_request_sample(
+            current_sink["sample"] = _pc_sanitize_request_sample(
                 url,
                 kwargs.get("headers") or {},
                 kwargs.get("json") or {},
@@ -432,7 +426,9 @@ def _pc_install_request_recorder(tool_agent_module, sink):
         return response
 
     post._pc_identity_recorder = True
+    post._pc_identity_recorder_state = state
     tool_agent_module.requests.post = post
+    return lambda: setattr(tool_agent_module.requests, "post", original)
 
 
 def _pc_serving_probe():
@@ -449,20 +445,25 @@ def _pc_serving_probe():
         ids = [m.get("id", "") for m in models]
     if not ids or (expected_id and expected_id not in ids):
         raise RuntimeError(f"[pc] /models does not serve {expected_id!r}: {ids}")
-    safe_fields = ("id", "object", "created", "owned_by", "root", "parent", "max_model_len")
+    ids_digest = _pc_hashlib.sha256(
+        _pc_json.dumps(ids, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    ).hexdigest()
     return {
         "endpoint": _pc_sanitized_endpoint(base_url),
-        "served_ids": ids,
-        "expected_id": expected_id,
-        "models": [
-            {key: model.get(key) for key in safe_fields if key in model}
-            for model in models if isinstance(model, dict)
-        ],
-        "authorization_sent": False,
-        "quantization": "unknown_not_exposed_by_models",
-        "dtype": "unknown_not_exposed_by_models",
-        "remote_runtime_status": "ineligible_unknown_remote_runtime",
-        "ok": True,
+        "configured": {"model": expected_id},
+        "observed": {
+            "expected_model_present": True,
+            "served_id_count": len(ids),
+            "served_ids_sha256": ids_digest,
+        },
+        "unknown": {
+            "fields": [
+                "chat_template_sha256", "dtype", "launch_flags", "processor_sha256",
+                "quantization", "reasoning_parser", "runtime_versions",
+                "tokenizer_sha256", "tool_parser",
+            ],
+            "status": "ineligible_unknown_remote_runtime",
+        },
     }
 
 
@@ -487,7 +488,8 @@ def _pc_session_diag(session):
                 "guard_dead_lines": len(getattr(tr, "_dead_lines", []) or []),
             }
         except Exception as e:  # noqa: BLE001
-            d["hud"] = {"error": repr(e)}
+            d["hud"] = {"error_code": "diagnostic_failed",
+                        "exception_class": type(e).__name__}
     rp = getattr(session, "_win_replay_result", None)
     if rp is not None:
         d["replay"] = rp
@@ -501,7 +503,8 @@ def _pc_session_diag(session):
                 "reprobe_presses": int(getattr(ws, "reprobe_presses", 0) or 0),
             }
         except Exception as e:  # noqa: BLE001
-            d["wiggle"] = {"error": repr(e)}
+            d["wiggle"] = {"error_code": "diagnostic_failed",
+                           "exception_class": type(e).__name__}
     if getattr(session, "_graph_state", None) is not None:
         mod = _pc_patch_module()
         try:
@@ -511,7 +514,8 @@ def _pc_session_diag(session):
                 gs = session._graph_state
                 d["graph"] = {**gs["diag"], **gs["graph"].diagnostics()}
         except Exception as e:  # noqa: BLE001
-            d["graph"] = {"error": repr(e)}
+            d["graph"] = {"error_code": "diagnostic_failed",
+                          "exception_class": type(e).__name__}
     an = getattr(session, "analyzer", None)
     if an is not None:
         try:
@@ -520,14 +524,15 @@ def _pc_session_diag(session):
                 "total": int(getattr(an, "total_tokens", 0) or 0),
             }
         except Exception as e:  # noqa: BLE001
-            d["analyzer_tokens"] = {"error": repr(e)}
+            d["analyzer_tokens"] = {"error_code": "diagnostic_failed",
+                                    "exception_class": type(e).__name__}
         try:
             af = an.__dict__.get("_antifreeze14") or {}
             d["antifreeze"] = {"last_streak": af.get("streak")}
         except Exception as e:  # noqa: BLE001
-            d["antifreeze"] = {"error": repr(e)}
+            d["antifreeze"] = {"error_code": "diagnostic_failed",
+                               "exception_class": type(e).__name__}
     d["trace_len"] = len(getattr(session, "_replay_trace", None) or [])
-    d["action_count"] = int(getattr(session, "action_count", 0) or 0)
     return d
 
 
@@ -720,10 +725,18 @@ def _pc_attest_sessions(sessions, arm_root, request_log_resolver):
 # --- main -----------------------------------------------------------------------
 
 
+def _pc_verified_attestation(callback, expected, phase):
+    observed = dict(callback())
+    if observed != expected:
+        raise RuntimeError(f"[pc] identity drift at {phase}")
+    return observed
+
+
 async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
                   source_base_sha256, patch_sha256,
                   behav_report=None, behav_assert=None,
-                  dry_run=False, dry_exercise=None, reading=None, provenance=None):
+                  dry_run=False, dry_exercise=None, reading=None, provenance=None,
+                  identity_re_attest=None):
     """Run ONE arm at the given geometry and write patch_closure_result.json.
 
     `dry_exercise(sessions)` is a dry-run-only seam invoked after the wave and
@@ -738,10 +751,13 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
     started_utc = _pc_time.strftime("%Y-%m-%dT%H:%M:%SZ", _pc_time.gmtime())
     if not dry_run and not isinstance(provenance, dict):
         raise RuntimeError("[pc] external manifest provenance is required")
+    if not dry_run and not callable(identity_re_attest):
+        raise RuntimeError("[pc] identity re-attestation callback is required")
     provenance = dict(provenance or {})
     if provenance:
         _pc_path_under(working_dir, provenance["arm_root"], "result working directory")
     stage = {"s": "init"}
+    request_restore = None
     result = {
         "schema_version": provenance.get("schema_version", 1),
         "block_id": provenance.get("block_id"),
@@ -793,7 +809,11 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
             raise RuntimeError(f"[pc] patch layer incomplete on live classes: {bad_markers}")
         identity["animation_prompt_probe"] = _pc_animation_probe(arm, arm_env)
         identity["model"] = provenance.get("expected_model")
-        identity["code"] = dict(provenance.get("actual_hashes") or {})
+        identity["code"] = {
+            "pre_setup": dict(provenance.get("actual_hashes") or {}),
+            "post_construction": None,
+            "post_run": None,
+        }
         identity["environment"] = dict(provenance.get("actual_environment") or {})
         result["identity"] = identity
         print(f"[pc] arm={arm} env verified; patch markers all present; "
@@ -804,7 +824,7 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
         from inference.agent import tool_agent as _ta
         from inference.agent import vision_context as _vision
         request_evidence = {"sample": None}
-        _pc_install_request_recorder(_ta, request_evidence)
+        request_restore = _pc_install_request_recorder(_ta, request_evidence)
 
         stage["s"] = "serving_probe"
         identity["serving"] = _pc_serving_probe()
@@ -916,6 +936,10 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
                 },
                 "post_run": None,
             }
+            if callable(identity_re_attest):
+                identity["code"]["post_construction"] = _pc_verified_attestation(
+                    identity_re_attest, provenance.get("expected_hashes"),
+                    "post-construction")
             print(f"[pc] config {identity['config']}", flush=True)
             _PC_RUN["token"] = f"pc_{arm}_{int(t0)}"
             print(f"[pc] arm {arm}: {len(games)} clones @ {geometry['per_game_s']}s "
@@ -951,6 +975,9 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
             if request_evidence["sample"] is None:
                 raise RuntimeError("[pc] no analyzer request was observed for identity sampling")
             identity["request_sample"] = request_evidence["sample"]
+            if callable(identity_re_attest):
+                identity["code"]["post_run"] = _pc_verified_attestation(
+                    identity_re_attest, provenance.get("expected_hashes"), "post-run")
             if callable(dry_exercise):
                 dry_exercise(sessions)
             diag_by_run = {}
@@ -980,7 +1007,6 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
                     "state": str(getattr(gr, "state", None)),
                     "wallclock_s": getattr(gr, "final_wallclock_seconds", None),
                     "gen_tokens": _pc_row_tokens(gr),
-                    "solver_note": str(getattr(gr, "solver_note", "") or ""),
                     "score": (pc_env_score(lv, apl, nl, baselines[src])
                               if src in baselines else None),
                 }
@@ -1045,7 +1071,10 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
                     result["behavior"] = behav_report()
                     print(f"[pc] behav corpus: {result['behavior']['corpus']}", flush=True)
                 except Exception as e:  # noqa: BLE001
-                    result["behavior"] = {"error": repr(e)}
+                    result["behavior"] = {
+                        "error_code": "behavior_report_failed",
+                        "exception_class": type(e).__name__,
+                    }
             if callable(behav_assert):
                 behav_assert()
         finally:
@@ -1054,12 +1083,21 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
             except Exception:  # noqa: BLE001
                 pass
         stage["s"] = "done"
-    except Exception:
-        result["error"] = _pc_traceback.format_exc()
-        print(f"[pc] FAILED at stage={stage['s']}:\n{result['error']}", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = {
+            "code": "pc_stage_failed",
+            "stage": stage["s"],
+            "exception_class": type(exc).__name__,
+        }
+        print(
+            f"[pc] FAILED stage={stage['s']} exception_class={type(exc).__name__}",
+            flush=True,
+        )
 
     result["ended_utc"] = _pc_time.strftime("%Y-%m-%dT%H:%M:%SZ", _pc_time.gmtime())
     result["ended_monotonic_s"] = _pc_time.monotonic()
+    if callable(request_restore):
+        request_restore()
     dump()
     lvl = [r.get("levels_completed") or 0 for r in result["rows"]]
     pd = result.get("patch_diagnostics") or {}

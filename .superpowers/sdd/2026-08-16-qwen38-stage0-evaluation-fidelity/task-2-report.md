@@ -1,0 +1,107 @@
+# Task 2 report — Effective Serving, Request, Environment, and Artifact Identity
+
+## Status
+
+`DONE_WITH_CONCERNS`
+
+Original commit: `59b46bf feat: attest qwen38 effective runtime identity`
+
+Correction commit: this report's commit, `fix: close qwen38 fidelity review gaps`.
+
+No GPU, Modal, Kaggle notebook, external API, or production system was used.
+
+## Reviewer correction outcome
+
+All eight independent-review findings were addressed:
+
+- The manifest now contains a canonical credential-free endpoint fingerprint.
+  The runner rejects `--base-url` authority/scheme/path drift before creating an
+  output directory or installing runtime environment state. Serving evidence
+  must equal the base endpoint fingerprint and request evidence must equal its
+  exact `/chat/completions` derivative.
+- Configured, observed, and unknown serving identity are separate exact-schema
+  objects. Mandatory unavailable remote-runtime fields produce an explicit
+  `INELIGIBLE:` violation; a result with only that violation summarizes as
+  `ineligible`, never `complete_valid` or consumable. Corrupt results remain
+  `invalid` even when remote identity is also unknown.
+- Failure artifacts contain only a fixed code, stage, and exception class.
+  Prompt excerpts, traceback text, exception messages, raw `/models` metadata,
+  arbitrary header names, solver notes, and diagnostic exception strings are
+  not serialized. Serving and request evidence use recursive exact allowlists.
+- The request recorder has a replaceable current sink and is restored after a
+  driver run. Sequential-arm regression coverage proves the second arm receives
+  its own sample.
+- Environment identity hashes only the ordered official metadata and game
+  implementation allowlist plus toolkit revision. Code identity uses explicit
+  regular-file paths, including selected toolkit files. `lstat`, no-follow
+  opening, and inode checks reject symlink/non-regular/raced inputs; cache/VCS/
+  unrelated files do not affect the digest.
+- Code/environment bytes are re-attested after wave construction and after the
+  run. Either drift aborts the run with a safe failure artifact.
+- The complete ordered official environment-ID sequence is pinned on both the
+  block and every arm, propagated through runner provenance, and compared by
+  exact list equality. Reordering, omission, addition, and incomplete official
+  sets are covered.
+- A zero-GPU integration test calls the real `pc_main`, captures an actual
+  sanitized analyzer POST through the recorder, writes its JSON artifact, and
+  feeds that file to `summarize_block`. It covers endpoint binding, three-phase
+  re-attestation, unknown-runtime ineligibility, exact schemas, malicious
+  prompt/header/`/models` metadata rejection, action accounting, and the public
+  production-reader path.
+
+The integration test also found and fixed a pre-existing live-path defect:
+session diagnostics overwrote the canonical row `action_count`, making an
+otherwise valid emitted result fail action accounting.
+
+## Preserved RED/GREEN evidence
+
+| Cycle | Observed RED | GREEN |
+| --- | --- | --- |
+| Endpoint/order/ineligibility contract | 39 failures while the new endpoint helper and expectation fields were absent. | `39 passed`. |
+| Runner/driver focused regressions | Missing endpoint gate, stale recorder sink, unsafe failures, and permissive hashing failed the new tests. | Focused subsets green. |
+| Post-run drift | `_pc_verified_attestation` was absent. | Drift rejection test green. |
+| Mandatory real driver path | Production summary returned `invalid`: the emitted row's canonical `action_count=3` had been overwritten to `0` by session diagnostics. | Driver JSON → `summarize_block` returns explicit `ineligible`; secret assertions green. |
+| Full Task 2 suite | Intermediate contract/driver schema mismatches failed during the correction pass. | `95 passed`. |
+
+## Verification
+
+```text
+/Users/ahmed/Documents/ArcAGI3/.venv/bin/python -m pytest -q --import-mode=importlib \
+  offkaggle/test_qwen38_result_contract.py offkaggle/test_qwen38_screen.py
+95 passed in 1.01s
+
+/Users/ahmed/Documents/ArcAGI3/.venv/bin/python -m pytest -q --import-mode=importlib \
+  submission/_ab_patch_closure/test_true_score.py \
+  -k 'aggregation or exclusion or missing_scores'
+3 passed, 9 deselected in 0.01s
+
+python -m py_compile [four implementation files]
+exit 0
+
+git diff --check
+exit 0
+
+Real local environment identity check
+25 ordered official IDs; digest e8e21ad56d802d7e896b63d6df0a25479b90bbfb7aa44b51c001c69a6750855
+```
+
+The prescribed three-file command was run fresh and reported `99 passed, 8
+failed`. The same eight pre-existing banked-wave rescoring cases fail with
+`ZeroDivisionError`: `scripts/rescore_waves.py` hardcodes this worktree's absent
+`environment_files` path instead of using the available main-checkout copy.
+No scoring implementation or fixture was changed in Task 2.
+
+## Remaining concern
+
+The remote endpoint still does not expose effective quantization, dtype,
+tokenizer/processor bytes, vLLM/runtime versions, tool/reasoning parsers, chat
+template, or launch flags. The implementation now represents that honestly as
+mandatory unknown evidence and makes every such run non-consumable. Promotion
+requires endpoint-side attestation for those fields; configured serving code or
+model aliases are not treated as proof of the deployed process.
+
+## Repository hygiene
+
+The protected pre-existing dirty paths `docs/submission-ledger.json`,
+`offkaggle/results/`, and `taaf_harness_artifacts/` were not staged or changed by
+this correction. The Kaggle notebook was not changed.

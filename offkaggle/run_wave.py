@@ -54,6 +54,7 @@ import json
 import math
 import os
 import pickle
+import stat
 import subprocess
 import sys
 import time
@@ -122,6 +123,14 @@ EXPERIMENT_ENV_KEYS = frozenset({
     "MULTIMODAL_UPSCALE",
 })
 QWEN38_MODEL_NAME = "Qwen/Qwen3.8-27B-FP8"
+
+
+def endpoint_fingerprint(url: str) -> dict[str, str]:
+    try:
+        from qwen38_result_contract import canonical_endpoint_fingerprint
+    except ModuleNotFoundError:
+        from offkaggle.qwen38_result_contract import canonical_endpoint_fingerprint
+    return canonical_endpoint_fingerprint(url)
 
 
 def _official_games() -> tuple[str, ...]:
@@ -205,25 +214,30 @@ def toolkit_revision() -> str:
 
 def environment_manifest_sha256(root: Path) -> str:
     """Hash canonical environment bytes, full IDs, and toolkit revision."""
-    root = Path(root).resolve(strict=True)
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("environment root must be a real directory")
+    root = root.resolve(strict=True)
     entries: list[dict[str, str]] = []
-    full_ids: list[str] = []
-    for path in sorted(item for item in root.rglob("*") if item.is_file()):
-        relative = path.relative_to(root).as_posix()
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        entries.append({"path": relative, "sha256": digest})
-        if path.name == "metadata.json":
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            game_id = payload.get("game_id")
-            if not isinstance(game_id, str) or not game_id:
-                raise ValueError(f"environment metadata lacks full game_id: {path}")
-            full_ids.append(game_id)
+    full_ids = full_environment_ids(root)
+    by_id = {}
+    for metadata in root.glob("*/*/metadata.json"):
+        payload = json.loads(_regular_bytes(metadata).decode("utf-8"))
+        by_id[payload.get("game_id")] = metadata
+    for game_id in full_ids:
+        metadata = by_id[game_id]
+        implementation = metadata.parent / f"{game_id.split('-', 1)[0]}.py"
+        for path in (metadata, implementation):
+            entries.append({
+                "path": path.relative_to(root).as_posix(),
+                "sha256": hashlib.sha256(_regular_bytes(path)).hexdigest(),
+            })
     if not entries or not full_ids:
         raise ValueError(f"environment manifest is empty or lacks metadata: {root}")
     canonical = json.dumps(
         {
             "files": entries,
-            "full_game_ids": sorted(full_ids),
+            "full_game_ids": list(full_ids),
             "toolkit_revision": toolkit_revision(),
         },
         sort_keys=True,
@@ -234,35 +248,58 @@ def environment_manifest_sha256(root: Path) -> str:
 
 
 def full_environment_ids(root: Path) -> tuple[str, ...]:
-    ids = []
-    for metadata in sorted(Path(root).rglob("metadata.json")):
-        payload = json.loads(metadata.read_text(encoding="utf-8"))
+    root = Path(root)
+    found: dict[str, str] = {}
+    for metadata in root.glob("*/*/metadata.json"):
+        payload = json.loads(_regular_bytes(metadata).decode("utf-8"))
         game_id = payload.get("game_id")
         if not isinstance(game_id, str) or not game_id:
             raise ValueError(f"environment metadata lacks full game_id: {metadata}")
-        ids.append(game_id)
+        stem = game_id.split("-", 1)[0]
+        if stem in found:
+            raise ValueError("environment metadata contains duplicate game stems")
+        found[stem] = game_id
+    official = _official_games()
+    if set(found) != set(official):
+        missing = sorted(set(official) - set(found))
+        extra = sorted(set(found) - set(official))
+        raise ValueError(
+            f"environment metadata is not the complete official set: missing={missing} extra={extra}")
+    ids = tuple(found[stem] for stem in official)
     if len(ids) != len(set(ids)):
         raise ValueError("environment metadata contains duplicate full game IDs")
-    return tuple(ids)
+    if not ids:
+        raise ValueError(f"environment manifest is empty or lacks metadata: {root}")
+    return ids
+
+
+def _regular_bytes(path: Path) -> bytes:
+    """Read a declared identity input only when lstat proves it is a regular file."""
+    path = Path(path)
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        raise
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError(f"identity input is not a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"identity input cannot be opened safely: {path}") from exc
+    try:
+        opened = os.fstat(descriptor)
+        if (not stat.S_ISREG(opened.st_mode)
+                or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)):
+            raise ValueError(f"identity input changed during attestation: {path}")
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            return handle.read()
+    finally:
+        os.close(descriptor)
 
 
 def _sha256_content(path: Path) -> str:
-    path = Path(path)
-    if path.is_file():
-        return hashlib.sha256(path.read_bytes()).hexdigest()
-    if path.is_dir():
-        entries = [
-            {
-                "path": item.relative_to(path).as_posix(),
-                "sha256": hashlib.sha256(item.read_bytes()).hexdigest(),
-            }
-            for item in sorted(candidate for candidate in path.rglob("*") if candidate.is_file())
-        ]
-        encoded = json.dumps(
-            entries, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-        ).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
-    raise FileNotFoundError(path)
+    return hashlib.sha256(_regular_bytes(Path(path))).hexdigest()
 
 
 def identity_code_paths(runner: Path) -> dict[str, Path]:
@@ -283,7 +320,10 @@ def identity_code_paths(runner: Path) -> dict[str, Path]:
         "tool_agent": TAAF_ROOT / "src/ARC3-Inference/inference/agent/tool_agent.py",
         "request_builder": TAAF_ROOT / "src/ARC3-Inference/inference/utils/openai_compat.py",
         "vision_encoder": TAAF_ROOT / "src/ARC3-Inference/inference/agent/vision_context.py",
-        "toolkit_checkout": toolkit,
+        "toolkit_api": toolkit / "arc_agi/api.py",
+        "toolkit_base": toolkit / "arc_agi/base.py",
+        "toolkit_scorecard": toolkit / "arc_agi/scorecard.py",
+        "toolkit_server": toolkit / "arc_agi/server.py",
     }
 
 
@@ -314,22 +354,9 @@ def registered_identity_config(
         "tool_output_tokens": 1024,
         "yield_seconds": 60.0,
         "request_timeout_s": 900.0,
-        "retry_policy": "context_overflow_single_retry",
-        "cancellation_policy": "benchmark_no_soft_end_time",
         "per_game_s": float(per_game_s),
         "max_actions_per_game": None,
         "concurrency": int(concurrency),
-        "quantization": "unknown_not_exposed_by_models",
-        "dtype": "unknown_not_exposed_by_models",
-        "tokenizer_sha256": "unknown_remote_runtime_not_exposed",
-        "processor_sha256": "unknown_remote_runtime_not_exposed",
-        "tool_parser": "unknown_remote_runtime_not_exposed",
-        "reasoning_parser": "unknown_remote_runtime_not_exposed",
-        "chat_template_sha256": "unknown_remote_runtime_not_exposed",
-        "vllm_version": "unknown_remote_runtime_not_exposed",
-        "runtime_versions_status": "ineligible_unknown_remote_runtime",
-        "launch_flags": "unknown_remote_runtime_not_exposed",
-        "scorecard_cleanup_mode": "local_server_does_not_start_cleanup_loop",
     }
 
 
@@ -357,10 +384,12 @@ def load_arm_provenance(manifest_path: Path, experimental_arm: str) -> dict[str,
         "contract_sha256": canonical_contract_sha256(arm),
         "arm_root": str(arm.arm_root),
         "source_ids": list(arm.source_ids),
+        "environment_ids": list(arm.environment_ids),
         "clone_map": [list(pair) for pair in arm.clone_map],
         "expected_model": arm.model,
         "expected_config": dict(arm.config),
         "expected_hashes": dict(arm.mandatory_hashes),
+        "endpoint_fingerprint": dict(arm.endpoint_fingerprint),
     }
 
 
@@ -651,6 +680,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--out does not match immutable manifest arm_root")
     token = args.token or "host-check-placeholder"
     base_url = args.base_url.rstrip("/")
+    try:
+        actual_endpoint = endpoint_fingerprint(base_url)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if actual_endpoint != provenance["endpoint_fingerprint"]:
+        parser.error("--base-url does not match immutable manifest endpoint")
     if not base_url.endswith("/v1"):
         parser.error(f"--base-url must end in /v1, got {args.base_url!r}")
 
@@ -686,6 +721,8 @@ def main(argv: list[str] | None = None) -> int:
         "toolkit_revision": revision,
         "full_game_ids": list(full_environment_ids(environment_root)),
     }
+    if provenance["actual_environment"]["full_game_ids"] != provenance["environment_ids"]:
+        raise RuntimeError("ordered environment IDs drifted from immutable manifest")
     if provenance["actual_hashes"] != provenance["expected_hashes"]:
         raise RuntimeError("effective code/environment digests drifted from immutable manifest")
 
@@ -710,6 +747,15 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"[wave] arm={args.arm} geometry={geometry} out={out_dir}", flush=True)
     t0 = time.time()
+    def re_attest_identity():
+        current_revision = toolkit_revision()
+        return {
+            **identity_code_hashes(Path(__file__).resolve()),
+            "environment_manifest_sha256": environment_manifest_sha256(environment_root),
+            "toolkit_revision_sha256": hashlib.sha256(
+                current_revision.encode("utf-8")).hexdigest(),
+        }
+
     result = asyncio.run(state["drv"].pc_main(
         bm=SimpleNamespace(solver=state["bm"].solver),
         target=state["target"],
@@ -723,7 +769,8 @@ def main(argv: list[str] | None = None) -> int:
         reading=contract["reading"],
         behav_report=state["behav_probe"].report,
         behav_assert=state["behav_probe"].assert_observed,
-        provenance=provenance))
+        provenance=provenance,
+        identity_re_attest=re_attest_identity))
 
     _post_asserts(args.arm, result, geometry)
     artifact = out_dir / RESULT_FILENAME

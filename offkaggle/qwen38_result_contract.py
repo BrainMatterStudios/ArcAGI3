@@ -15,11 +15,38 @@ import os
 from pathlib import Path
 import tempfile
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 
 RESULT_SCHEMA_VERSION = 2
 RUNNING_STATUS = "running/incomplete"
 COMPLETE_VALID_STATUS = "complete_valid"
+INELIGIBLE_STATUS = "ineligible"
+INELIGIBLE_PREFIX = "INELIGIBLE:"
+REMOTE_UNKNOWN_FIELDS = (
+    "chat_template_sha256", "dtype", "launch_flags", "processor_sha256",
+    "quantization", "reasoning_parser", "runtime_versions", "tokenizer_sha256",
+    "tool_parser",
+)
+
+
+def canonical_endpoint_fingerprint(url: str) -> dict[str, str]:
+    """Return a credential-free endpoint identity suitable for immutable manifests."""
+    parsed = urlsplit(str(url))
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("endpoint must be an absolute HTTP(S) URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("endpoint must not contain credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("endpoint must not contain query or fragment data")
+    authority = parsed.hostname.lower()
+    if parsed.port is not None:
+        authority = f"{authority}:{parsed.port}"
+    return {
+        "scheme": parsed.scheme.lower(),
+        "path": parsed.path.rstrip("/") or "/",
+        "authority_sha256": hashlib.sha256(authority.encode("utf-8")).hexdigest(),
+    }
 
 
 @dataclass(frozen=True)
@@ -29,6 +56,7 @@ class ArmExpectation:
     block_id: str
     run_id: str
     source_ids: tuple[str, ...]
+    environment_ids: tuple[str, ...]
     clone_map: tuple[tuple[str, str], ...]
     geometry: Mapping[str, Any]
     model: str
@@ -37,6 +65,7 @@ class ArmExpectation:
     arm_root: Path
     result_root: Path
     endpoint: str
+    endpoint_fingerprint: Mapping[str, str]
     endpoint_policy: str
     run_start_utc: str
     run_end_utc: str
@@ -49,6 +78,7 @@ class BlockExpectation:
     created_utc: str
     block_root: Path
     arm_roots: Mapping[str, Path]
+    environment_ids: tuple[str, ...]
     arms: tuple[ArmExpectation, ...]
     allow_deadline_cancellation: bool = False
     promotion_mode: bool = False
@@ -77,11 +107,13 @@ def block_expectation_from_dict(payload: Mapping[str, Any]) -> BlockExpectation:
             experimental_arm=item["experimental_arm"], runner_arm=item["runner_arm"],
             block_id=item["block_id"], run_id=item["run_id"],
             source_ids=tuple(item["source_ids"]),
+            environment_ids=tuple(item["environment_ids"]),
             clone_map=tuple(tuple(pair) for pair in item["clone_map"]),
             geometry=dict(item["geometry"]), model=item["model"],
             config=dict(item["config"]), mandatory_hashes=dict(item["mandatory_hashes"]),
             arm_root=Path(item["arm_root"]), result_root=Path(item["result_root"]),
             endpoint=item["endpoint"], endpoint_policy=item["endpoint_policy"],
+            endpoint_fingerprint=dict(item["endpoint_fingerprint"]),
             run_start_utc=item["run_start_utc"], run_end_utc=item["run_end_utc"],
         )
         for item in payload["arms"]
@@ -90,6 +122,7 @@ def block_expectation_from_dict(payload: Mapping[str, Any]) -> BlockExpectation:
         block_id=payload["block_id"], purpose=payload["purpose"],
         created_utc=payload["created_utc"], block_root=Path(payload["block_root"]),
         arm_roots={name: Path(root) for name, root in payload["arm_roots"].items()},
+        environment_ids=tuple(payload["environment_ids"]),
         arms=arms, allow_deadline_cancellation=payload.get("allow_deadline_cancellation", False),
         promotion_mode=payload.get("promotion_mode", False),
     )
@@ -259,27 +292,65 @@ def _validate_effective_identity(
 
     serving = identity.get("serving")
     if isinstance(serving, Mapping):
-        served_ids = serving.get("served_ids")
-        if not isinstance(served_ids, list) or arm.model not in served_ids:
-            violations.append(f"{prefix}.serving.served_ids does not contain manifest model")
-        if serving.get("expected_id") != arm.model:
-            violations.append(f"{prefix}.serving.expected_id does not match manifest model")
-        if serving.get("ok") is not True:
-            violations.append(f"{prefix}.serving.ok is not literal True")
+        if set(serving) != {"endpoint", "configured", "observed", "unknown"}:
+            violations.append(f"{prefix}.serving schema is not exact")
         endpoint = serving.get("endpoint")
-        if endpoint is not None:
-            if not isinstance(endpoint, Mapping) or set(endpoint) != {
-                "scheme", "path", "authority_sha256"
-            }:
-                violations.append(f"{prefix}.serving.endpoint is not sanitized")
+        if endpoint != dict(arm.endpoint_fingerprint):
+            violations.append(f"{prefix}.serving.endpoint does not match manifest")
+        configured = serving.get("configured")
+        if not isinstance(configured, Mapping) or set(configured) != {"model"}:
+            violations.append(f"{prefix}.serving.configured schema is not exact")
+        elif configured.get("model") != arm.model:
+            violations.append(f"{prefix}.serving.configured.model does not match manifest")
+        observed = serving.get("observed")
+        if not isinstance(observed, Mapping) or set(observed) != {
+            "expected_model_present", "served_id_count", "served_ids_sha256"
+        }:
+            violations.append(f"{prefix}.serving.observed schema is not exact")
+        else:
+            if observed.get("expected_model_present") is not True:
+                violations.append(
+                    f"{prefix}.serving.observed.expected_model_present is not literal True")
+            if not _integer(observed.get("served_id_count")) or observed["served_id_count"] < 1:
+                violations.append(f"{prefix}.serving.observed.served_id_count is invalid")
+            digest = observed.get("served_ids_sha256")
+            if (not isinstance(digest, str) or len(digest) != 64
+                    or any(char not in "0123456789abcdef" for char in digest)):
+                violations.append(f"{prefix}.serving.observed.served_ids_sha256 is invalid")
+        unknown = serving.get("unknown")
+        if not isinstance(unknown, Mapping) or set(unknown) != {"fields", "status"}:
+            violations.append(f"{prefix}.serving.unknown schema is not exact")
+        else:
+            if unknown.get("fields") != list(REMOTE_UNKNOWN_FIELDS):
+                violations.append(f"{prefix}.serving.unknown.fields is not the mandatory set")
+            if unknown.get("status") != "ineligible_unknown_remote_runtime":
+                violations.append(f"{prefix}.serving.unknown.status is invalid")
+            violations.append(
+                f"{INELIGIBLE_PREFIX} {arm.experimental_arm}: mandatory remote identity is unknown")
 
     request = identity.get("request_sample")
     config = dict(arm.config)
     if isinstance(request, Mapping):
+        if set(request) != {
+            "endpoint", "authorization_present", "header_names", "payload", "images", "tokens"
+        }:
+            violations.append(f"{prefix}.request_sample schema is not exact")
+        expected_request_endpoint = dict(arm.endpoint_fingerprint)
+        expected_request_endpoint["path"] = (
+            expected_request_endpoint["path"].rstrip("/") + "/chat/completions")
+        if request.get("endpoint") != expected_request_endpoint:
+            violations.append(f"{prefix}.request_sample.endpoint does not match manifest")
+        if request.get("authorization_present") is not True:
+            violations.append(f"{prefix}.request_sample.authorization_present is not literal True")
         payload = request.get("payload")
         if not isinstance(payload, Mapping):
             violations.append(f"{prefix}.request_sample.payload is missing")
         else:
+            if set(payload) != {
+                "model", "stream", "temperature", "top_p", "top_k", "seed", "max_tokens",
+                "thinking", "tool_choice", "message_roles", "tool_names"
+            }:
+                violations.append(f"{prefix}.request_sample.payload schema is not exact")
             request_to_config = {
                 "model": "model", "temperature": "temperature", "top_p": "top_p",
                 "top_k": "top_k", "seed": "seed", "max_tokens": "max_output_tokens",
@@ -289,12 +360,23 @@ def _validate_effective_identity(
                 if config_key in config and payload.get(request_key) != config[config_key]:
                     violations.append(
                         f"{prefix}.request_sample.payload.{request_key} does not match manifest")
+            roles = payload.get("message_roles")
+            if (not isinstance(roles, list) or not roles
+                    or any(role not in {"system", "user", "assistant", "tool"} for role in roles)):
+                violations.append(f"{prefix}.request_sample.payload.message_roles is invalid")
+            names = payload.get("tool_names")
+            if not isinstance(names, list) or any(name != "python" for name in names):
+                violations.append(f"{prefix}.request_sample.payload.tool_names is invalid")
+            if payload.get("stream") not in {True, False}:
+                violations.append(f"{prefix}.request_sample.payload.stream is invalid")
+            if payload.get("tool_choice") not in {None, "auto", "none", "required"}:
+                violations.append(f"{prefix}.request_sample.payload.tool_choice is invalid")
         images = request.get("images")
         if not isinstance(images, list) or not images:
             violations.append(f"{prefix}.request_sample.images has no encoded image evidence")
         else:
             for index, image in enumerate(images):
-                if (not isinstance(image, Mapping)
+                if (not isinstance(image, Mapping) or set(image) != {"width", "height", "png_bytes"}
                         or any(not _integer(image.get(key)) or image[key] <= 0
                                for key in ("width", "height", "png_bytes"))):
                     violations.append(
@@ -303,18 +385,29 @@ def _validate_effective_identity(
         if not isinstance(tokens, Mapping):
             violations.append(f"{prefix}.request_sample.tokens is missing")
         else:
+            if set(tokens) != {"input", "visual", "output", "total", "visual_status"}:
+                violations.append(f"{prefix}.request_sample.tokens schema is not exact")
             for key in ("input", "output", "total"):
                 if not _integer(tokens.get(key)) or tokens[key] < 0:
                     violations.append(f"{prefix}.request_sample.tokens.{key} is invalid")
+            visual = tokens.get("visual")
+            if visual is not None and (not _integer(visual) or visual < 0):
+                violations.append(f"{prefix}.request_sample.tokens.visual is invalid")
+            if tokens.get("visual_status") not in {
+                "reported", "unknown_not_reported_by_endpoint"
+            }:
+                violations.append(f"{prefix}.request_sample.tokens.visual_status is invalid")
         header_names = request.get("header_names")
-        if (not isinstance(header_names, list)
-                or any(str(name).lower() in {"authorization", "proxy-authorization", "cookie"}
-                       for name in header_names)):
-            violations.append(f"{prefix}.request_sample.header_names contains secret headers")
+        if header_names != ["Content-Type"]:
+            violations.append(f"{prefix}.request_sample.header_names is not the exact allowlist")
 
     code = identity.get("code")
-    if isinstance(code, Mapping) and dict(code) != dict(arm.mandatory_hashes):
-        violations.append(f"{prefix}.code does not match manifest mandatory_hashes")
+    if isinstance(code, Mapping):
+        if set(code) != {"pre_setup", "post_construction", "post_run"} or any(
+            code.get(phase) != dict(arm.mandatory_hashes)
+            for phase in ("pre_setup", "post_construction", "post_run")
+        ):
+            violations.append(f"{prefix}.code does not match manifest mandatory_hashes")
 
     environment = identity.get("environment")
     if isinstance(environment, Mapping):
@@ -329,9 +422,8 @@ def _validate_effective_identity(
         if revision_digest != arm.mandatory_hashes.get("toolkit_revision_sha256"):
             violations.append(f"{prefix}.environment.toolkit_revision does not match manifest")
         full_ids = environment.get("full_game_ids")
-        if (not isinstance(full_ids, list)
-                or not set(arm.source_ids).issubset(set(full_ids))):
-            violations.append(f"{prefix}.environment.full_game_ids omits selected sources")
+        if full_ids != list(arm.environment_ids):
+            violations.append(f"{prefix}.environment.full_game_ids is not the exact ordered manifest sequence")
 
     runtime = identity.get("runtime")
     if isinstance(runtime, Mapping):
@@ -504,6 +596,17 @@ def validate_block_results(
             violations.append(
                 f"{arm.experimental_arm}: arm block_id {arm.block_id!r} != "
                 f"block block_id {block.block_id!r}")
+        if arm.environment_ids != block.environment_ids:
+            violations.append(
+                f"{arm.experimental_arm}: ordered environment_ids differ from block manifest")
+        try:
+            expected_endpoint = canonical_endpoint_fingerprint(arm.endpoint)
+        except ValueError:
+            violations.append(f"{arm.experimental_arm}: manifest endpoint is unsafe or invalid")
+        else:
+            if dict(arm.endpoint_fingerprint) != expected_endpoint:
+                violations.append(
+                    f"{arm.experimental_arm}: endpoint_fingerprint differs from manifest endpoint")
         declared_root = block.arm_roots.get(arm.experimental_arm)
         if declared_root != arm.arm_root:
             violations.append(f"{arm.experimental_arm}: block arm_roots disagrees with arm_root")

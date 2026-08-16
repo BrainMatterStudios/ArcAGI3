@@ -34,6 +34,7 @@ def _expectations(contract, tmp_path: Path):
             block_id="block-20260816",
             run_id=f"run-{index}",
             source_ids=("full/ar25.json", "full/cd82.json"),
+            environment_ids=("full/ar25.json", "full/cd82.json", "full/zz99.json"),
             clone_map=((f"{name}-0", "full/ar25.json"), (f"{name}-1", "full/cd82.json")),
             geometry={"clones": 2, "concurrency": 2, "per_game_s": 3600},
             model="Qwen/Qwen3.8-27B-FP8",
@@ -48,10 +49,6 @@ def _expectations(contract, tmp_path: Path):
                 "max_output_tokens": None,
                 "multimodal_upscale": 4,
                 "request_timeout_s": 900.0,
-                "retry_policy": "context_overflow_single_retry",
-                "tool_parser": "unknown_remote_runtime_not_exposed",
-                "chat_template_sha256": "unknown_remote_runtime_not_exposed",
-                "quantization": "unknown_not_exposed_by_models",
             },
             mandatory_hashes={
                 "driver": "a" * 64,
@@ -61,6 +58,8 @@ def _expectations(contract, tmp_path: Path):
             arm_root=arm_root,
             result_root=arm_root,
             endpoint=f"https://{name}.example/v1",
+            endpoint_fingerprint=contract.canonical_endpoint_fingerprint(
+                f"https://{name}.example/v1"),
             endpoint_policy="unique",
             run_start_utc="2026-08-16T12:00:00Z",
             run_end_utc="2026-08-16T13:00:00Z",
@@ -71,6 +70,7 @@ def _expectations(contract, tmp_path: Path):
         created_utc="2026-08-16T11:59:00Z",
         block_root=block_root,
         arm_roots={arm.experimental_arm: arm.arm_root for arm in arms},
+        environment_ids=("full/ar25.json", "full/cd82.json", "full/zz99.json"),
         arms=tuple(arms),
         allow_deadline_cancellation=False,
         promotion_mode=False,
@@ -114,14 +114,27 @@ def _result(contract, arm):
             "model": arm.model,
             "config": dict(arm.config),
             "serving": {
-                "served_ids": [arm.model],
-                "expected_id": arm.model,
-                "quantization": "unknown_not_exposed_by_models",
-                "dtype": "unknown_not_exposed_by_models",
-                "remote_runtime_status": "ineligible_unknown_remote_runtime",
-                "ok": True,
+                "endpoint": dict(arm.endpoint_fingerprint),
+                "configured": {"model": arm.model},
+                "observed": {
+                    "expected_model_present": True,
+                    "served_id_count": 1,
+                    "served_ids_sha256": hashlib.sha256(
+                        json.dumps([arm.model], separators=(",", ":")).encode()
+                    ).hexdigest(),
+                },
+                "unknown": {
+                    "fields": [
+                        "chat_template_sha256", "dtype", "launch_flags",
+                        "processor_sha256", "quantization", "reasoning_parser",
+                        "runtime_versions", "tokenizer_sha256", "tool_parser",
+                    ],
+                    "status": "ineligible_unknown_remote_runtime",
+                },
             },
             "request_sample": {
+                "endpoint": contract.canonical_endpoint_fingerprint(
+                    arm.endpoint + "/chat/completions"),
                 "payload": {
                     "model": arm.model,
                     "temperature": 0.6,
@@ -130,6 +143,10 @@ def _result(contract, arm):
                     "seed": 38101,
                     "max_tokens": None,
                     "thinking": True,
+                    "stream": True,
+                    "tool_choice": "auto",
+                    "message_roles": ["system", "user"],
+                    "tool_names": ["python"],
                 },
                 "images": [{"width": 12, "height": 8, "png_bytes": 71}],
                 "tokens": {"input": 123, "visual": None, "output": 45, "total": 168,
@@ -159,11 +176,15 @@ def _result(contract, arm):
                     }],
                 },
             },
-            "code": dict(arm.mandatory_hashes),
+            "code": {
+                "pre_setup": dict(arm.mandatory_hashes),
+                "post_construction": dict(arm.mandatory_hashes),
+                "post_run": dict(arm.mandatory_hashes),
+            },
             "environment": {
                 "manifest_sha256": arm.mandatory_hashes["environment_manifest_sha256"],
                 "toolkit_revision": "toolkit-rev",
-                "full_game_ids": list(arm.source_ids),
+                "full_game_ids": list(arm.environment_ids),
             },
         },
         "hashes": dict(arm.mandatory_hashes),
@@ -183,17 +204,17 @@ def _write(path: Path, result: dict) -> None:
 
 
 @pytest.mark.parametrize("mutate,fragment", [
-    (lambda result: result["identity"]["serving"].update({"served_ids": ["wrong"]}),
-     "serving.served_ids"),
+    (lambda result: result["identity"]["serving"]["observed"].update(
+        {"expected_model_present": False}), "serving.observed.expected_model_present"),
     (lambda result: result["identity"]["request_sample"]["payload"].update(
         {"temperature": 1.0}), "request_sample.payload.temperature"),
-    (lambda result: result["identity"]["config"].update({"tool_parser": "wrong"}),
-     "identity.config"),
+    (lambda result: result["identity"]["serving"]["configured"].update(
+        {"model": "wrong"}), "serving.configured.model"),
     (lambda result: result["identity"]["environment"].update(
         {"manifest_sha256": "0" * 64}), "environment.manifest_sha256"),
     (lambda result: result["identity"]["environment"].update(
         {"toolkit_revision": "other"}), "environment.toolkit_revision"),
-    (lambda result: result["identity"]["code"].update({"driver": "0" * 64}),
+    (lambda result: result["identity"]["code"]["post_run"].update({"driver": "0" * 64}),
      "identity.code"),
     (lambda result: result["identity"]["config"].update({"request_timeout_s": 30.0}),
      "identity.config"),
@@ -424,3 +445,74 @@ def test_complete_valid_summary_never_preserves_promotion_ready(tmp_path: Path) 
 
     summary = json.loads(state_path.read_text(encoding="utf-8"))
     assert summary["promotion_ready"] is False
+
+
+@pytest.mark.parametrize("section", ["serving", "request_sample"])
+def test_arm_contract_binds_sanitized_endpoints_to_manifest(
+    tmp_path: Path, section: str
+) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    arm = expectation.arms[0]
+    result = _result(contract, arm)
+    result["identity"][section]["endpoint"]["authority_sha256"] = "0" * 64
+
+    violations = contract.validate_arm_result(
+        expectation, arm, result, arm.result_root / "result.json")
+
+    assert any(f"{section}.endpoint" in item for item in violations), violations
+
+
+@pytest.mark.parametrize("url", [
+    "https://user:secret@example.test/v1",
+    "https://example.test/v1?token=secret",
+    "https://example.test/v1#secret",
+])
+def test_endpoint_fingerprint_rejects_secret_bearing_urls(url: str) -> None:
+    contract = load_contract_module()
+
+    with pytest.raises(ValueError):
+        contract.canonical_endpoint_fingerprint(url)
+
+
+@pytest.mark.parametrize("mutation", ["reorder", "omit", "add"])
+def test_arm_contract_requires_exact_ordered_full_environment_ids(
+    tmp_path: Path, mutation: str
+) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    arm = expectation.arms[0]
+    result = _result(contract, arm)
+    ids = result["identity"]["environment"]["full_game_ids"]
+    if mutation == "reorder":
+        ids.reverse()
+    elif mutation == "omit":
+        ids.pop()
+    else:
+        ids.append("full/extra.json")
+
+    violations = contract.validate_arm_result(
+        expectation, arm, result, arm.result_root / "result.json")
+
+    assert any("full_game_ids" in item for item in violations), violations
+
+
+def test_arm_contract_rejects_extra_identity_evidence_and_marks_unknown_remote_ineligible(
+    tmp_path: Path
+) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    arm = expectation.arms[0]
+    result = _result(contract, arm)
+
+    violations = contract.validate_arm_result(
+        expectation, arm, result, arm.result_root / "result.json")
+    assert any(item.startswith(contract.INELIGIBLE_PREFIX) for item in violations), violations
+
+    result["identity"]["serving"]["observed"]["unsafe"] = "secret prompt"
+    result["identity"]["request_sample"]["payload"]["prompt"] = "secret prompt"
+    violations = contract.validate_arm_result(
+        expectation, arm, result, arm.result_root / "result.json")
+
+    assert any("serving.observed schema" in item for item in violations), violations
+    assert any("request_sample.payload schema" in item for item in violations), violations
