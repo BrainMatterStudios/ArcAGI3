@@ -181,7 +181,7 @@ def _arm_metrics(result: dict[str, Any]) -> dict[str, Any]:
 
 def _per_game(result: dict[str, Any]) -> dict[str, dict[str, float | int]]:
     return {
-        str(row["source_game"]): {
+        str(row.get("source_id", row.get("source_game"))): {
             "score": float(row.get("score") or 0.0),
             "levels": int(row.get("levels_completed") or 0),
         }
@@ -348,8 +348,8 @@ def write_manifest(output_root: Path, specs: list[LaunchSpec]) -> Path:
     output_root.mkdir(parents=True, exist_ok=True)
     path = output_root / "screen_manifest.json"
     expectation = build_block_expectation(specs)
-    atomic_write_json(path, manifest_for(specs, expectation))
     create_running_state(expectation, output_root / "screen_summary.json")
+    atomic_write_json(path, manifest_for(specs, expectation))
     return path
 
 

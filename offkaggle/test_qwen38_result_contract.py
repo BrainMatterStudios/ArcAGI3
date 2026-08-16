@@ -249,3 +249,65 @@ def test_lifecycle_prevents_stale_success_and_only_consumes_matching_complete_st
     assert complete["status"] == "complete_valid"
     assert contract.is_consumable_summary(state_path, expectation.block_id) is True
     assert contract.is_consumable_summary(state_path, "other-block") is False
+
+
+def test_block_contract_rejects_arm_expectation_with_copied_block_id(tmp_path: Path) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    copied = expectation.arms[0]
+    object.__setattr__(copied, "block_id", "copied-old-block")
+    result_paths = {arm.experimental_arm: arm.result_root / "result.json" for arm in expectation.arms}
+    results = {arm.experimental_arm: _result(contract, arm) for arm in expectation.arms}
+
+    violations = contract.validate_block_results(expectation, results, result_paths)
+
+    assert any("block_id" in violation and "copied-old-block" in violation for violation in violations)
+
+
+def test_manifest_deserialization_rejects_copied_arm_block_id(tmp_path: Path) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    payload = contract.expectation_to_dict(expectation)
+    payload["arms"][0]["block_id"] = "copied-old-block"
+
+    with pytest.raises(ValueError, match="block_id"):
+        contract.block_expectation_from_dict(payload)
+
+
+def test_arm_contract_requires_result_roots_and_paths_beneath_arm_root(tmp_path: Path) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    arm = expectation.arms[0]
+    nested = arm.arm_root / "nested"
+    nested.mkdir()
+    nested_path = nested / "result.json"
+    arm.arm_root.joinpath("INVALID.md").write_text("quarantine", encoding="utf-8")
+
+    nested_violations = contract.validate_arm_result(expectation, arm, _result(contract, arm), nested_path)
+    assert any("INVALID.md" in violation for violation in nested_violations)
+
+    outside_root = expectation.block_root / "outside"
+    outside_root.mkdir()
+    object.__setattr__(arm, "result_root", outside_root)
+    outside_path = outside_root / "result.json"
+    violations = contract.validate_block_results(
+        expectation,
+        {item.experimental_arm: _result(contract, item) for item in expectation.arms},
+        {item.experimental_arm: (outside_path if item is arm else item.result_root / "result.json")
+         for item in expectation.arms},
+    )
+
+    assert any("arm_root" in violation for violation in violations)
+
+
+def test_complete_valid_summary_never_preserves_promotion_ready(tmp_path: Path) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    state_path = expectation.block_root / "screen_summary.json"
+
+    contract.write_complete_valid_summary(
+        state_path, expectation.block_id, {"promotion_ready": True, "arms": {}}
+    )
+
+    summary = json.loads(state_path.read_text(encoding="utf-8"))
+    assert summary["promotion_ready"] is False

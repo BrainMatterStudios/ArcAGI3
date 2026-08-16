@@ -86,13 +86,18 @@ def block_expectation_from_dict(payload: Mapping[str, Any]) -> BlockExpectation:
         )
         for item in payload["arms"]
     )
-    return BlockExpectation(
+    block = BlockExpectation(
         block_id=payload["block_id"], purpose=payload["purpose"],
         created_utc=payload["created_utc"], block_root=Path(payload["block_root"]),
         arm_roots={name: Path(root) for name, root in payload["arm_roots"].items()},
         arms=arms, allow_deadline_cancellation=payload.get("allow_deadline_cancellation", False),
         promotion_mode=payload.get("promotion_mode", False),
     )
+    mismatched = [arm.experimental_arm for arm in block.arms if arm.block_id != block.block_id]
+    if mismatched:
+        raise ValueError(
+            f"manifest arm block_id differs from block block_id for {sorted(mismatched)}")
+    return block
 
 
 def canonical_contract_sha256(expectation: ArmExpectation) -> str:
@@ -139,10 +144,15 @@ def _quarantine_violations(block: BlockExpectation, arm: ArmExpectation, result_
     """Check only the bounded ancestry from result directory to block root."""
     violations: list[str] = []
     block_root = block.block_root.resolve(strict=False)
+    arm_root = arm.arm_root.resolve(strict=False)
     result_root = arm.result_root.resolve(strict=False)
+    if not _under(result_root, arm_root):
+        return [f"{arm.experimental_arm}: result_root escapes arm_root"]
     if not _under(result_root, block_root):
         return [f"{arm.experimental_arm}: result_root escapes block_root"]
     current = result_path.parent.resolve(strict=False)
+    if not _under(result_path, arm_root):
+        return [f"{arm.experimental_arm}: result path escapes arm_root"]
     if not _under(current, block_root):
         return [f"{arm.experimental_arm}: result path escapes block_root"]
     while True:
@@ -345,11 +355,17 @@ def validate_block_results(
     block_root = block.block_root.resolve(strict=False)
     roots: list[tuple[ArmExpectation, Path]] = []
     for arm in block.arms:
+        if arm.block_id != block.block_id:
+            violations.append(
+                f"{arm.experimental_arm}: arm block_id {arm.block_id!r} != "
+                f"block block_id {block.block_id!r}")
         declared_root = block.arm_roots.get(arm.experimental_arm)
         if declared_root != arm.arm_root:
             violations.append(f"{arm.experimental_arm}: block arm_roots disagrees with arm_root")
         if not _under(arm.arm_root, block_root) or not _under(arm.result_root, block_root):
             violations.append(f"{arm.experimental_arm}: arm/result root escapes block root")
+        if not _under(arm.result_root, arm.arm_root):
+            violations.append(f"{arm.experimental_arm}: result_root escapes arm_root")
         roots.append((arm, arm.arm_root))
         path = result_paths.get(arm.experimental_arm)
         if path is None:
@@ -424,7 +440,11 @@ def write_complete_valid_summary(
     state_path: Path, block_id: str, summary: Mapping[str, Any]
 ) -> None:
     payload = dict(summary)
-    payload.update({"block_id": block_id, "status": COMPLETE_VALID_STATUS})
+    payload.update({
+        "block_id": block_id,
+        "status": COMPLETE_VALID_STATUS,
+        "promotion_ready": False,
+    })
     atomic_write_json(state_path, payload)
 
 

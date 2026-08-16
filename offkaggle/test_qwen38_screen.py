@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import math
 from pathlib import Path
 import subprocess
@@ -323,3 +324,126 @@ def test_synthetic_metrics_helper_never_claims_contract_validity() -> None:
 
     assert "valid" not in metrics
     assert "promotion_ready" not in metrics
+
+
+def _contracted_block(screen, tmp_path: Path):
+    block_root = tmp_path / "block"
+    arms = []
+    results = {}
+    paths = {}
+    for index, name in enumerate(("control", "candidate")):
+        arm_root = block_root / name
+        arm_root.mkdir(parents=True)
+        arm = screen.ArmExpectation(
+            experimental_arm=name,
+            runner_arm="shipped",
+            block_id="block-20260816",
+            run_id=f"run-{index}",
+            source_ids=("full/ar25.json", "full/cd82.json"),
+            clone_map=((f"{name}-0", "full/ar25.json"), (f"{name}-1", "full/cd82.json")),
+            geometry={"clones": 2, "concurrency": 2, "per_game_s": 3600},
+            model=screen.QWEN38_MODEL,
+            config={"temperature": 0.6, "upscale": 4},
+            mandatory_hashes={"driver": "a" * 64},
+            arm_root=arm_root,
+            result_root=arm_root,
+            endpoint=f"https://{name}.example/v1",
+            endpoint_policy="unique",
+            run_start_utc=f"2026-08-16T{12 + index:02d}:00:00Z",
+            run_end_utc=f"2026-08-16T{13 + index:02d}:00:00Z",
+        )
+        arms.append(arm)
+    expectation = screen.BlockExpectation(
+        block_id="block-20260816",
+        purpose="quality",
+        created_utc="2026-08-16T11:59:00Z",
+        block_root=block_root,
+        arm_roots={arm.experimental_arm: arm.arm_root for arm in arms},
+        arms=tuple(arms),
+    )
+    for index, arm in enumerate(arms):
+        rows = [
+            {
+                "clone_id": clone_id,
+                "source_id": source_id,
+                "levels_completed": 1,
+                "levels_total": 2,
+                "actions_per_level": [3, 0],
+                "actions_total": 3,
+                "action_count": 3,
+                "apl_sum_matches_history": True,
+                "state": "completed",
+                "wallclock_s": 1.5,
+                "score": 12.5 + index,
+                "analyzer_tokens": {"generated": 100},
+            }
+            for clone_id, source_id in arm.clone_map
+        ]
+        result = {
+            "schema_version": 2,
+            "block_id": arm.block_id,
+            "run_id": arm.run_id,
+            "experimental_arm": arm.experimental_arm,
+            "runner_arm": arm.runner_arm,
+            "contract_sha256": screen.canonical_contract_sha256(arm),
+            "started_utc": f"2026-08-16T{12 + index:02d}:00:01Z",
+            "ended_utc": f"2026-08-16T{12 + index:02d}:00:03Z",
+            "stage": "done",
+            "error": None,
+            "geometry": dict(arm.geometry),
+            "identity": {"model": arm.model, "config": dict(arm.config)},
+            "hashes": dict(arm.mandatory_hashes),
+            "rows": rows,
+            "rows_by_source": {
+                source_id: {"levels": 1, "levels_total": 2, "n_clones": 1,
+                            "actions_total": 3, "clone_ids": [clone_id]}
+                for clone_id, source_id in arm.clone_map
+            },
+            "adoption": {"actions_total": 6, "llm_turns": 2},
+        }
+        path = arm_root = arm.arm_root / "result.json"
+        path.write_text(json.dumps(result), encoding="utf-8")
+        results[arm.experimental_arm] = result
+        paths[arm.experimental_arm] = path
+    return expectation, paths
+
+
+def test_production_summarize_block_accepts_a_valid_contracted_fixture(tmp_path: Path) -> None:
+    screen = load_screen_module()
+    expectation, paths = _contracted_block(screen, tmp_path)
+
+    summary = screen.summarize_block(expectation, paths)
+
+    assert summary["status"] == "complete_valid"
+    assert summary["promotion_ready"] is False
+    assert summary["paired_vs_control"]["candidate"]["n_games"] == 2
+
+
+def test_write_manifest_clears_stale_success_before_manifest_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    screen = load_screen_module()
+    output_root = tmp_path / "block"
+    output_root.mkdir()
+    summary_path = output_root / "screen_summary.json"
+    summary_path.write_text(
+        json.dumps({"block_id": "stale", "status": "complete_valid"}), encoding="utf-8"
+    )
+    specs = screen.build_screen_commands(
+        python=Path("python3"),
+        runner=Path("offkaggle/run_wave.py"),
+        base_url="https://example--q38.modal.run/v1",
+        output_root=output_root,
+        seed=38101,
+    )
+
+    def fail_manifest_write(*_args, **_kwargs):
+        raise RuntimeError("simulate interruption before manifest publication")
+
+    monkeypatch.setattr(screen, "atomic_write_json", fail_manifest_write)
+    with pytest.raises(RuntimeError, match="interruption"):
+        screen.write_manifest(output_root, specs)
+
+    state = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert state["status"] == "running/incomplete"
+    assert state["block_id"] != "stale"
