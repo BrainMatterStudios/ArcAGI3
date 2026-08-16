@@ -1,7 +1,15 @@
 """Pure, descriptive runtime geometry for local evaluation planning.
 
-This module models harness-slot admission only.  It makes no claim about an
+This module models harness-slot admission only. It makes no claim about an
 endpoint's queue or service time.
+
+Threat boundary: validators cover ordinary in-process values and serialized
+inputs reconstructed through these constructors and builders. They do not
+authenticate hostile code already executing in the same Python process. In
+particular, comprehensive defense against ``object.__new__``, ``__class__``
+reassignment, ``object.__setattr__``, monkeypatching, or memory mutation is
+outside this tool's security model. Telemetry semantics enforce structural
+consistency; they are not cryptographic proof of identity or provenance.
 """
 
 from __future__ import annotations
@@ -254,7 +262,7 @@ def _validate_component_raw(
         actual_semantic = _SEMANTIC_BY_COMPONENT_TYPE.get(type(value))
         if actual_semantic is None:
             raise TypeError(
-                f"{field_name} must be the exact sealed component type for "
+                f"{field_name} must be the exact registered component type for "
                 f"{expected_semantic!r}"
             )
         raise ValueError(
@@ -582,8 +590,8 @@ def nearest_rank(observations: Iterable[float], percentile: float) -> float:
     values = tuple(_finite_nonnegative(value, "observation") for value in observations)
     if not values:
         raise ValueError("at least one observation is required")
-    if isinstance(percentile, bool) or not isinstance(percentile, (int, float)):
-        raise TypeError("percentile must be a real number")
+    if type(percentile) not in (int, float):
+        raise TypeError("percentile must be an exact built-in int or float")
     percentile_value = float(percentile)
     if not math.isfinite(percentile_value) or not 0 < percentile_value <= 1:
         raise ValueError("percentile must be finite and in (0, 1]")
@@ -968,8 +976,8 @@ def schedule_fifo(
     barrier: a later tranche can launch while an earlier long job is running.
     """
 
-    if isinstance(concurrency, bool) or not isinstance(concurrency, int):
-        raise TypeError("concurrency must be a positive integer")
+    if type(concurrency) is not int:
+        raise TypeError("concurrency must be an exact built-in int")
     if concurrency <= 0:
         raise ValueError("concurrency must be a positive integer")
     deadline = _finite_nonnegative(deadline_s, "deadline_s")

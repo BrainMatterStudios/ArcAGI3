@@ -15,6 +15,7 @@ from offkaggle.runtime_geometry import (
     build_runtime_telemetry,
     derive_same_clock_duration,
     historical_end_to_end_telemetry,
+    nearest_rank,
     schedule_fifo,
     summarize_durations,
 )
@@ -186,6 +187,20 @@ def test_schedule_rejects_invalid_concurrency(concurrency: object) -> None:
         )
 
 
+@pytest.mark.parametrize("raw_value", [-1, 0])
+def test_schedule_rejects_int_subclass_concurrency_before_math(raw_value: int) -> None:
+    class ComparisonSpoof(int):
+        def __le__(self, other: object) -> bool:
+            return False
+
+    with pytest.raises(TypeError, match="exact built-in int"):
+        schedule_fifo(
+            [JobDuration("job", 1)],
+            concurrency=ComparisonSpoof(raw_value),
+            deadline_s=10,
+        )
+
+
 @pytest.mark.parametrize(
     ("deadline_s", "reserve_s"),
     [
@@ -323,6 +338,15 @@ def test_sensitivity_nearest_rank_does_not_interpolate() -> None:
     assert summary.p90_s == 18
     assert summary.p95_s == 19
     assert not summary.low_n_warning
+
+
+def test_nearest_rank_rejects_numeric_subclass_percentile() -> None:
+    class PercentileSpoof(float):
+        def __mul__(self, other: object) -> float:
+            return 0.0
+
+    with pytest.raises(TypeError, match="exact built-in int or float"):
+        nearest_rank([1, 2, 3], PercentileSpoof(0.95))
 
 
 def test_sensitivity_median_remains_finite_for_large_finite_values() -> None:
