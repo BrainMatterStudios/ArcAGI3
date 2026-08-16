@@ -35,6 +35,17 @@ def _load_real_toolkit_with_import_only_flask_shim(
 ):
     """Import real toolkit code; shim only the unavailable Flask dependency."""
 
+    revision = subprocess.check_output(
+        ["git", "-C", str(TOOLKIT), "rev-parse", "HEAD"], text=True,
+    ).strip()
+    if revision != PINNED_TOOLKIT_REVISION:
+        raise RuntimeError("toolkit revision is not the pinned cleanup-parity tree")
+    for args in (("diff", "--quiet", "--"), ("diff", "--cached", "--quiet", "--")):
+        if subprocess.run(
+            ["git", "-C", str(TOOLKIT), *args], check=False,
+        ).returncode != 0:
+            raise RuntimeError("toolkit tracked bytes differ from pinned HEAD")
+
     flask = types.ModuleType("flask")
 
     class Flask:  # pragma: no cover - import-only annotation/runtime placeholder
@@ -149,3 +160,18 @@ def test_real_gateway_cleanup_loop_closes_backdated_scorecard_once(
     assert len(closed) == 1
     assert closed[0].card_id == card_id
     assert LoopTime.calls == 2
+
+
+def test_cleanup_parity_refuses_dirty_tracked_toolkit_before_import(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_run = subprocess.run
+
+    def dirty_index(command, **kwargs):
+        if command[-4:] == ["diff", "--cached", "--quiet", "--"]:
+            return SimpleNamespace(returncode=1)
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", dirty_index)
+    with pytest.raises(RuntimeError, match="tracked bytes"):
+        _load_real_toolkit_with_import_only_flask_shim(monkeypatch)

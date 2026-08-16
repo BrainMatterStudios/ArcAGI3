@@ -24,6 +24,16 @@ def _finite_nonnegative(name: str, value: float) -> float:
     return converted
 
 
+def _finite_sum(name: str, *values: float) -> float:
+    try:
+        result = math.fsum(values)
+    except OverflowError as exc:
+        raise ValueError(f"{name} derived value must be finite") from exc
+    if not math.isfinite(result):
+        raise ValueError(f"{name} derived value must be finite")
+    return result
+
+
 def _nonempty(name: str, value: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a non-empty string")
@@ -102,6 +112,25 @@ class DeadlineBudget:
         self._cancellation_grace_s = _finite_nonnegative(
             "cancellation_grace_s", cancellation_grace_s)
 
+        setup_tail = _finite_sum(
+            "setup reserve",
+            self._setup_reserve_s,
+            self._finalization_reserve_s,
+            self._cancellation_grace_s,
+        )
+        cycle_reserve = _finite_sum(
+            "cycle reserve",
+            self._request_reserve_s,
+            self._tool_reserve_s,
+            self._finalization_reserve_s,
+            self._cancellation_grace_s,
+        )
+        complete_budget = _finite_sum(
+            "complete budget", self._setup_reserve_s, cycle_reserve)
+        if self._total_s < setup_tail or self._total_s < complete_budget:
+            raise ValueError(
+                "total_s cannot fit setup, one request/tool cycle, and terminal reserves")
+
         registered = tuple(jobs)
         if any(not isinstance(job, DeadlineJob) for job in registered):
             raise TypeError("jobs must contain DeadlineJob instances")
@@ -123,7 +152,9 @@ class DeadlineBudget:
         started = self._read_raw_clock()
         self._started_at = started
         self._last_now = started
-        self._deadline_at = started + self._total_s
+        self._deadline_at = _finite_sum("total deadline", started, self._total_s)
+        self._setup_deadline_at = _finite_sum(
+            "setup deadline", started, self._setup_reserve_s)
 
     def _read_raw_clock(self) -> float:
         value = self._clock()
@@ -147,6 +178,11 @@ class DeadlineBudget:
             self._failed_closed = True
             self._clock_failure = "monotonic_clock_rollback"
             return self._last_now
+        if (not math.isfinite(now - self._started_at)
+                or not math.isfinite(self._deadline_at - now)):
+            self._failed_closed = True
+            self._clock_failure = "nonfinite_derived_clock_value"
+            return self._last_now
         self._last_now = now
         return now
 
@@ -162,25 +198,29 @@ class DeadlineBudget:
 
     def setup_admissible(self) -> bool:
         with self._lock:
-            required = (
-                self._setup_reserve_s
-                + self._finalization_reserve_s
-                + self._cancellation_grace_s
+            now = self._now_locked()
+            if self._setup_complete or self._failed_closed:
+                return False
+            terminal_reserve = _finite_sum(
+                "terminal reserve",
+                self._finalization_reserve_s,
+                self._cancellation_grace_s,
             )
-            return not self._failed_closed and self._remaining_locked() >= required
+            remaining = self._deadline_at - now
+            return now <= self._setup_deadline_at and remaining >= terminal_reserve
 
     def mark_setup_complete(self) -> None:
         with self._lock:
             if self._setup_complete:
                 raise RuntimeError("setup is already complete")
             now = self._now_locked()
-            required = (
-                self._setup_reserve_s
-                + self._finalization_reserve_s
-                + self._cancellation_grace_s
+            terminal_reserve = _finite_sum(
+                "terminal reserve",
+                self._finalization_reserve_s,
+                self._cancellation_grace_s,
             )
-            if (self._failed_closed
-                    or max(0.0, self._deadline_at - now) < required):
+            if (self._failed_closed or now > self._setup_deadline_at
+                    or self._deadline_at - now < terminal_reserve):
                 raise RuntimeError("deadline budget cannot admit setup")
             self._setup_complete = True
             self._events.append({
@@ -205,10 +245,21 @@ class DeadlineBudget:
         with self._lock:
             if not self._setup_complete or self._failed_closed:
                 return 0.0
-            available = self._remaining_locked() - (
-                self._tool_reserve_s
-                + self._finalization_reserve_s
-                + self._cancellation_grace_s
+            remaining = self._remaining_locked()
+            cycle_reserve = _finite_sum(
+                "cycle reserve",
+                self._request_reserve_s,
+                self._tool_reserve_s,
+                self._finalization_reserve_s,
+                self._cancellation_grace_s,
+            )
+            if self._failed_closed or remaining < cycle_reserve:
+                return 0.0
+            available = remaining - _finite_sum(
+                "post-request reserve",
+                self._tool_reserve_s,
+                self._finalization_reserve_s,
+                self._cancellation_grace_s,
             )
             return min(requested, max(0.0, available))
 
@@ -227,6 +278,19 @@ class DeadlineBudget:
         if self._failed_closed:
             raise RuntimeError("deadline budget failed closed")
         return max(0.0, now - self._started_at)
+
+    def fair_job_ids(self) -> tuple[str, ...]:
+        """Return the immutable candidate admission order for the registered jobs."""
+
+        return tuple(job.job_id for job in fair_round_robin(self._jobs))
+
+    def source_id_for(self, job_id: str) -> str:
+        """Resolve a registered job to its preregistered source."""
+
+        try:
+            return self._by_id[job_id].source_id
+        except KeyError:
+            raise KeyError(f"unknown job_id: {job_id}") from None
 
     def record_launch(self, job_id: str) -> None:
         with self._lock:
@@ -333,7 +397,7 @@ class DeadlineBudget:
                     "starved": len(starved),
                 },
                 "fair_admission_order": [
-                    job.job_id for job in fair_round_robin(self._jobs)
+                    job_id for job_id in self.fair_job_ids()
                 ],
                 "launched": launched,
                 "completed": completed,

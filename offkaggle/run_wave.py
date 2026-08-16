@@ -601,59 +601,117 @@ def registered_identity_config(
     }
 
 
+_DEADLINE_OBSERVER_GUARD = threading.Lock()
+_DEADLINE_OBSERVER_OWNERS: dict[type, object] = {}
+
+
 class _DeadlineObserver:
-    """Own one temporary class-level ``_play_one`` observation seam."""
+    """Own temporary class-level admission and post-semaphore observation seams."""
 
     def __init__(self, solver: object, budget: object) -> None:
         solver_class = type(solver)
-        original = getattr(solver_class, "_play_one", None)
-        if not callable(original):
-            raise TypeError("solver class must define callable _play_one")
-        self._solver_class = solver_class
-        self._original = original
         self._lock = threading.Lock()
         self._errors: list[str] = []
         self._restored = False
+        self._owner = object()
+        self._solver_class = solver_class
 
-        @functools.wraps(original)
-        def observed(instance, game, index, pass_index, local_server=None):
-            run = getattr(game, "game_run", None)
-            job_id = getattr(run, "game_id", None)
-            try:
-                budget.record_launch(job_id)
-            except BaseException as exc:  # monitoring must never alter the played call
-                self._record_error("launch", exc)
-            try:
-                return original(instance, game, index, pass_index, local_server)
-            finally:
+        with _DEADLINE_OBSERVER_GUARD:
+            if solver_class in _DEADLINE_OBSERVER_OWNERS:
+                raise RuntimeError("deadline observer seam is already owned")
+            original_run_games = getattr(solver_class, "_run_games", None)
+            original_play_one = getattr(solver_class, "_play_one", None)
+            if not callable(original_run_games) or not callable(original_play_one):
+                raise TypeError(
+                    "solver class must define callable _run_games and _play_one")
+            self._original_run_games = original_run_games
+            self._original_play_one = original_play_one
+
+            @functools.wraps(original_run_games)
+            async def observed_run_games(instance, games, *args, **kwargs):
+                submitted = list(games)
+                submitted_ids = [
+                    getattr(getattr(game, "game_run", None), "game_id", None)
+                    for game in submitted
+                ]
+                expected_ids = budget.fair_job_ids()
+                if (any(not isinstance(job_id, str) or not job_id
+                        for job_id in submitted_ids)
+                        or len(submitted_ids) != len(expected_ids)
+                        or len(set(submitted_ids)) != len(submitted_ids)
+                        or set(submitted_ids) != set(expected_ids)):
+                    self._record_label("admission:invalid_game_ids")
+                    raise RuntimeError(
+                        "actual games do not exactly match registered job IDs")
+                by_id = dict(zip(submitted_ids, submitted, strict=True))
+                ordered = [by_id[job_id] for job_id in expected_ids]
+                return await original_run_games(instance, ordered, *args, **kwargs)
+
+            @functools.wraps(original_play_one)
+            def observed_play_one(instance, game, index, pass_index, local_server=None):
+                run = getattr(game, "game_run", None)
+                job_id = getattr(run, "game_id", None)
                 try:
-                    state = getattr(getattr(game, "game_run", None), "state", None)
-                    state = getattr(state, "value", state)
-                    if isinstance(state, str) and state.lower() == "cancelled":
-                        budget.record_cancellation(job_id, "observed_game_state_cancelled")
-                    elif isinstance(state, str) and state and state.lower() != "playing":
-                        budget.record_completion(job_id, state)
-                except BaseException as exc:  # preserve original return/exception exactly
-                    self._record_error("terminal", exc)
+                    budget.record_launch(job_id)
+                except BaseException as exc:  # monitoring must never alter the played call
+                    self._record_error("launch", exc)
+                try:
+                    return original_play_one(
+                        instance, game, index, pass_index, local_server)
+                finally:
+                    try:
+                        state = getattr(getattr(game, "game_run", None), "state", None)
+                        state = getattr(state, "value", state)
+                        if isinstance(state, str) and state.lower() == "cancelled":
+                            budget.record_cancellation(
+                                job_id, "observed_game_state_cancelled")
+                        elif (isinstance(state, str) and state
+                              and state.lower() != "playing"):
+                            budget.record_completion(job_id, state)
+                    except BaseException as exc:  # preserve original return/exception exactly
+                        self._record_error("terminal", exc)
 
-        self._wrapper = observed
-        setattr(solver_class, "_play_one", observed)
+            self._run_games_wrapper = observed_run_games
+            self._play_one_wrapper = observed_play_one
+            _DEADLINE_OBSERVER_OWNERS[solver_class] = self._owner
+            try:
+                setattr(solver_class, "_run_games", observed_run_games)
+                setattr(solver_class, "_play_one", observed_play_one)
+            except BaseException:
+                setattr(solver_class, "_run_games", original_run_games)
+                setattr(solver_class, "_play_one", original_play_one)
+                del _DEADLINE_OBSERVER_OWNERS[solver_class]
+                raise
 
     def _record_error(self, phase: str, exc: BaseException) -> None:
         with self._lock:
             self._errors.append(f"{phase}:{type(exc).__name__}")
+
+    def _record_label(self, label: str) -> None:
+        with self._lock:
+            self._errors.append(label)
 
     @property
     def errors(self) -> list[str]:
         with self._lock:
             return list(self._errors)
 
-    def restore(self) -> None:
-        with self._lock:
+    def restore(self) -> bool:
+        with _DEADLINE_OBSERVER_GUARD:
             if self._restored:
-                return
-            setattr(self._solver_class, "_play_one", self._original)
+                return True
+            if (_DEADLINE_OBSERVER_OWNERS.get(self._solver_class) is not self._owner
+                    or getattr(self._solver_class, "_run_games", None)
+                    is not self._run_games_wrapper
+                    or getattr(self._solver_class, "_play_one", None)
+                    is not self._play_one_wrapper):
+                self._record_label("restore:ownership_drift")
+                return False
+            setattr(self._solver_class, "_run_games", self._original_run_games)
+            setattr(self._solver_class, "_play_one", self._original_play_one)
+            del _DEADLINE_OBSERVER_OWNERS[self._solver_class]
             self._restored = True
+            return True
 
 
 def install_deadline_observer(solver: object, budget: object) -> _DeadlineObserver:
@@ -669,6 +727,9 @@ def write_deadline_policy_report(
     observer_errors: list[str],
     policy_sha256: str,
     toolkit_revision: str,
+    run_outcome: str,
+    phase: str,
+    failure_type: str | None,
 ) -> None:
     """Atomically write the sidecar without mutating the certified result."""
 
@@ -681,6 +742,19 @@ def write_deadline_policy_report(
         "toolkit_revision": str(toolkit_revision),
     }
     payload["observer_errors"] = list(observer_errors)
+    if run_outcome not in {"succeeded", "failed"}:
+        raise ValueError("run_outcome must be succeeded or failed")
+    if phase not in {"complete", "pc_main", "post_validation", "observer_restore"}:
+        raise ValueError("phase is invalid")
+    if run_outcome == "succeeded":
+        if phase != "complete" or failure_type is not None:
+            raise ValueError("successful run outcome fields are inconsistent")
+    elif (phase == "complete" or not isinstance(failure_type, str)
+          or not failure_type):
+        raise ValueError("failed run outcome fields are inconsistent")
+    payload["run_outcome"] = run_outcome
+    payload["phase"] = phase
+    payload["failure_type"] = failure_type
     encoded = json.dumps(
         payload, sort_keys=True, indent=2, allow_nan=False, ensure_ascii=True,
     ) + "\n"
@@ -695,6 +769,7 @@ def run_with_deadline_observation(
     solver: object,
     budget: object,
     run,
+    post_validate,
     report_path: Path,
     policy_sha256: str,
     toolkit_revision: str,
@@ -703,15 +778,31 @@ def run_with_deadline_observation(
 
     if not callable(run):
         raise TypeError("run must be a zero-argument async callable")
+    if not callable(post_validate):
+        raise TypeError("post_validate must be callable")
     observer = install_deadline_observer(solver, budget)
     active_failure: BaseException | None = None
+    restore_failure: BaseException | None = None
+    phase = "pc_main"
     try:
-        return asyncio.run(run())
+        result = asyncio.run(run())
+        phase = "post_validation"
+        post_validate(result)
+        phase = "complete"
+        return result
     except BaseException as exc:
         active_failure = exc
         raise
     finally:
-        observer.restore()
+        try:
+            if not observer.restore():
+                raise RuntimeError("deadline observer ownership drift prevented restoration")
+        except BaseException as exc:
+            restore_failure = exc
+            if active_failure is None:
+                phase = "observer_restore"
+        primary_failure = (
+            active_failure if active_failure is not None else restore_failure)
         try:
             write_deadline_policy_report(
                 report_path,
@@ -719,12 +810,20 @@ def run_with_deadline_observation(
                 observer_errors=observer.errors,
                 policy_sha256=policy_sha256,
                 toolkit_revision=toolkit_revision,
+                run_outcome=(
+                    "failed" if primary_failure is not None else "succeeded"),
+                phase=phase,
+                failure_type=(
+                    type(primary_failure).__name__
+                    if primary_failure is not None else None),
             )
         except BaseException:
             # A sidecar failure is actionable on an otherwise completed local
             # run, but it must never replace the original pc_main exception.
-            if active_failure is None:
+            if primary_failure is None:
                 raise
+        if active_failure is None and restore_failure is not None:
+            raise restore_failure
 
 
 def load_arm_provenance(manifest_path: Path, experimental_arm: str) -> dict[str, object]:
@@ -1192,6 +1291,11 @@ def main(argv: list[str] | None = None) -> int:
                 current_revision.encode("utf-8")).hexdigest(),
         }
 
+    def validate_completed_result(candidate_result):
+        _post_asserts(args.arm, candidate_result, geometry)
+        artifact = out_dir / RESULT_FILENAME
+        assert artifact.is_file(), f"driver did not write {artifact}"
+
     result = run_with_deadline_observation(
         solver=state["bm"].solver,
         budget=deadline_budget,
@@ -1210,14 +1314,13 @@ def main(argv: list[str] | None = None) -> int:
             behav_assert=state["behav_probe"].assert_observed,
             provenance=provenance,
             identity_re_attest=re_attest_identity),
+        post_validate=validate_completed_result,
         report_path=out_dir / DEADLINE_REPORT_FILENAME,
         policy_sha256=bound_code_hashes["deadline_policy"],
         toolkit_revision=revision,
     )
 
-    _post_asserts(args.arm, result, geometry)
     artifact = out_dir / RESULT_FILENAME
-    assert artifact.is_file(), f"driver did not write {artifact}"
     print(f"\n[wave] DONE arm={args.arm} in {round((time.time() - t0) / 60, 1)} min")
     print(f"[wave] artifact: {artifact}")
     print("[wave] classify the pair with:\n"
