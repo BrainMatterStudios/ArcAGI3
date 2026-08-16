@@ -7,6 +7,7 @@ import json
 import math
 from random import Random
 from statistics import NormalDist, mean
+from types import MappingProxyType
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 
@@ -15,6 +16,35 @@ def _canonical_bytes(payload: Any) -> bytes:
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
         allow_nan=False,
     ).encode("utf-8")
+
+
+def _canonical_json(payload: Any) -> str:
+    return _canonical_bytes(payload).decode("ascii")
+
+
+def _parse_canonical_json(value: str) -> Mapping[str, Any]:
+    if not isinstance(value, str) or not value or len(value.encode("utf-8")) > 1_000_000:
+        raise ValueError("aggregate report JSON is invalid")
+    try:
+        parsed = json.loads(
+            value,
+            parse_constant=lambda token: (_ for _ in ()).throw(
+                ValueError(f"invalid JSON constant: {token}")
+            ),
+        )
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError("aggregate report JSON is invalid") from exc
+    if not isinstance(parsed, Mapping) or _canonical_json(parsed) != value:
+        raise ValueError("aggregate report JSON is not canonical")
+    return parsed
+
+
+def _deep_freeze(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _deep_freeze(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return tuple(_deep_freeze(item) for item in value)
+    return value
 
 
 def _clean(value: float) -> float:
@@ -89,8 +119,8 @@ class DecisionSpec:
             raise ValueError("replication requirement is invalid")
         if not self.allowed_block_orders or any(
             item not in {"ABBA", "randomized"} for item in self.allowed_block_orders
-        ):
-            raise ValueError("allowed blocked orders must be frozen")
+        ) or len(set(self.allowed_block_orders)) != len(self.allowed_block_orders):
+            raise ValueError("allowed block orders must be frozen")
 
     @property
     def sha256(self) -> str:
@@ -231,13 +261,67 @@ class ProtectedEvaluationRequest:
     attempt: int
     decision_spec_sha256: str
     authorized_alpha: float
+    reliability_metric_names: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        strings = (
+            self.panel_reference, self.panel_commitment, self.candidate_id,
+            self.control_id,
+        )
+        if any(not isinstance(value, str) or not value or len(value) > 512 for value in strings):
+            raise ValueError("protected request identifiers are invalid")
+        if self.panel_role not in {"official_validation", "arc_interactive"}:
+            raise ValueError("protected request panel role is invalid")
+        if (
+            isinstance(self.expected_game_count, bool)
+            or not isinstance(self.expected_game_count, int)
+            or self.expected_game_count < 2
+            or self.expected_game_count > 10_000
+            or isinstance(self.attempt, bool)
+            or not isinstance(self.attempt, int)
+            or self.attempt < 1
+        ):
+            raise ValueError("protected request count or attempt is invalid")
+        if (
+            not isinstance(self.decision_spec_sha256, str)
+            or len(self.decision_spec_sha256) != 64
+            or any(character not in "0123456789abcdef" for character in self.decision_spec_sha256)
+            or isinstance(self.authorized_alpha, bool)
+            or not isinstance(self.authorized_alpha, (int, float))
+            or not math.isfinite(float(self.authorized_alpha))
+            or not 0 < float(self.authorized_alpha) <= 0.05
+        ):
+            raise ValueError("protected request decision binding is invalid")
+        if (
+            not isinstance(self.reliability_metric_names, tuple)
+            or not self.reliability_metric_names
+            or len(self.reliability_metric_names) > 64
+            or len(set(self.reliability_metric_names)) != len(self.reliability_metric_names)
+            or any(
+                not isinstance(name, str) or not name or len(name) > 128
+                for name in self.reliability_metric_names
+            )
+        ):
+            raise ValueError("protected request reliability metrics are invalid")
 
 
 @dataclass(frozen=True, slots=True)
 class AggregateDecisionReceipt:
-    opaque_completion_reference: str
+    completion_reference: str
     authorization_tag: str
-    report: Mapping[str, Any]
+    canonical_report_json: str
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.completion_reference, str)
+            or not self.completion_reference
+            or len(self.completion_reference) > 512
+            or not isinstance(self.authorization_tag, str)
+            or not self.authorization_tag
+            or len(self.authorization_tag) > 512
+        ):
+            raise ValueError("aggregate completion receipt is invalid")
+        _parse_canonical_json(self.canonical_report_json)
 
 
 class ExternalPreregistrationService(Protocol):
@@ -264,7 +348,7 @@ class AggregateDecisionValidator(Protocol):
 
     def verify(
         self, request: ProtectedEvaluationRequest, receipt: AggregateDecisionReceipt,
-    ) -> Mapping[str, Any]: ...
+    ) -> str: ...
 
 
 class ProtectedEvaluationUnavailable(RuntimeError):
@@ -288,7 +372,7 @@ class DefaultDenyAggregateDecisionValidator:
 
     def verify(
         self, request: ProtectedEvaluationRequest, receipt: AggregateDecisionReceipt,
-    ) -> Mapping[str, Any]:
+    ) -> str:
         raise ProtectedEvaluationUnavailable(
             "aggregate completion requires external authority verification"
         )
@@ -303,44 +387,278 @@ _AGGREGATE_REPORT_KEYS = {
     "reliability", "replication", "candidate_budget_alpha", "panel_role",
     "panel_noninferiority", "decision",
 }
-_RAW_REPORT_KEYS = {
-    "row", "rows", "pair", "pairs", "payload", "game_id", "game_ids", "seed",
-    "seeds", "control_score", "candidate_score", "blocked_seed_deltas",
-    "leave_one_game_out_values",
-}
+
+
+def _exact_object(value: Any, keys: set[str], label: str) -> dict[str, Any]:
+    if type(value) is not dict or set(value) != keys:
+        raise ValueError(f"aggregate {label} schema is not exact")
+    if any(not isinstance(key, str) or len(key) > 128 for key in value):
+        raise ValueError(f"aggregate {label} keys are invalid")
+    return value
+
+
+def _bounded_text(value: Any, label: str, *, maximum: int = 128) -> str:
+    if not isinstance(value, str) or not value or len(value) > maximum:
+        raise ValueError(f"aggregate {label} is invalid")
+    return value
+
+
+def _report_number(
+    value: Any, label: str, *, minimum: float | None = None,
+    maximum: float | None = None,
+) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or minimum is not None and float(value) < minimum
+        or maximum is not None and float(value) > maximum
+    ):
+        raise ValueError(f"aggregate {label} is invalid")
+    return float(value)
+
+
+def _report_integer(
+    value: Any, label: str, *, minimum: int = 0, maximum: int = 10_000_000,
+) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < minimum
+        or value > maximum
+    ):
+        raise ValueError(f"aggregate {label} is invalid")
+    return value
+
+
+def _report_boolean(value: Any, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"aggregate {label} is invalid")
+    return value
+
+
+def _report_interval(
+    value: Any, label: str, *, minimum: float | None = None,
+    maximum: float | None = None,
+) -> tuple[float, float]:
+    if not isinstance(value, list) or len(value) != 2:
+        raise ValueError(f"aggregate {label} is invalid")
+    lower = _report_number(value[0], f"{label} lower", minimum=minimum, maximum=maximum)
+    upper = _report_number(value[1], f"{label} upper", minimum=minimum, maximum=maximum)
+    if lower > upper:
+        raise ValueError(f"aggregate {label} is invalid")
+    return lower, upper
+
+
+def _approximately_equal(first: float, second: float) -> bool:
+    return math.isclose(first, second, rel_tol=1e-9, abs_tol=1e-9)
 
 
 def _validate_aggregate_only_report(
     request: ProtectedEvaluationRequest, report: Mapping[str, Any]
 ) -> None:
-    if not isinstance(report, Mapping) or set(report) != _AGGREGATE_REPORT_KEYS:
-        raise ValueError("external service did not return the aggregate-only report schema")
-
-    def reject_raw(value: Any) -> None:
-        if isinstance(value, Mapping):
-            if any(str(key).lower() in _RAW_REPORT_KEYS for key in value):
-                raise ValueError("external service exposed non-aggregate protected data")
-            for nested in value.values():
-                reject_raw(nested)
-        elif isinstance(value, (list, tuple)):
-            for nested in value:
-                reject_raw(nested)
-
-    reject_raw(report)
-    alpha = report.get("candidate_budget_alpha")
+    root = _exact_object(report, _AGGREGATE_REPORT_KEYS, "report")
+    spec_hash = _bounded_text(root["decision_spec_sha256"], "decision spec hash", maximum=64)
     if (
-        report.get("decision_spec_sha256") != request.decision_spec_sha256
-        or report.get("panel_role") != request.panel_role
-        or report.get("game_count") != request.expected_game_count
-        or not isinstance(alpha, Mapping)
-        or alpha.get("candidate_budget") != 1
-        or alpha.get("familywise_alpha") != request.authorized_alpha
+        len(spec_hash) != 64
+        or any(character not in "0123456789abcdef" for character in spec_hash)
+        or spec_hash != request.decision_spec_sha256
     ):
         raise ValueError("aggregate report does not match the protected request")
+    if root["inference_unit"] != "game" or root["panel_role"] != request.panel_role:
+        raise ValueError("aggregate report does not match the protected request")
+    game_count = _report_integer(root["game_count"], "game count", minimum=2)
+    if game_count != request.expected_game_count:
+        raise ValueError("aggregate report does not match the protected request")
+    exact_delta = _report_number(root["exact_score_delta"], "exact score delta")
+    tie_tolerance = _report_number(root["tie_tolerance"], "tie tolerance", minimum=0)
+    minimum_effect = _report_number(root["minimum_effect"], "minimum effect", minimum=0)
+    effect_floor_met = _report_boolean(root["effect_floor_met"], "effect floor verdict")
+    if effect_floor_met != (exact_delta >= minimum_effect):
+        raise ValueError("aggregate effect floor verdict is inconsistent")
+    wins = _report_integer(root["wins"], "win count", maximum=game_count)
+    losses = _report_integer(root["losses"], "loss count", maximum=game_count)
+    ties = _report_integer(root["ties"], "tie count", maximum=game_count)
+    if wins + losses + ties != game_count:
+        raise ValueError("aggregate game classification counts are inconsistent")
+
+    seed = _exact_object(
+        root["seed_robustness"],
+        {"distinct_seed_count", "aggregate_sign_consistent"},
+        "seed robustness",
+    )
+    _report_integer(seed["distinct_seed_count"], "distinct seed count", minimum=1)
+    _report_boolean(seed["aggregate_sign_consistent"], "seed sign verdict")
+
+    interval = _exact_object(root["interval"], {"level", "lower", "upper"}, "interval")
+    level = _report_number(interval["level"], "interval level", minimum=0, maximum=1)
+    if level <= 0 or level >= 1:
+        raise ValueError("aggregate interval level is invalid")
+    lower = _report_number(interval["lower"], "interval lower")
+    upper = _report_number(interval["upper"], "interval upper")
+    if lower > upper:
+        raise ValueError("aggregate interval is invalid")
+    interval_positive = _report_boolean(root["interval_positive"], "interval verdict")
+    if interval_positive != (lower > 0):
+        raise ValueError("aggregate interval verdict is inconsistent")
+
+    resampling = _exact_object(root["resampling"], {"method", "resamples"}, "resampling")
+    if resampling["method"] != "game_cluster_bootstrap":
+        raise ValueError("aggregate resampling method is invalid")
+    _report_integer(resampling["resamples"], "resample count", minimum=2_000)
+
+    loo = _exact_object(
+        root["leave_one_game_out"], {"evaluated_games", "threshold", "sign_stable"},
+        "leave-one-game-out",
+    )
+    if _report_integer(loo["evaluated_games"], "LOO game count", minimum=2) != game_count:
+        raise ValueError("aggregate LOO game count is inconsistent")
+    _report_number(loo["threshold"], "LOO threshold", minimum=0)
+    _report_boolean(loo["sign_stable"], "LOO verdict")
+
+    concentration = _report_number(
+        root["maximum_single_game_share"], "single-game share", minimum=0, maximum=1
+    )
+    concentration_limit = _report_number(
+        root["maximum_single_game_share_limit"], "single-game share limit",
+        minimum=0, maximum=1,
+    )
+    if concentration_limit <= 0:
+        raise ValueError("aggregate single-game share limit is invalid")
+    concentration_ok = _report_boolean(root["concentration_ok"], "concentration verdict")
+    if concentration_ok != (concentration <= concentration_limit):
+        raise ValueError("aggregate concentration verdict is inconsistent")
+
+    breadth = _exact_object(
+        root["breadth_depth"],
+        {"newly_progressed_games", "games_with_positive_score_delta", "completed_levels_delta"},
+        "breadth/depth",
+    )
+    _report_integer(
+        breadth["newly_progressed_games"], "newly progressed game count", maximum=game_count
+    )
+    positive_games = _report_integer(
+        breadth["games_with_positive_score_delta"], "positive game count", maximum=game_count
+    )
+    if positive_games != wins:
+        raise ValueError("aggregate positive game count is inconsistent")
+    _report_number(breadth["completed_levels_delta"], "completed levels delta")
+
+    reliability = _exact_object(
+        root["reliability"], set(request.reliability_metric_names), "reliability"
+    )
+    reliability_verdicts: list[bool] = []
+    for metric_name in request.reliability_metric_names:
+        metric = _exact_object(
+            reliability[metric_name],
+            {
+                "unit", "control", "candidate", "delta", "delta_interval",
+                "noninferiority_margin", "noninferiority_met",
+            },
+            f"reliability metric {metric_name}",
+        )
+        if metric["unit"] != "events_per_100_opportunities":
+            raise ValueError("aggregate reliability unit is invalid")
+        arms: dict[str, tuple[int, int, float, tuple[float, float]]] = {}
+        for arm_name in ("control", "candidate"):
+            arm = _exact_object(
+                metric[arm_name], {"events", "opportunities", "rate", "interval"},
+                f"reliability {metric_name} {arm_name}",
+            )
+            opportunities = _report_integer(
+                arm["opportunities"], f"{metric_name} {arm_name} opportunities", minimum=1
+            )
+            events = _report_integer(
+                arm["events"], f"{metric_name} {arm_name} events", maximum=opportunities
+            )
+            rate = _report_number(
+                arm["rate"], f"{metric_name} {arm_name} rate", minimum=0, maximum=100
+            )
+            if not _approximately_equal(rate, 100 * events / opportunities):
+                raise ValueError("aggregate reliability rate is inconsistent")
+            arm_interval = _report_interval(
+                arm["interval"], f"{metric_name} {arm_name} interval", minimum=0, maximum=100
+            )
+            arms[arm_name] = events, opportunities, rate, arm_interval
+        delta = _report_number(metric["delta"], f"{metric_name} delta", minimum=-100, maximum=100)
+        if not _approximately_equal(delta, arms["candidate"][2] - arms["control"][2]):
+            raise ValueError("aggregate reliability delta is inconsistent")
+        delta_interval = _report_interval(
+            metric["delta_interval"], f"{metric_name} delta interval", minimum=-100, maximum=100
+        )
+        expected_delta_interval = (
+            arms["candidate"][3][0] - arms["control"][3][1],
+            arms["candidate"][3][1] - arms["control"][3][0],
+        )
+        if not all(
+            _approximately_equal(observed, expected)
+            for observed, expected in zip(delta_interval, expected_delta_interval, strict=True)
+        ):
+            raise ValueError("aggregate reliability delta interval is inconsistent")
+        margin = _report_number(
+            metric["noninferiority_margin"], f"{metric_name} noninferiority margin", minimum=0
+        )
+        metric_met = _report_boolean(
+            metric["noninferiority_met"], f"{metric_name} noninferiority verdict"
+        )
+        if metric_met != (delta_interval[1] <= margin):
+            raise ValueError("aggregate reliability verdict is inconsistent")
+        reliability_verdicts.append(metric_met)
+
+    replication = _exact_object(root["replication"], {"mode", "verified"}, "replication")
+    if replication["mode"] not in {"paired", "blocked"} or replication["verified"] is not True:
+        raise ValueError("aggregate replication evidence is invalid")
+
+    alpha = _exact_object(
+        root["candidate_budget_alpha"],
+        {"candidate_budget", "familywise_alpha", "alpha_spending_policy"},
+        "candidate budget/alpha",
+    )
+    if (
+        _report_integer(alpha["candidate_budget"], "candidate budget", minimum=1) != 1
+        or not _approximately_equal(
+            _report_number(alpha["familywise_alpha"], "familywise alpha", minimum=0),
+            float(request.authorized_alpha),
+        )
+        or alpha["alpha_spending_policy"] != "bonferroni"
+    ):
+        raise ValueError("aggregate report does not match the protected request")
+
+    panel = _exact_object(root["panel_noninferiority"], {"margin", "met"}, "panel gate")
+    panel_margin = _report_number(panel["margin"], "panel margin", minimum=0)
+    panel_met = _report_boolean(panel["met"], "panel verdict")
+    if panel_met != (lower >= -panel_margin):
+        raise ValueError("aggregate panel verdict is inconsistent")
+    decision_value = _bounded_text(root["decision"], "decision", maximum=32)
+    allowed_decisions = (
+        {"pass", "fail"}
+        if request.panel_role == "official_validation"
+        else {"pass_noninferiority", "fail_noninferiority"}
+    )
+    if decision_value not in allowed_decisions:
+        raise ValueError("aggregate decision is invalid")
+    if request.panel_role == "official_validation":
+        expected_pass = (
+            effect_floor_met
+            and interval_positive
+            and loo["sign_stable"]
+            and concentration_ok
+            and all(reliability_verdicts)
+        )
+        expected_decision = "pass" if expected_pass else "fail"
+    else:
+        expected_pass = panel_met and all(reliability_verdicts)
+        expected_decision = (
+            "pass_noninferiority" if expected_pass else "fail_noninferiority"
+        )
+    if decision_value != expected_decision:
+        raise ValueError("aggregate decision verdict is inconsistent")
     try:
-        _canonical_bytes(report)
+        encoded = _canonical_bytes(report)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("aggregate report is not finite canonical JSON") from exc
+    if len(encoded) > 1_000_000:
+        raise ValueError("aggregate report is too large")
 
 
 def _validate_replication_records(
@@ -742,7 +1060,8 @@ def evaluate_blocked_delta(
     receipt = external.evaluate(request, permit, observation, replication)
     if not isinstance(receipt, AggregateDecisionReceipt):
         raise TypeError("external evaluation returned an invalid receipt schema")
-    _validate_aggregate_only_report(request, receipt.report)
+    report = _parse_canonical_json(receipt.canonical_report_json)
+    _validate_aggregate_only_report(request, report)
     return receipt
 
 
@@ -753,13 +1072,15 @@ def validate_aggregate_decision(
     validator: AggregateDecisionValidator | None = None,
 ) -> Mapping[str, Any]:
     """Return an aggregate report only after external completion verification."""
-    _validate_aggregate_only_report(request, receipt.report)
+    if not isinstance(receipt, AggregateDecisionReceipt):
+        raise TypeError("aggregate completion receipt is invalid")
     external = validator or DefaultDenyAggregateDecisionValidator()
     verified = external.verify(request, receipt)
-    if verified != receipt.report:
+    if not isinstance(verified, str) or verified != receipt.canonical_report_json:
         raise ValueError("verified aggregate report does not match the receipt")
-    _validate_aggregate_only_report(request, verified)
-    return verified
+    report = _parse_canonical_json(verified)
+    _validate_aggregate_only_report(request, report)
+    return _deep_freeze(report)
 
 
 @dataclass(frozen=True)

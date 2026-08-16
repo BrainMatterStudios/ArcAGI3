@@ -5,10 +5,14 @@ import hmac
 import importlib.util
 import inspect
 import json
-import secrets
+import os
+import socket
+import struct
+import subprocess
 import threading
+import tempfile
+import weakref
 from dataclasses import asdict, replace
-from multiprocessing.connection import Client, Listener
 from pathlib import Path
 import sys
 
@@ -146,287 +150,246 @@ def _paired_records(pairs: tuple[GamePair, ...]):
     )
 
 
-def _external_rpc(address, operation, *values):
-    with Client(address) as connection:
-        connection.send((operation, values))
-        succeeded, result = connection.recv()
-    if not succeeded:
-        raise result
-    return result
+_RPC_LIMIT = 262_144
+
+
+def _wire(value):
+    if hasattr(value, "__dataclass_fields__"):
+        return asdict(value)
+    return value
+
+
+def _receive_exact(connection: socket.socket, size: int) -> bytes:
+    chunks = []
+    remaining = size
+    while remaining:
+        chunk = connection.recv(remaining)
+        if not chunk:
+            raise RuntimeError("external test authority closed the connection")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _raw_rpc(endpoint: str, message: bytes):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(5)
+        connection.connect(endpoint)
+        connection.sendall(struct.pack("!I", len(message)))
+        if len(message) <= _RPC_LIMIT:
+            connection.sendall(message)
+        size = struct.unpack("!I", _receive_exact(connection, 4))[0]
+        if size > 1_000_000:
+            raise RuntimeError("external test authority response is oversized")
+        return json.loads(_receive_exact(connection, size).decode("utf-8"))
+
+
+def _external_rpc(endpoint: str, auth: str, operation: str, payload: dict):
+    request = {
+        "version": 1, "auth": auth, "operation": operation, "payload": payload,
+    }
+    response = _raw_rpc(endpoint, _canonical(request))
+    if (
+        type(response) is not dict
+        or type(response.get("ok")) is not bool
+        or response.get("ok") is True and set(response) != {"ok", "result"}
+        or response.get("ok") is False and set(response) != {"ok", "error", "type"}
+    ):
+        raise ValueError("external test authority returned an invalid response")
+    if not response.get("ok"):
+        error_type = RuntimeError if response.get("type") == "RuntimeError" else ValueError
+        raise error_type(response.get("error", "external test authority rejected request"))
+    return response["result"]
 
 
 class _FakeServiceClient:
-    __slots__ = ("service_reference",)
+    __slots__ = ("_endpoint", "_auth")
 
-    def __init__(self, service_reference: str):
-        self.service_reference = service_reference
+    def __init__(self, endpoint: str, auth: str):
+        self._endpoint = endpoint
+        self._auth = auth
 
     def evaluate(self, request, permit, observation, replication):
-        return _external_rpc(
-            self.service_reference, "evaluate", request, permit, observation, replication
+        result = _external_rpc(
+            self._endpoint, self._auth, "evaluate",
+            {
+                "request": _wire(request), "permit": _wire(permit),
+                "observation": _wire(observation), "replication": _wire(replication),
+            },
         )
+        return decision.AggregateDecisionReceipt(**result)
 
 
 class _FakeValidatorClient:
-    __slots__ = ("service_reference",)
+    __slots__ = ("_endpoint", "_auth")
 
-    def __init__(self, service_reference: str):
-        self.service_reference = service_reference
+    def __init__(self, endpoint: str, auth: str):
+        self._endpoint = endpoint
+        self._auth = auth
 
     def verify(self, request, receipt):
-        return _external_rpc(self.service_reference, "verify", request, receipt)
+        return _external_rpc(
+            self._endpoint, self._auth, "verify",
+            {"request": _wire(request), "receipt": _wire(receipt)},
+        )
 
 
-class _FakeExternalAuthority:
-    """Test-only stand-in for a remote durable CAS and secret-bearing service."""
+def _terminate_fixture(process, temporary_directory):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2)
+    temporary_directory.cleanup()
+
+
+class _ExternalAuthorityFixture:
+    """Controller for a child-owned test authority; it retains no keys or rows."""
 
     def __init__(self):
-        self._key = secrets.token_bytes(32)
-        self._lock = threading.RLock()
-        self._root = hashlib.sha256(b"external-genesis" + self._key).hexdigest()
-        self._events = []
-        self._panels = {}
-        self._registrations = set()
-        self._permits = {}
-        self._observations = {}
-        self._replications = {}
-        self._randomizations = {}
-        self._completions = {}
-        self._listener = Listener(("127.0.0.1", 0))
-        self._reference = self._listener.address
-        self._server_thread = threading.Thread(target=self._serve, daemon=True)
-        self._server_thread.start()
+        temporary_directory = tempfile.TemporaryDirectory(prefix="qwen38-authority-")
+        endpoint = str(Path(temporary_directory.name) / "authority.sock")
+        helper = Path(__file__).with_name("_protected_authority_server.py")
+        process = subprocess.Popen(
+            [sys.executable, str(helper), endpoint],
+            cwd=Path(__file__).parent.parent,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        assert process.stdout is not None
+        startup_line = process.stdout.readline()
+        if not startup_line:
+            assert process.stderr is not None
+            error = process.stderr.read()
+            _terminate_fixture(process, temporary_directory)
+            raise RuntimeError(f"external test authority failed to start: {error}")
+        startup = json.loads(startup_line)
+        self._endpoint = startup["endpoint"]
+        self._admin_auth = startup["admin_auth"]
+        self.child_pid = startup["pid"]
+        credentials = self._admin("credentials", {})
+        self._evaluation_auth = credentials["evaluation_auth"]
+        self._validator_auth = credentials["validator_auth"]
+        self._process = process
+        self._finalizer = weakref.finalize(
+            self, _terminate_fixture, process, temporary_directory
+        )
 
-    def _serve(self):
-        while True:
-            with self._listener.accept() as connection:
-                try:
-                    operation, values = connection.recv()
-                    if operation == "evaluate":
-                        result = self.evaluate(*values)
-                    elif operation == "verify":
-                        result = self.verify_completion(*values)
-                    else:
-                        raise ValueError("unknown external test operation")
-                    connection.send((True, result))
-                except BaseException as exc:
-                    connection.send((False, exc))
+    def _admin(self, operation: str, payload: dict):
+        return _external_rpc(
+            self._endpoint, self._admin_auth, operation, payload
+        )
 
     def client(self):
-        return _FakeServiceClient(self._reference)
+        return _FakeServiceClient(self._endpoint, self._evaluation_auth)
 
     def validator(self):
-        return _FakeValidatorClient(self._reference)
-
-    def _tag(self, body) -> str:
-        return hmac.new(self._key, _canonical(body), hashlib.sha256).hexdigest()
-
-    def _append(self, action: str, **details) -> str:
-        body = {
-            "sequence": len(self._events), "previous_root": self._root,
-            "action": action, **details,
-        }
-        self._root = self._tag(body)
-        self._events.append(body | {"root": self._root})
-        return self._root
+        return _FakeValidatorClient(self._endpoint, self._validator_auth)
 
     def register_panel(self, role: str, identities: tuple[str, ...]):
-        handle = panels.SealedManifestHandle(
-            "panel_" + secrets.token_urlsafe(18), self._tag((role, identities))
+        result = self._admin(
+            "register_panel", {"role": role, "count": len(identities)}
         )
-        self._panels[(handle.opaque_panel_id, handle.keyed_commitment, role)] = tuple(
-            identities
+        return panels.SealedManifestHandle(
+            result["opaque_panel_id"], result["keyed_commitment"]
         )
-        return handle
 
     def preregister(
         self, handle, *, role: str, candidate_id: str, control_id: str,
         spec_payload: dict, expected_count: int | None = None,
     ):
-        spec = decision.validate_protected_decision_spec(spec_payload, panel_role=role)
-        panel_key = (handle.opaque_panel_id, handle.keyed_commitment, role)
-        identities = self._panels.get(panel_key)
-        count = len(identities or ()) if expected_count is None else expected_count
-        if (
-            identities is None
-            or count != len(identities)
-            or (role == "official_validation" and count != 18)
-            or (role == "arc_interactive" and count < panels.MINIMUM_USEFUL_FOLD_SIZE)
-            or not candidate_id or not control_id
-        ):
-            raise ValueError("protected panel registration is invalid")
-        canonical_payload = spec.to_canonical_payload()
-        request = decision.ProtectedEvaluationRequest(
-            panel_reference=handle.opaque_panel_id,
-            panel_commitment=handle.keyed_commitment,
-            panel_role=role,
-            expected_game_count=count,
-            candidate_id=candidate_id,
-            control_id=control_id,
-            attempt=1,
-            decision_spec_sha256=decision.canonical_spec_sha256(canonical_payload),
-            authorized_alpha=spec.familywise_alpha,
+        result = self._admin(
+            "preregister",
+            {
+                "handle": _wire(handle), "role": role, "candidate_id": candidate_id,
+                "control_id": control_id, "spec_payload": spec_payload,
+                "expected_count": expected_count,
+            },
         )
-        reference = "permit_" + secrets.token_urlsafe(18)
-        body = {
-            "reference": reference, "request": asdict(request), "spec": canonical_payload,
-        }
-        tag = self._tag(body)
-        with self._lock:
-            if panel_key in self._registrations:
-                raise ValueError("protected candidate budget is exhausted")
-            self._registrations.add(panel_key)
-            self._append("authorize_evaluation", permit_reference=reference)
-            self._permits[reference] = {"body": body, "tag": tag, "state": "authorized"}
-        return request, decision.EvaluationPermit(reference, tag)
+        request_payload = result["request"]
+        request_payload["reliability_metric_names"] = tuple(
+            request_payload["reliability_metric_names"]
+        )
+        return (
+            decision.ProtectedEvaluationRequest(**request_payload),
+            decision.EvaluationPermit(**result["permit"]),
+        )
 
     def seal_observations(self, request, pairs):
-        reference = "observation_" + secrets.token_urlsafe(18)
-        payload = tuple(_pair_payload(pair) for pair in pairs)
-        body = {"reference": reference, "request": asdict(request), "payload": payload}
-        tag = self._tag(body)
-        self._observations[reference] = (body, tag)
-        return decision.ObservationReceipt(reference, tag)
+        recipes = []
+        for pair in pairs:
+            payload = _pair_payload(pair)
+            payload.pop("game_id")
+            payload.pop("seed")
+            recipes.append(payload)
+        result = self._admin(
+            "seal_observations",
+            {
+                "request": _wire(request), "recipes": recipes,
+                "substitute_identity": any(pair.game_id == "unrelated-game" for pair in pairs),
+            },
+        )
+        return decision.ObservationReceipt(**result)
 
     def issue_randomization(self, schedule: str, arms: tuple[str, ...]):
-        reference = "randomization_" + secrets.token_urlsafe(18)
-        body = (reference, schedule, arms)
-        tag = self._tag(body)
-        self._randomizations[reference] = (body, tag)
-        return decision.RandomizationReceipt(reference, tag)
+        result = self._admin(
+            "issue_randomization", {"schedule": schedule, "arms": list(arms)}
+        )
+        return decision.RandomizationReceipt(**result)
 
     def _verify_randomization(self, receipt, schedule, arms):
-        body = (receipt.opaque_reference, schedule, arms)
-        stored = self._randomizations.get(receipt.opaque_reference)
-        return stored == (body, self._tag(body)) and hmac.compare_digest(
-            receipt.authorization_tag, self._tag(body)
+        return self._admin(
+            "verify_randomization",
+            {"receipt": _wire(receipt), "schedule": schedule, "arms": list(arms)},
         )
 
     def issue_replication(
         self, request, observation, records, *, randomization_receipts=None
     ):
-        spec = DecisionSpec.from_canonical_payload(
-            self._permits[next(
-                key for key, value in self._permits.items()
-                if value["body"]["request"] == asdict(request)
-            )]["body"]["spec"]
+        del records, randomization_receipts
+        result = self._admin(
+            "issue_replication",
+            {"request": _wire(request), "observation": _wire(observation)},
         )
-        mode, observations = decision._validate_replication_records(
-            records,
-            required_mode=spec.replication_requirement,
-            allowed_block_orders=spec.allowed_block_orders,
-            verify_attestation=_valid_attestation,
-            randomization_receipts=randomization_receipts,
-            verify_randomization=self._verify_randomization,
-        )
-        reference = "replication_" + secrets.token_urlsafe(18)
-        body = {
-            "reference": reference, "request": asdict(request),
-            "observation_reference": observation.opaque_reference,
-            "mode": mode, "observations": observations,
-            "evidence": hashlib.sha256(_canonical([asdict(item) for item in records])).hexdigest(),
-        }
-        tag = self._tag(body)
-        self._replications[reference] = (body, tag)
-        return decision.ReplicationReceipt(reference, tag)
+        return decision.ReplicationReceipt(**result)
 
     def unrelated_panel_event(self):
-        with self._lock:
-            self._append("unrelated_panel_event", reference=secrets.token_urlsafe(8))
-
-    def _reject(self):
-        raise ValueError("protected evaluation rejected")
-
-    def evaluate(self, request, permit, observation, replication):
-        with self._lock:
-            stored_permit = self._permits.get(permit.opaque_reference)
-            if (
-                stored_permit is None
-                or stored_permit["state"] != "authorized"
-                or stored_permit["body"]["request"] != asdict(request)
-                or not hmac.compare_digest(stored_permit["tag"], permit.authorization_tag)
-            ):
-                self._reject()
-            stored_permit["state"] = "consumed"
-            self._append("consume_evaluation", permit_reference=permit.opaque_reference)
-
-        stored_observation = self._observations.get(observation.opaque_reference)
-        stored_replication = self._replications.get(replication.opaque_reference)
-        if stored_observation is None or stored_replication is None:
-            self._reject()
-        observation_body, observation_tag = stored_observation
-        replication_body, replication_tag = stored_replication
-        if (
-            observation_body["request"] != asdict(request)
-            or not hmac.compare_digest(observation_tag, observation.authorization_tag)
-            or replication_body["request"] != asdict(request)
-            or replication_body["observation_reference"] != observation.opaque_reference
-            or not hmac.compare_digest(replication_tag, replication.authorization_tag)
-        ):
-            self._reject()
-        panel_ids = self._panels.get((
-            request.panel_reference, request.panel_commitment, request.panel_role
-        ))
-        payload = observation_body["payload"]
-        observed_ids = tuple(sorted(item["game_id"] for item in payload))
-        if (
-            panel_ids is None
-            or len(payload) != request.expected_game_count
-            or observed_ids != tuple(sorted(panel_ids))
-            or (request.panel_role == "official_validation" and len(payload) != 18)
-        ):
-            self._reject()
-        spec = DecisionSpec.from_canonical_payload(stored_permit["body"]["spec"])
-        if (
-            decision.canonical_spec_sha256(stored_permit["body"]["spec"])
-            != request.decision_spec_sha256
-            or spec.interval_level + 1e-15 < 1 - request.authorized_alpha
-        ):
-            self._reject()
-        pairs = decision._pairs_from_payload(payload)
-        if replication_body["observations"] != tuple(
-            sorted((pair.game_id, pair.seed) for pair in pairs)
-        ):
-            self._reject()
-        report = decision._evaluate_open_pairs(
-            pairs, decision_spec=spec, panel_role=request.panel_role,
-            replication_mode=replication_body["mode"],
-        )
-        report_digest = hashlib.sha256(_canonical(report)).hexdigest()
-        completion = "completion_" + secrets.token_urlsafe(18)
-        body = {
-            "reference": completion, "permit_reference": permit.opaque_reference,
-            "request": asdict(request), "report_digest": report_digest,
-        }
-        tag = self._tag(body)
-        with self._lock:
-            self._append(
-                "evaluation_complete", permit_reference=permit.opaque_reference,
-                report_digest=report_digest, panel_reference=request.panel_reference,
-                panel_role=request.panel_role,
-                expected_game_count=request.expected_game_count,
-                candidate_id=request.candidate_id, control_id=request.control_id,
-                attempt=request.attempt,
-                spec_sha256=request.decision_spec_sha256,
-            )
-            stored_permit["state"] = "completed"
-            self._completions[completion] = (body, tag)
-        return decision.AggregateDecisionReceipt(completion, tag, report)
+        return self._admin("unrelated_event", {})
 
     def verify_completion(self, request, receipt):
-        stored = self._completions.get(receipt.opaque_completion_reference)
-        body = {
-            "reference": receipt.opaque_completion_reference,
-            "permit_reference": stored[0]["permit_reference"] if stored else "",
-            "request": asdict(request),
-            "report_digest": hashlib.sha256(_canonical(receipt.report)).hexdigest(),
-        }
-        if (
-            stored != (body, self._tag(body))
-            or not hmac.compare_digest(receipt.authorization_tag, self._tag(body))
-        ):
-            self._reject()
-        return receipt.report
+        return self.validator().verify(request, receipt)
+
+    def set_fault(self, permit, fault: str):
+        return self._admin(
+            "set_fault", {"permit_reference": permit.opaque_reference, "fault": fault}
+        )
+
+    def status(self, permit):
+        return self._admin(
+            "status", {"permit_reference": permit.opaque_reference}
+        )
+
+    def raw_rpc(self, request: dict):
+        response = _raw_rpc(self._endpoint, _canonical(request))
+        return {"error": response.get("error")} if not response.get("ok") else response
+
+    def raw_bytes(self, body: bytes):
+        response = _raw_rpc(self._endpoint, body)
+        return {"error": response.get("error")} if not response.get("ok") else response
+
+    def close(self):
+        if self._finalizer.alive:
+            try:
+                self._admin("shutdown", {})
+                self._process.wait(timeout=2)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
+            self._finalizer()
 
 
 def _official_pairs(count=18):
@@ -437,7 +400,7 @@ def _official_pairs(count=18):
 def _workflow(pairs=None, *, role="official_validation", spec=None):
     pairs = tuple(pairs or _official_pairs())
     spec = spec or _spec(candidate_budget=1)
-    authority = _FakeExternalAuthority()
+    authority = _ExternalAuthorityFixture()
     handle = authority.register_panel(role, tuple(pair.game_id for pair in pairs))
     request, permit = authority.preregister(
         handle, role=role, candidate_id="candidate-a", control_id="control-a",
@@ -487,6 +450,28 @@ def test_decision_spec_is_frozen_complete() -> None:
         _spec(resamples=2000, interval_level=0.999)
     with pytest.raises(Exception):
         spec.minimum_effect = 0.0
+
+
+def test_decision_spec_rejects_duplicate_allowed_block_orders_before_preregistration() -> None:
+    with pytest.raises(ValueError, match="block orders"):
+        _spec(allowed_block_orders=("ABBA", "ABBA"))
+
+    authority = _ExternalAuthorityFixture()
+    handle = authority.register_panel(
+        "official_validation", tuple(f"withheld-{index}" for index in range(18))
+    )
+    valid = _spec(candidate_budget=1).to_canonical_payload()
+    duplicated = valid | {"allowed_block_orders": ["ABBA", "ABBA"]}
+    with pytest.raises(ValueError):
+        authority.preregister(
+            handle, role="official_validation", candidate_id="candidate-invalid",
+            control_id="control", spec_payload=duplicated,
+        )
+    request, _ = authority.preregister(
+        handle, role="official_validation", candidate_id="candidate-valid",
+        control_id="control", spec_payload=valid,
+    )
+    assert request.candidate_id == "candidate-valid"
 
 
 def test_missing_reliability_gate_and_threshold_regating_are_refused() -> None:
@@ -585,19 +570,67 @@ def test_evaluator_inputs_are_opaque_and_service_client_has_no_secret_reachabili
          "provenance_key", "rows", "scores"}
     )
     client = workflow["client"]
-    assert {item for item in dir(client) if not item.startswith("_")} == {
-        "evaluate", "service_reference"
-    }
+    assert {item for item in dir(client) if not item.startswith("_")} == {"evaluate"}
     with pytest.raises(TypeError):
         vars(client)
     assert client.evaluate.__self__ is client
     assert client.evaluate.__closure__ is None
     assert "_FAKE_SERVERS" not in client.evaluate.__func__.__globals__
     assert not any(
-        isinstance(value, _FakeExternalAuthority)
+        isinstance(value, _ExternalAuthorityFixture)
         for value in client.evaluate.__func__.__globals__.values()
     )
-    assert "protected-" not in repr(client.service_reference)
+    assert "protected-" not in repr(client)
+
+
+def test_test_authority_is_a_non_pickle_subprocess_boundary() -> None:
+    source = Path(__file__).read_text(encoding="utf-8")
+    assert "multiprocessing" + ".connection" not in source
+    workflow = _workflow()
+    authority = workflow["authority"]
+    assert authority.child_pid != os.getpid()
+    assert all(
+        getattr(thread, "_target", None) is not authority
+        and getattr(getattr(thread, "_target", None), "__self__", None)
+        is not authority
+        for thread in threading.enumerate()
+    )
+    helper_source = Path(__file__).with_name("_protected_authority_server.py").read_text(
+        encoding="utf-8"
+    )
+    assert "pickle" not in helper_source
+    assert "multiprocessing" not in helper_source
+    assert "_protected_authority_server" not in sys.modules
+    assert {"_key", "_rows", "_state", "_server"}.isdisjoint(vars(authority))
+    process_arguments = json.dumps(authority._process.args)
+    assert authority._admin_auth not in process_arguments
+    assert authority._evaluation_auth not in process_arguments
+    assert authority._validator_auth not in process_arguments
+
+
+def test_test_authority_rejects_unauthenticated_malformed_and_oversized_json() -> None:
+    workflow = _workflow()
+    authority = workflow["authority"]
+    assert authority.raw_rpc({"version": 1, "operation": "status", "payload": {}})[
+        "error"
+    ] == "authentication failed"
+    assert authority.raw_bytes(b"not-json")["error"] == "invalid request"
+    assert authority.raw_bytes(b"{" + b"x" * 300_000)["error"] == "request too large"
+    assert authority.raw_rpc({
+        "version": 1, "auth": "wrong", "operation": "status", "payload": {},
+    })["error"] == "authentication failed"
+    assert authority.raw_rpc({
+        "version": 1, "auth": authority._admin_auth, "operation": "status",
+        "payload": {}, "extra": "smuggled",
+    })["error"] == "invalid request"
+    assert authority.raw_rpc({
+        "version": 1, "auth": authority._evaluation_auth, "operation": "status",
+        "payload": {"permit_reference": "none"},
+    })["error"] == "operation not authorized"
+    assert authority.raw_rpc({
+        "version": 1, "auth": authority._admin_auth, "operation": "status",
+        "payload": {"permit_reference": "none", "__reduce__": ["os.system", "false"]},
+    })["error"] == "invalid status payload"
 
 
 def test_evaluation_is_one_use_completed_and_downstream_verified() -> None:
@@ -609,9 +642,162 @@ def test_evaluation_is_one_use_completed_and_downstream_verified() -> None:
     assert report["exact_score_delta"] == 1.0
     with pytest.raises(ValueError, match="rejected"):
         _run(workflow)
-    tampered = replace(receipt, report=receipt.report | {"decision": "pass-tampered"})
+    tampered_report = json.loads(receipt.canonical_report_json)
+    tampered_report["decision"] = "pass-tampered"
+    tampered = replace(
+        receipt,
+        canonical_report_json=json.dumps(
+            tampered_report, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=True, allow_nan=False,
+        ),
+    )
     with pytest.raises(ValueError, match="rejected"):
         _validated_report(workflow, tampered)
+
+
+def test_aggregate_report_schema_rejects_nested_smuggling_and_malformed_fixed_fields() -> None:
+    workflow = _workflow()
+    receipt = _run(workflow)
+    report = json.loads(receipt.canonical_report_json)
+    malicious = (
+        report | {"wins": True},
+        report | {"interval": report["interval"] | {"lower": float("nan")}},
+        report | {"seed_robustness": report["seed_robustness"] | {
+            "diagnostic": [1, 2, 3],
+        }},
+        report | {"reliability": report["reliability"] | {
+            "innocuous_metric": report["reliability"]["malformed"],
+        }},
+        report | {"breadth_depth": report["breadth_depth"] | {
+            "note": "x" * 10_000,
+        }},
+        report | {"candidate_budget_alpha": report["candidate_budget_alpha"] | {
+            "candidate_budget": 1.0,
+        }},
+        report | {"wins": report["wins"] + 1},
+        report | {"interval": report["interval"] | {"upper": [1.0, 2.0]}},
+        report | {"decision": "game-secret-seed-424242-score-123"},
+        report | {"decision": "fail"},
+        report | {"reliability": {
+            "malformed": report["reliability"]["malformed"] | {
+                "delta_interval": [0.0, 1.0, 2.0],
+            },
+        }},
+    )
+    for candidate in malicious:
+        with pytest.raises(ValueError):
+            decision._validate_aggregate_only_report(workflow["request"], candidate)
+    assert workflow["request"].reliability_metric_names == ("malformed",)
+    with pytest.raises(ValueError, match="reliability"):
+        decision._validate_aggregate_only_report(
+            replace(workflow["request"], reliability_metric_names=("other",)), report
+        )
+
+
+def test_aggregate_receipt_is_canonical_deeply_immutable_and_validation_is_one_use() -> None:
+    workflow = _workflow()
+    receipt = _run(workflow)
+    assert isinstance(receipt.canonical_report_json, str)
+    assert receipt.canonical_report_json == json.dumps(
+        json.loads(receipt.canonical_report_json),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+    report = _validated_report(workflow, receipt)
+    with pytest.raises(TypeError):
+        report["decision"] = "tampered"
+    with pytest.raises(TypeError):
+        report["interval"]["lower"] = -999
+    with pytest.raises((AttributeError, TypeError)):
+        report["reliability"]["malformed"]["delta_interval"].append(9)
+    with pytest.raises(ValueError, match="rejected"):
+        _validated_report(workflow, receipt)
+
+
+def test_concurrent_duplicate_completion_verification_has_exactly_one_winner() -> None:
+    workflow = _workflow()
+    receipt = _run(workflow)
+    barrier = threading.Barrier(3)
+    reports = []
+    errors = []
+
+    def verify() -> None:
+        barrier.wait()
+        try:
+            reports.append(_validated_report(workflow, receipt))
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    threads = [threading.Thread(target=verify) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    barrier.wait()
+    for thread in threads:
+        thread.join()
+    assert len(reports) == 1
+    assert errors == ["protected evaluation rejected"]
+
+
+def test_receipt_substitution_copy_replay_and_noncanonical_json_fail_closed() -> None:
+    workflow = _workflow()
+    receipt = _run(workflow)
+    report = json.loads(receipt.canonical_report_json)
+    report["decision"] = "fail"
+    substituted = replace(
+        receipt,
+        canonical_report_json=json.dumps(
+            report, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+            allow_nan=False,
+        ),
+    )
+    with pytest.raises(ValueError, match="rejected"):
+        _validated_report(workflow, substituted)
+
+    copied = replace(receipt)
+    assert _validated_report(workflow, copied)["decision"] == "pass"
+    with pytest.raises(ValueError, match="rejected"):
+        _validated_report(workflow, receipt)
+
+    with pytest.raises(ValueError, match="canonical"):
+        decision.AggregateDecisionReceipt("completion", "tag", '{ "decision":"fail" }')
+    with pytest.raises(ValueError, match="invalid"):
+        decision.AggregateDecisionReceipt("completion", "tag", '{"value":NaN}')
+
+
+def test_completion_failure_burns_attempt_without_creating_verifiable_receipt() -> None:
+    workflow = _workflow()
+    workflow["authority"].set_fault(workflow["permit"], "completion")
+    with pytest.raises(RuntimeError, match="completion failure"):
+        _run(workflow)
+    status = workflow["authority"].status(workflow["permit"])
+    assert status["permit_state"] == "consumed"
+    assert status["completion_count"] == 0
+    assert status["last_event"]["action"] == "consume_evaluation"
+    with pytest.raises(ValueError, match="rejected"):
+        _run(workflow)
+
+
+def test_external_verification_precedes_report_schema_parsing() -> None:
+    workflow = _workflow()
+    receipt = decision.AggregateDecisionReceipt(
+        "completion-untrusted", "tag-untrusted", '{"decision":"fail"}'
+    )
+    calls = []
+
+    class AuthoritativeVerifier:
+        __slots__ = ()
+
+        def verify(self, request, supplied):
+            calls.append((request, supplied))
+            return supplied.canonical_report_json
+
+    with pytest.raises(ValueError, match="aggregate"):
+        decision.validate_aggregate_decision(
+            workflow["request"], receipt, validator=AuthoritativeVerifier()
+        )
+    assert calls == [(workflow["request"], receipt)]
 
 
 def test_unrelated_panel_events_do_not_stale_an_opaque_permit() -> None:
@@ -642,7 +828,7 @@ def test_concurrent_duplicate_consumption_has_exactly_one_winner() -> None:
         thread.join()
     assert len(receipts) == 1
     assert errors == ["protected evaluation rejected"]
-    assert len(workflow["authority"]._completions) == 1
+    assert workflow["authority"].status(workflow["permit"])["completion_count"] == 1
 
 
 @pytest.mark.parametrize(
@@ -667,7 +853,7 @@ def test_permit_is_bound_to_every_request_dimension(change) -> None:
 
 @pytest.mark.parametrize("count", [2, 17, 19])
 def test_official_preregistration_requires_exactly_eighteen_sealed_identities(count) -> None:
-    authority = _FakeExternalAuthority()
+    authority = _ExternalAuthorityFixture()
     identities = tuple(f"official-{index}" for index in range(count))
     handle = authority.register_panel("official_validation", identities)
     with pytest.raises(ValueError, match="panel registration"):
@@ -693,7 +879,7 @@ def test_official_evaluation_rejects_identity_substitution_at_the_same_count() -
 
 
 def test_panel_handle_and_role_cannot_be_substituted_at_preregistration() -> None:
-    authority = _FakeExternalAuthority()
+    authority = _ExternalAuthorityFixture()
     official = _official_pairs()
     official_handle = authority.register_panel(
         "official_validation", tuple(pair.game_id for pair in official)
@@ -722,7 +908,7 @@ def test_arc_interactive_uses_its_exact_frozen_fold_and_count() -> None:
     receipt = _run(workflow)
     assert _validated_report(workflow, receipt)["panel_role"] == "arc_interactive"
 
-    authority = _FakeExternalAuthority()
+    authority = _ExternalAuthorityFixture()
     handle = authority.register_panel("arc_interactive", tuple(pair.game_id for pair in pairs))
     with pytest.raises(ValueError, match="panel registration"):
         authority.preregister(
@@ -742,7 +928,7 @@ def test_arc_interactive_uses_its_exact_frozen_fold_and_count() -> None:
 
 
 def test_one_integrated_finalist_is_enforced_per_sealed_panel() -> None:
-    authority = _FakeExternalAuthority()
+    authority = _ExternalAuthorityFixture()
     pairs = _official_pairs()
     handle = authority.register_panel(
         "official_validation", tuple(pair.game_id for pair in pairs)
@@ -760,7 +946,7 @@ def test_one_integrated_finalist_is_enforced_per_sealed_panel() -> None:
 
 
 def test_external_authority_snapshots_the_canonical_spec_payload() -> None:
-    authority = _FakeExternalAuthority()
+    authority = _ExternalAuthorityFixture()
     pairs = _official_pairs()
     handle = authority.register_panel(
         "official_validation", tuple(pair.game_id for pair in pairs)
@@ -778,15 +964,17 @@ def test_external_authority_snapshots_the_canonical_spec_payload() -> None:
         request, permit, observation, replication, service=authority.client()
     )
     assert request.decision_spec_sha256 == original_hash
-    assert authority.verify_completion(request, receipt) == receipt.report
+    assert authority.verify_completion(request, receipt) == receipt.canonical_report_json
 
 
 def test_completion_event_binds_report_and_all_decision_dimensions() -> None:
     workflow = _workflow()
     receipt = _run(workflow)
-    event = workflow["authority"]._events[-1]
+    event = workflow["authority"].status(workflow["permit"])["last_event"]
     assert event["action"] == "evaluation_complete"
-    assert event["report_digest"] == hashlib.sha256(_canonical(receipt.report)).hexdigest()
+    assert event["report_digest"] == hashlib.sha256(
+        receipt.canonical_report_json.encode("ascii")
+    ).hexdigest()
     assert event["panel_reference"] == workflow["request"].panel_reference
     assert event["panel_role"] == workflow["request"].panel_role
     assert event["expected_game_count"] == workflow["request"].expected_game_count
@@ -807,7 +995,7 @@ def test_completion_cannot_be_substituted_onto_an_unrelated_request() -> None:
 
 
 def test_canonical_preregistration_rejects_protected_multi_candidate_budget() -> None:
-    authority = _FakeExternalAuthority()
+    authority = _ExternalAuthorityFixture()
     pairs = _official_pairs()
     handle = authority.register_panel("official_validation", tuple(p.game_id for p in pairs))
     with pytest.raises(ValueError, match="candidate budget.*one"):
@@ -824,23 +1012,18 @@ def test_open_failure_still_consumes_without_completion() -> None:
         _run(workflow, observation=corrupted)
     with pytest.raises(ValueError, match="rejected"):
         _run(workflow)
-    assert not workflow["authority"]._completions
+    assert workflow["authority"].status(workflow["permit"])["completion_count"] == 0
 
 
-def test_compute_failure_still_consumes_without_completion(monkeypatch) -> None:
+def test_compute_failure_still_consumes_without_completion() -> None:
     workflow = _workflow()
-
-    def fail_compute(*args, **kwargs):
-        raise RuntimeError("synthetic computation failure")
-
-    monkeypatch.setattr(decision, "_evaluate_open_pairs", fail_compute)
+    workflow["authority"].set_fault(workflow["permit"], "compute")
     with pytest.raises(RuntimeError, match="synthetic computation failure"):
         _run(workflow)
-    assert workflow["authority"]._permits[
-        workflow["permit"].opaque_reference
-    ]["state"] == "consumed"
-    assert workflow["authority"]._events[-1]["action"] == "consume_evaluation"
-    assert not workflow["authority"]._completions
+    status = workflow["authority"].status(workflow["permit"])
+    assert status["permit_state"] == "consumed"
+    assert status["last_event"]["action"] == "consume_evaluation"
+    assert status["completion_count"] == 0
     with pytest.raises(ValueError, match="rejected"):
         _run(workflow)
 
@@ -873,10 +1056,10 @@ def test_public_boundary_rejects_a_service_that_returns_raw_rows() -> None:
         def evaluate(self, request, permit, observation, replication):
             return decision.AggregateDecisionReceipt(
                 "completion-malicious", "tag-malicious",
-                {"rows": [{"game_id": "secret", "candidate_score": 123.0}]},
+                '{"rows":[{"candidate_score":123.0,"game_id":"secret"}]}',
             )
 
-    with pytest.raises(ValueError, match="aggregate-only"):
+    with pytest.raises(ValueError, match="aggregate"):
         _run(workflow, service=MaliciousService())
 
 
@@ -955,7 +1138,7 @@ def test_blocked_replication_requires_distinct_restarts_endpoints_and_realized_o
 
 
 def test_randomized_block_order_requires_independent_attestation() -> None:
-    authority = _FakeExternalAuthority()
+    authority = _ExternalAuthorityFixture()
     arms = ("candidate", "control", "candidate", "control")
     records = tuple(
         _attested_record(
@@ -1140,7 +1323,7 @@ def test_production_surface_has_only_opaque_external_service_contracts() -> None
 
     request = decision.ProtectedEvaluationRequest(
         "panel", "commitment", "official_validation", 18, "candidate", "control",
-        1, "a" * 64, 0.05,
+        1, "a" * 64, 0.05, ("malformed",),
     )
     permit = decision.EvaluationPermit("permit", "tag")
     observation = decision.ObservationReceipt("observation", "tag")
@@ -1148,9 +1331,9 @@ def test_production_surface_has_only_opaque_external_service_contracts() -> None
     with pytest.raises(decision.ProtectedEvaluationUnavailable):
         evaluate_blocked_delta(request, permit, observation, replication)
     receipt = decision.AggregateDecisionReceipt(
-        "completion", "tag", {"decision": "fail"}
+        "completion", "tag", '{"decision":"fail"}'
     )
-    with pytest.raises(ValueError, match="aggregate-only"):
+    with pytest.raises(decision.ProtectedEvaluationUnavailable):
         decision.validate_aggregate_decision(request, receipt)
 
 
@@ -1165,6 +1348,7 @@ def test_opaque_request_and_receipts_are_slots_only_and_contain_no_secret_fields
         attempt=1,
         decision_spec_sha256="a" * 64,
         authorized_alpha=0.05,
+        reliability_metric_names=("malformed",),
     )
     values = (
         request,
@@ -1172,7 +1356,7 @@ def test_opaque_request_and_receipts_are_slots_only_and_contain_no_secret_fields
         decision.ObservationReceipt("observation_random", "tag_random"),
         decision.ReplicationReceipt("replication_random", "tag_random"),
         decision.AggregateDecisionReceipt(
-            "completion_random", "tag_random", {"decision": "fail"}
+            "completion_random", "tag_random", '{"decision":"fail"}'
         ),
     )
     forbidden = {"rows", "scores", "backend", "capability", "key", "issuer"}
@@ -1181,7 +1365,7 @@ def test_opaque_request_and_receipts_are_slots_only_and_contain_no_secret_fields
             vars(value)
         assert forbidden.isdisjoint({name.lstrip("_") for name in dir(value)})
     assert set(decision.AggregateDecisionReceipt.__dataclass_fields__) == {
-        "opaque_completion_reference", "authorization_tag", "report",
+        "completion_reference", "authorization_tag", "canonical_report_json",
     }
 
 
