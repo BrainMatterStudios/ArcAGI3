@@ -500,12 +500,13 @@ def test_identity_code_hashes_bind_content_not_paths(
         path.write_text(f"{name}-one\n", encoding="utf-8")
         files[name] = path
     monkeypatch.setattr(run_wave, "identity_code_paths", lambda runner: files)
+    monkeypatch.setattr(run_wave, "verified_source_roots", lambda: {})
 
     original = run_wave.identity_code_hashes(files["runner"])
     files["request_builder"].write_text("request-builder-two\n", encoding="utf-8")
     changed = run_wave.identity_code_hashes(files["runner"])
 
-    assert set(original) == set(files)
+    assert set(original) == set(files) | {"verified_source_graph"}
     assert all(len(value) == 64 for value in original.values())
     assert original["request_builder"] != changed["request_builder"]
     assert all("/" not in value for value in original.values())
@@ -760,6 +761,22 @@ def test_request_evidence_rejects_unsafe_or_unexpected_effective_url(url: str) -
         driver._pc_sanitize_request_sample(url, {}, {}, {})
 
 
+def test_request_recorder_rejects_unsafe_url_before_wrapped_http_call() -> None:
+    driver = load_pc_driver_module()
+    called = {"http": False}
+    module = SimpleNamespace(requests=SimpleNamespace(post=lambda *a, **k: called.__setitem__("http", True)))
+    driver._pc_install_request_recorder(module, {"sample": None})
+    with pytest.raises(ValueError):
+        module.requests.post("https://user:secret@example.test/v1/chat/completions")
+    assert called["http"] is False
+
+
+def test_cli_endpoint_validation_accepts_canonical_alias() -> None:
+    expected = run_wave.endpoint_fingerprint("https://example.test/v1")
+    assert run_wave.validate_cli_endpoint("HTTPS://EXAMPLE.TEST:443/v1//", expected) == (
+        "HTTPS://EXAMPLE.TEST:443/v1//")
+
+
 def test_serving_probe_rejects_unsafe_effective_url_before_network(
     monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -874,6 +891,27 @@ def test_verified_execution_bytes_are_used_despite_mutate_and_restore(
     source.write_text("VALUE = 'verified'\n", encoding="utf-8")
 
     assert module.VALUE == "verified"
+
+
+def test_transitive_import_uses_verified_snapshot_after_live_mutate_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source"
+    package = source / "pkg"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("from .helper import VALUE\n", encoding="utf-8")
+    helper = package / "helper.py"
+    helper.write_text("VALUE = 'verified'\n", encoding="utf-8")
+    captured = run_wave.capture_verified_source_graph({"project": source})
+    snapshot = tmp_path / "snapshot"
+    run_wave.materialize_verified_source_graph(snapshot, captured)
+    helper.write_text("VALUE = 'mutated'\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(snapshot / "project"))
+    sys.modules.pop("pkg", None); sys.modules.pop("pkg.helper", None)
+    import pkg
+    helper.write_text("VALUE = 'verified'\n", encoding="utf-8")
+    assert pkg.VALUE == "verified"
+    assert Path(pkg.__file__).is_relative_to(snapshot)
 
 
 def test_runner_rejects_endpoint_drift_before_creating_output_or_installing_env(

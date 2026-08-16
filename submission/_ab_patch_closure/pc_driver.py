@@ -457,6 +457,7 @@ def _pc_install_request_recorder(tool_agent_module, sink):
     state = {"sink": sink}
 
     def post(url, *args, **kwargs):
+        _pc_sanitized_endpoint(url, "/v1/chat/completions")
         response = original(url, *args, **kwargs)
         current_sink = state["sink"]
         if current_sink.get("sample") is None:

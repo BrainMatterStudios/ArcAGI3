@@ -134,6 +134,14 @@ def endpoint_fingerprint(url: str) -> dict[str, str]:
     return canonical_endpoint_fingerprint(url)
 
 
+def validate_cli_endpoint(url: str, expected: dict[str, str]) -> str:
+    if endpoint_fingerprint(url) != expected:
+        raise ValueError("--base-url does not match immutable manifest endpoint")
+    if expected.get("path") != "/v1":
+        raise ValueError("--base-url canonical path must be /v1")
+    return url
+
+
 def _official_games() -> tuple[str, ...]:
     if str(AB) not in sys.path:
         sys.path.insert(0, str(AB))
@@ -348,15 +356,75 @@ def identity_code_paths(runner: Path) -> dict[str, Path]:
 
 
 def identity_code_hashes(runner: Path) -> dict[str, str]:
-    return {
+    hashes = {
         name: _sha256_content(path)
         for name, path in identity_code_paths(runner).items()
     }
+    graph = capture_verified_source_graph(verified_source_roots())
+    hashes["verified_source_graph"] = verified_source_graph_sha256(graph)
+    return hashes
+
+
+def verified_source_roots() -> dict[str, Path]:
+    toolkit = resolve_checkout_path(REPO, _git_common_dir(REPO), Path("reference/arc-agi-toolkit"))
+    return {
+        "ab": AB, "rig": RIG,
+        "inference": TAAF_ROOT / "src/ARC3-Inference",
+        "taaf": TAAF_ROOT / "src/tufa-arc-agi-framework/src",
+        "toolkit": toolkit,
+    }
+
+
+def verified_source_graph_sha256(captured: dict[str, bytes]) -> str:
+    rows = [(name, hashlib.sha256(content).hexdigest()) for name, content in sorted(captured.items())]
+    return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
 
 
 def verified_execution_inputs(paths: dict[str, Path]) -> dict[str, bytes]:
     """Snapshot verified regular-file bytes once for subsequent execution/loading."""
     return {name: _regular_bytes(path) for name, path in paths.items()}
+
+
+def capture_verified_source_graph(roots: dict[str, Path]) -> dict[str, bytes]:
+    captured = {}
+    for label, root in roots.items():
+        root = Path(root)
+        if root.is_symlink() or not root.is_dir():
+            raise ValueError(f"invalid source root: {root}")
+        for directory, dirnames, filenames in os.walk(root, followlinks=False):
+            base = Path(directory)
+            for name in list(dirnames):
+                child = base / name
+                if child.is_symlink():
+                    raise ValueError(f"source graph has symlink directory: {child}")
+                if name in {".git", "__pycache__", ".pytest_cache"}:
+                    dirnames.remove(name)
+            for name in filenames:
+                if name.endswith(".py"):
+                    path = base / name
+                    key = f"{label}/{path.relative_to(root).as_posix()}"
+                    captured[key] = _regular_bytes(path)
+    return captured
+
+
+def materialize_verified_source_graph(root: Path, captured: dict[str, bytes]) -> None:
+    for relative, content in captured.items():
+        target = Path(root) / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
+
+def verify_imported_snapshot_origins(snapshot_root: Path, names: tuple[str, ...]) -> None:
+    root = snapshot_root.resolve(strict=True)
+    for name in names:
+        module = sys.modules.get(name)
+        origin = getattr(module, "__file__", None) if module is not None else None
+        if not origin:
+            raise RuntimeError(f"verified module was not imported: {name}")
+        try:
+            Path(origin).resolve(strict=False).relative_to(root)
+        except ValueError as exc:
+            raise RuntimeError(f"module loaded outside verified snapshot: {name}") from exc
 
 
 def module_from_verified_bytes(name: str, path: Path, source: bytes):
@@ -510,17 +578,13 @@ def _install_env(
         os.environ.update(ARM_ENV["base"])
 
 
-def _install_paths() -> None:
-    for p in (AB, RIG):
-        if str(p) not in sys.path:
-            sys.path.insert(0, str(p))
-    toolkit = resolve_checkout_path(
-        REPO, _git_common_dir(REPO), Path("reference/arc-agi-toolkit"))
-    sys.path.insert(0, str(toolkit))  # arc_agi with OperationMode.COMPETITION
-    for p in (TAAF_ROOT / "src/ARC3-Inference",
-              TAAF_ROOT / "src/tufa-arc-agi-framework/src"):
-        assert p.is_dir(), f"missing bundle path {p}"
-        sys.path.insert(0, str(p))
+def _install_paths(snapshot_root: Path) -> None:
+    live = {str(path) for path in verified_source_roots().values()}
+    sys.path[:] = [entry for entry in sys.path if entry not in live]
+    for label in ("ab", "rig", "toolkit", "inference", "taaf"):
+        path = snapshot_root / label
+        assert path.is_dir(), f"missing verified snapshot path {path}"
+        sys.path.insert(0, str(path))
 
 
 # --- preflight --------------------------------------------------------------
@@ -572,17 +636,18 @@ def _preflight(base_url: str, token: str, deadline_s: float) -> None:
 # --- arm setup (dry_run_shipped machinery, remote brain) --------------------
 
 
-def _setup_arm(arm: str, workdir: Path, execution_inputs: dict[str, bytes]) -> dict:
+def _setup_arm(arm: str, workdir: Path, execution_inputs: dict[str, bytes], snapshot_root: Path) -> dict:
+    bound_ab, bound_rig = snapshot_root / "ab", snapshot_root / "rig"
     module_from_verified_bytes(
-        "patch_closure_config", AB / "patch_closure_config.py",
+        "patch_closure_config", bound_ab / "patch_closure_config.py",
         execution_inputs["patch_closure_config"])
     module_from_verified_bytes(
-        "shipped_screen_config", AB / "shipped_screen_config.py",
+        "shipped_screen_config", bound_ab / "shipped_screen_config.py",
         execution_inputs["shipped_screen_config"])
     bld = module_from_verified_bytes(
-        "build_patch_closure", AB / "build_patch_closure.py", execution_inputs["source"])
+        "build_patch_closure", bound_ab / "build_patch_closure.py", execution_inputs["source"])
     bld._patches_bytes = lambda: execution_inputs["duck_patches"]
-    dry = module_from_verified_bytes("dry_run", AB / "dry_run.py", execution_inputs["dry_run"])
+    dry = module_from_verified_bytes("dry_run", bound_ab / "dry_run.py", execution_inputs["dry_run"])
     load_duck_patches_like_the_kernel = dry.load_duck_patches_like_the_kernel
 
     if arm == "shipped":
@@ -618,11 +683,11 @@ def _setup_arm(arm: str, workdir: Path, execution_inputs: dict[str, bytes]) -> d
     print("[wave] sandbox liveness: OK", flush=True)
 
     behav_probe = module_from_verified_bytes(
-        "behav_probe", RIG / "behav_probe.py", execution_inputs["behav_probe"])
+        "behav_probe", bound_rig / "behav_probe.py", execution_inputs["behav_probe"])
     assert behav_probe.install(), "behavioural probe failed to install"
 
     drv = module_from_verified_bytes(
-        "pc_driver", AB / "pc_driver.py", execution_inputs["driver"])
+        "pc_driver", bound_ab / "pc_driver.py", execution_inputs["driver"])
     bld.BASE_NB = resolve_checkout_path(
         REPO, _git_common_dir(REPO), Path("submission/_duck_base/duck-base.ipynb"))
     source_hash, patch_hash = bld._source_hashes()
@@ -649,7 +714,7 @@ def _setup_arm(arm: str, workdir: Path, execution_inputs: dict[str, bytes]) -> d
         # The notebook seam: the builder's EXACT prelude rebinds the two
         # driver helpers that would otherwise hard-assert a patch layer.
         shipped = module_from_verified_bytes(
-            "build_shipped_screen", AB / "build_shipped_screen.py",
+            "build_shipped_screen", bound_ab / "build_shipped_screen.py",
             execution_inputs["build_shipped_screen"])
         SHIPPED_PRELUDE = shipped.SHIPPED_PRELUDE
         exec(compile(SHIPPED_PRELUDE, "<shipped-prelude>", "exec"), drv.__dict__)  # noqa: S102
@@ -734,20 +799,24 @@ def main(argv: list[str] | None = None) -> int:
         actual_endpoint = endpoint_fingerprint(base_url)
     except ValueError as exc:
         parser.error(str(exc))
-    if actual_endpoint != provenance["endpoint_fingerprint"]:
-        parser.error("--base-url does not match immutable manifest endpoint")
-    if not base_url.endswith("/v1"):
-        parser.error(f"--base-url must end in /v1, got {args.base_url!r}")
+    try:
+        validate_cli_endpoint(base_url, provenance["endpoint_fingerprint"])
+    except ValueError as exc:
+        parser.error(str(exc))
     identity_paths = identity_code_paths(Path(__file__).resolve())
     execution_inputs = verified_execution_inputs(identity_paths)
+    source_graph = capture_verified_source_graph(verified_source_roots())
     bound_code_hashes = {
         name: hashlib.sha256(content).hexdigest()
         for name, content in execution_inputs.items()
     }
+    bound_code_hashes["verified_source_graph"] = verified_source_graph_sha256(source_graph)
 
     ts = time.strftime("%Y%m%d-%H%M%S")
     out_dir = result_dir(args.out, args.arm, ts)
     out_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_root = out_dir / ".verified_source_snapshot"
+    materialize_verified_source_graph(snapshot_root, source_graph)
 
     module_from_verified_bytes(
         "patch_closure_config", AB / "patch_closure_config.py",
@@ -769,7 +838,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
     _install_env(args.arm, base_url, token, out_dir, overrides)
-    _install_paths()
+    _install_paths(snapshot_root)
     environment_root = Path(os.environ["ARC_ENVIRONMENTS_DIR"])
     revision = toolkit_revision()
     provenance["actual_hashes"] = {
@@ -801,7 +870,13 @@ def main(argv: list[str] | None = None) -> int:
     if not args.skip_preflight and not args.host_check:
         _preflight(base_url, token, args.preflight_timeout)
 
-    state = _setup_arm(args.arm, out_dir, execution_inputs)
+    state = _setup_arm(args.arm, out_dir, execution_inputs, snapshot_root)
+    verify_imported_snapshot_origins(snapshot_root, (
+        "patch_closure_config", "shipped_screen_config", "build_patch_closure",
+        "dry_run", "behav_probe", "pc_driver", "inference.agent.tool_agent",
+        "inference.agent.python_tool_sandbox", "inference.framework.solver",
+        "taaf.benchmark", "taaf.competition_arcade", "taaf.game_api", "arc_agi",
+    ))
     if args.host_check:
         print("[wave] local host check: exact harness and scored artifacts OK", flush=True)
         return 0

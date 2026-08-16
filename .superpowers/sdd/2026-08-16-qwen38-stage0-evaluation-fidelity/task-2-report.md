@@ -152,3 +152,25 @@ context_overflow_trim_retry
 The fresh prescribed three-file run reported `114 passed, 8 failed`; the eight
 failures are the unchanged banked-wave `ZeroDivisionError` cases described
 above.
+
+## Fix round 3 — pre-network rejection and recursive source snapshot
+
+- The request recorder now validates/canonicalizes the effective URL before it
+  invokes the wrapped HTTP function. Unsafe authority, userinfo, query,
+  fragment, or request paths cannot reach the network. CLI validation now uses
+  the same canonical fingerprint/path authority and accepts equivalent `/v1`
+  spellings consistently.
+- The runner now captures every `.py` file under five bounded roots (AB, RIG,
+  ARC3-Inference, TAAF, and toolkit), rejecting symlinks and excluding VCS/cache/
+  non-code noise. The canonical recursive graph digest is manifest identity.
+  Captured bytes are materialized under the arm output, live project roots are
+  removed from `sys.path`, and only snapshot roots are installed for transitive
+  imports and pickle global resolution. Core setup modules retain snapshot
+  `__file__` origins, and the runner verifies all direct module origins before
+  proceeding.
+- RED/GREEN regressions prove unsafe recorder URLs never call HTTP, canonical
+  CLI aliases have one outcome, and a transitive helper imported while the live
+  file is mutated still executes verified snapshot bytes and reports a snapshot
+  origin.
+
+Fresh focused verification: `113 passed in 1.20s`.
