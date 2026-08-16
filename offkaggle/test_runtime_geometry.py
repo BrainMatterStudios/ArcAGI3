@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
@@ -316,6 +316,7 @@ def test_historical_trace_keeps_unattested_components_unknown() -> None:
         "value_s": 3_600.5,
         "status": "observed",
         "provenance": "b1 result.json GameRun",
+        "semantic": "game.end_to_end",
     }
     unknown_components = (
         report.harness.slot_launch,
@@ -339,10 +340,19 @@ def test_historical_trace_keeps_unattested_components_unknown() -> None:
 
 
 def test_known_zero_is_observed_not_unknown() -> None:
-    component = TelemetryComponent(0, "observed", "server duration field")
+    component = build_runtime_telemetry(
+        client_request_start=Timestamp(
+            0,
+            "client-clock",
+            "client",
+            "client_request_start",
+            "request timestamp",
+        )
+    ).client.request_start
 
     assert component.value_s == 0
     assert component.status == "observed"
+    assert component.semantic == "client.request_start"
 
 
 def test_same_clock_timestamps_can_derive_a_duration() -> None:
@@ -364,12 +374,10 @@ def test_same_clock_timestamps_can_derive_a_duration() -> None:
         provenance="request/response timestamps",
     )
 
-    assert component == TelemetryComponent(
-        2.5,
-        "derived_same_clock",
-        "request/response timestamps",
-        "client.round_trip",
-    )
+    assert component.value_s == 2.5
+    assert component.status == "derived_same_clock"
+    assert component.provenance == "request/response timestamps"
+    assert component.semantic == "client.round_trip"
 
 
 def test_different_clock_timestamps_cannot_be_subtracted() -> None:
@@ -445,12 +453,13 @@ def test_runtime_builder_separates_harness_delay_from_endpoint_queue() -> None:
         ),
     )
 
-    assert report.harness.slot_delay == TelemetryComponent(
-        3,
-        "derived_same_clock",
-        "harness wait-start to slot-launch timestamps",
-        "harness.slot_delay",
+    assert report.harness.slot_delay.value_s == 3
+    assert report.harness.slot_delay.status == "derived_same_clock"
+    assert (
+        report.harness.slot_delay.provenance
+        == "harness wait-start to slot-launch timestamps"
     )
+    assert report.harness.slot_delay.semantic == "harness.slot_delay"
     assert report.endpoint.queue.status == "unknown_missing_timestamp"
     assert report.endpoint.queue.value_s is None
 
@@ -591,6 +600,90 @@ def test_runtime_report_rejects_wrong_nested_container_type() -> None:
             endpoint=empty.client,  # type: ignore[arg-type]
             game=empty.game,
         )
+
+
+@pytest.mark.parametrize(
+    "component_path",
+    ["derived", "observed", "unknown"],
+)
+def test_dataclass_replace_cannot_forge_component_semantic(
+    component_path: str,
+) -> None:
+    report = build_runtime_telemetry(
+        client_request_start=Timestamp(
+            1, "client-clock", "client", "client_request_start", "request"
+        ),
+        client_response=Timestamp(
+            4, "client-clock", "client", "client_response", "response"
+        ),
+    )
+    components = {
+        "derived": report.client.round_trip,
+        "observed": report.client.response,
+        "unknown": report.endpoint.generation,
+    }
+
+    with pytest.raises((TypeError, ValueError)):
+        replace(components[component_path], semantic="endpoint.queue")
+
+
+def test_direct_constructor_cannot_forge_derived_endpoint_queue() -> None:
+    empty = build_runtime_telemetry()
+
+    with pytest.raises((TypeError, ValueError)):
+        forged = TelemetryComponent(
+            3,
+            "derived_same_clock",
+            "caller-forged client duration",
+            "endpoint.queue",
+        )
+        EndpointTelemetry(
+            queue=forged,
+            model_service=empty.endpoint.model_service,
+            generation=empty.endpoint.generation,
+        )
+
+    concrete_queue_type = type(empty.endpoint.queue)
+    with pytest.raises(TypeError, match="validated builders"):
+        concrete_queue_type(
+            3,
+            "derived_same_clock",
+            "direct exact-type forgery",
+        )
+
+
+def test_subclass_cannot_suppress_endpoint_validation_at_report_boundary() -> None:
+    class BypassEndpointTelemetry(EndpointTelemetry):
+        def __post_init__(self) -> None:
+            pass
+
+    report = build_runtime_telemetry(
+        client_request_start=Timestamp(
+            1, "client-clock", "client", "client_request_start", "request"
+        ),
+        client_response=Timestamp(
+            4, "client-clock", "client", "client_response", "response"
+        ),
+    )
+    bypass = BypassEndpointTelemetry(
+        queue=report.client.round_trip,
+        model_service=report.endpoint.model_service,
+        generation=report.endpoint.generation,
+    )
+
+    with pytest.raises(TypeError, match="endpoint"):
+        RuntimeTelemetryReport(
+            harness=report.harness,
+            client=report.client,
+            endpoint=bypass,
+            game=report.game,
+        )
+
+
+def test_component_serialization_preserves_semantic_identity() -> None:
+    component = build_runtime_telemetry().endpoint.queue
+
+    assert component.as_dict()["semantic"] == "endpoint.queue"
 
 
 @pytest.mark.parametrize(
