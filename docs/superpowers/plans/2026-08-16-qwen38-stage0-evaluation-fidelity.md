@@ -133,34 +133,34 @@
 - Each effective session artifact directory contains and re-reads a unique run
   nonce.
 
-- [ ] **Step 1: Write RED tests for missing effective identity**
+- [x] **Step 1: Write RED tests for missing effective identity**
 
   Assert literal effective module constants, actual request seed/payload,
   encoded image dimensions/token accounting, serving/runtime flags, code and
   environment digests, scorecard-cleanup mode, and post-construction paths.
 
-- [ ] **Step 2: Implement the smallest live-called identity helpers and verify GREEN**
+- [x] **Step 2: Implement the smallest live-called identity helpers and verify GREEN**
 
   Values come from effective module/runtime objects and one sanitized request
   sample, not merely `os.environ` or intended CLI arguments. Never serialize
   bearer tokens or endpoint secrets.
 
-- [ ] **Step 3: Write RED tests for the exact r3 path-replacement failure**
+- [x] **Step 3: Write RED tests for the exact r3 path-replacement failure**
 
   Simulate an outer solver with the intended path and an inner wave/played
   solver with `None`, outside, symlinked, or shared paths. Require failure.
 
-- [ ] **Step 4: Record post-construction/post-run roots, session paths, and nonce; verify GREEN**
+- [x] **Step 4: Record post-construction/post-run roots, session paths, and nonce; verify GREEN**
 
-- [ ] **Step 5: Write RED tests for manifest/result identity drift**
+- [x] **Step 5: Write RED tests for manifest/result identity drift**
 
   Mutate effective sampling, parser/template, environment bytes, toolkit
   revision, model/quantization, timeout/retry, context/output settings, or code
   digest after command construction; validation must fail.
 
-- [ ] **Step 6: Wire immutable manifest expectations to results and verify GREEN**
+- [x] **Step 6: Wire immutable manifest expectations to results and verify GREEN**
 
-- [ ] **Step 7: Run focused tests and commit Task 2**
+- [x] **Step 7: Run focused tests and commit Task 2**
 
   ```bash
   /Users/ahmed/Documents/ArcAGI3/.venv/bin/python -m pytest -q --import-mode=importlib \
