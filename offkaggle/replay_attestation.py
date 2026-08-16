@@ -7,6 +7,7 @@ either is decoded; fresh scores come only from a closed toolkit scorecard.
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -17,6 +18,7 @@ import os
 from pathlib import Path
 import secrets
 import stat
+import tempfile
 from typing import Any, Callable, Iterable, Mapping
 
 
@@ -74,6 +76,14 @@ class ReplayOutcome:
     action_count: int
     score: float
     scorecard_provenance: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class ReplayValidation:
+    violations: tuple[str, ...]
+    result_payload: Mapping[str, Any] | None
+    result_sha256: str | None
+    sidecar_sha256: str | None
 
 
 _IDENTITY_FIELDS = ("experimental_arm", "clone_id", "source_id")
@@ -293,12 +303,21 @@ def run_fresh_replay(
         closed = client.close_scorecard(card_id)
         if closed is None:
             raise RuntimeError("fresh replay scorecard did not close")
-        return outcome_reader(
+        outcome = outcome_reader(
             closed, clone_id=replay_clone_id, declared_clone_id=clone_id,
             source_id=source_id,
             environment_seed=environment_seed,
             replayed_utc=replayed_utc,
         )
+        if not isinstance(outcome, ReplayOutcome):
+            raise TypeError("fresh replay outcome reader returned an invalid type")
+        if outcome.action_count != len(canonical):
+            raise ValueError("fresh scorecard action count differs from canonical action count")
+        if len(outcome.actions_per_level) != outcome.levels_total:
+            raise ValueError("fresh scorecard APL length differs from levels_total")
+        if sum(outcome.actions_per_level) != outcome.action_count:
+            raise ValueError("fresh scorecard APL sum differs from canonical action count")
+        return outcome
     finally:
         # stop is safe even if start raised after partially allocating resources.
         if started or server is not None:
@@ -332,8 +351,8 @@ def scorecard_outcome(
     """Derive the replay outcome from a closed scorecard's redacted projection."""
     payload = _plain(closed)
     environments = payload.get("environments")
-    if not isinstance(environments, list):
-        raise ValueError("closed scorecard environments must be a list")
+    if not isinstance(environments, list) or len(environments) != 1:
+        raise ValueError("closed scorecard must contain exactly one environment")
     matches = [item for item in environments
                if isinstance(item, Mapping) and item.get("id") == clone_id]
     if len(matches) != 1:
@@ -452,6 +471,90 @@ def _source_environment_path(environments_dir: Path, source_id: str) -> Path:
     return Path(environments_dir) / base / version / f"{base}.py"
 
 
+def _exact_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _require_outcome_parity(
+    outcome: ReplayOutcome, row: Mapping[str, Any], game_run: Mapping[str, Any],
+) -> None:
+    """Require fresh scorecard facts to equal both stored authorities exactly."""
+    comparisons = (
+        ("stored result score", _normalized_score(row.get("score")),
+         _normalized_score(outcome.score)),
+        ("stored result levels_completed", row.get("levels_completed"),
+         outcome.levels_completed),
+        ("stored result levels_total", row.get("levels_total"), outcome.levels_total),
+        ("stored result actions_per_level", row.get("actions_per_level"),
+         list(outcome.actions_per_level)),
+        ("stored result action_count", row.get("action_count"), outcome.action_count),
+        ("benchmark final_score", _normalized_score(game_run.get("final_score")),
+         _normalized_score(outcome.score)),
+        ("benchmark levels_completed", game_run.get("levels_completed"),
+         outcome.levels_completed),
+        ("benchmark number_of_levels", game_run.get("number_of_levels"),
+         outcome.levels_total),
+        ("benchmark actions_per_level", game_run.get("actions_per_level"),
+         list(outcome.actions_per_level)),
+    )
+    for label, observed, expected in comparisons:
+        if observed != expected:
+            raise ValueError(f"{label} does not match fresh scorecard")
+    if row.get("actions_total") != outcome.action_count:
+        raise ValueError("stored result actions_total does not match fresh scorecard")
+    canonical_count = len(canonical_action_history(game_run))
+    if canonical_count != outcome.action_count:
+        raise ValueError("benchmark history action count does not match fresh scorecard")
+    if sum(game_run.get("actions_per_level") or ()) != canonical_count:
+        raise ValueError("benchmark actions_per_level does not match history action count")
+    for label, value in (
+        ("stored result levels_completed", row.get("levels_completed")),
+        ("stored result levels_total", row.get("levels_total")),
+        ("stored result action_count", row.get("action_count")),
+        ("stored result actions_total", row.get("actions_total")),
+        ("benchmark levels_completed", game_run.get("levels_completed")),
+        ("benchmark number_of_levels", game_run.get("number_of_levels")),
+    ):
+        if not _exact_int(value):
+            raise ValueError(f"{label} is not a nonnegative integer")
+
+
+def _post_replay_drift(
+    *, files: Mapping[str, BoundFile], arcengine_root: Path,
+    initial_arcengine_sha256: str,
+) -> list[str]:
+    changed: list[str] = []
+    for label, before in files.items():
+        try:
+            after = bound_file(before.path)
+        except (OSError, ValueError):
+            changed.append(label)
+            continue
+        if after.sha256 != before.sha256:
+            changed.append(label)
+    try:
+        if code_tree_sha256(arcengine_root) != initial_arcengine_sha256:
+            changed.append("arcengine")
+    except (OSError, ValueError):
+        changed.append("arcengine")
+    return changed
+
+
+@contextmanager
+def _captured_environment(
+    source_id: str, source_file: BoundFile, metadata_file: BoundFile,
+) -> Iterable[Path]:
+    """Materialize only the exact captured source environment for execution."""
+    base, version = source_id.split("-", 1)
+    with tempfile.TemporaryDirectory(prefix="arcagi3-replay-environment-") as raw_root:
+        root = Path(raw_root)
+        target = root / base / version
+        target.mkdir(parents=True)
+        (target / f"{base}.py").write_bytes(source_file.content)
+        (target / "metadata.json").write_bytes(metadata_file.content)
+        yield root
+
+
 def attest_replay(
     *, result_path: Path, benchmark_path: Path, block_id: str, run_id: str,
     experimental_arm: str, clone_id: str, source_id: str, environment_seed: int,
@@ -467,9 +570,11 @@ def attest_replay(
     result_file = bound_file(result_path)
     benchmark_file = bound_file(benchmark_path)
     source_file = bound_file(source_path)
+    metadata_file = bound_file(source_path.parent / "metadata.json")
     scorecard_file = bound_file(toolkit_scorecard_path)
     replay_file = bound_file(replay_code_path)
     attestor_file = bound_file(Path(__file__))
+    initial_arcengine_digest = code_tree_sha256(arcengine_root)
     result = _decode_object(result_file.content, "result")
     game_run = select_benchmark_game_run(benchmark_file.content, clone_id)
     for name, expected in (
@@ -493,11 +598,26 @@ def attest_replay(
     timestamp = replayed_utc or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     if _parse_utc(timestamp) is None:
         raise ValueError("replayed_utc is not a valid UTC timestamp")
-    outcome = replay_runner(
-        game_run, clone_id=clone_id, source_id=source_id,
-        environment_seed=environment_seed, environments_dir=Path(environments_dir),
-        replayed_utc=timestamp,
+    with _captured_environment(source_id, source_file, metadata_file) as replay_environment:
+        outcome = replay_runner(
+            game_run, clone_id=clone_id, source_id=source_id,
+            environment_seed=environment_seed, environments_dir=replay_environment,
+            replayed_utc=timestamp,
+        )
+    _require_outcome_parity(outcome, matching_rows[0], game_run)
+    drift = _post_replay_drift(
+        files={
+            "result": result_file, "benchmark": benchmark_file,
+            "source environment": source_file, "source metadata": metadata_file,
+            "toolkit scorecard": scorecard_file, "replay code": replay_file,
+            "attestor code": attestor_file,
+        },
+        arcengine_root=arcengine_root,
+        initial_arcengine_sha256=initial_arcengine_digest,
     )
+    if drift:
+        raise ValueError(
+            "bound inputs changed during fresh replay: " + ", ".join(drift))
     facts = ReplayFacts(
         schema_version=REPLAY_SCHEMA_VERSION,
         block_id=block_id, run_id=run_id, experimental_arm=experimental_arm,
@@ -510,7 +630,7 @@ def attest_replay(
         toolkit_revision=toolkit_revision,
         toolkit_scorecard_sha256=scorecard_file.sha256,
         arcengine_version=arcengine_version,
-        arcengine_code_sha256=code_tree_sha256(arcengine_root),
+        arcengine_code_sha256=initial_arcengine_digest,
         replay_code_sha256=replay_file.sha256,
         attestor_code_sha256=attestor_file.sha256,
         environment_seed=environment_seed,
@@ -543,17 +663,45 @@ def revalidate_replay_sidecar(
     *, replay_path: Path, result_path: Path, benchmark_path: Path, arm_root: Path,
     block_id: str, run_id: str, experimental_arm: str,
     clone_map: Iterable[tuple[str, str]], environments_dir: Path,
+    environment_seed: int,
     environment_manifest_sha256: str, toolkit_revision: str,
     toolkit_scorecard_path: Path, replay_code_path: Path,
     arcengine_version: str, arcengine_root: Path,
     now_utc: datetime | None = None,
+    replay_runner: Callable[..., ReplayOutcome] = run_fresh_replay,
 ) -> list[str]:
-    """Recompute every file/code binding in a replay sidecar, fail closed."""
+    return list(revalidate_replay_sidecar_bound(
+        replay_path=replay_path, result_path=result_path,
+        benchmark_path=benchmark_path, arm_root=arm_root,
+        block_id=block_id, run_id=run_id, experimental_arm=experimental_arm,
+        clone_map=clone_map, environments_dir=environments_dir,
+        environment_seed=environment_seed,
+        environment_manifest_sha256=environment_manifest_sha256,
+        toolkit_revision=toolkit_revision,
+        toolkit_scorecard_path=toolkit_scorecard_path,
+        replay_code_path=replay_code_path, arcengine_version=arcengine_version,
+        arcengine_root=arcengine_root, now_utc=now_utc,
+        replay_runner=replay_runner,
+    ).violations)
+
+
+def revalidate_replay_sidecar_bound(
+    *, replay_path: Path, result_path: Path, benchmark_path: Path, arm_root: Path,
+    block_id: str, run_id: str, experimental_arm: str,
+    clone_map: Iterable[tuple[str, str]], environments_dir: Path,
+    environment_seed: int,
+    environment_manifest_sha256: str, toolkit_revision: str,
+    toolkit_scorecard_path: Path, replay_code_path: Path,
+    arcengine_version: str, arcengine_root: Path,
+    now_utc: datetime | None = None,
+    replay_runner: Callable[..., ReplayOutcome] = run_fresh_replay,
+) -> ReplayValidation:
+    """Rerun every claimed replay and return its same-read bound result snapshot."""
     violations: list[str] = []
     if not _under(Path(replay_path), Path(arm_root)):
-        return ["replay sidecar escapes declared arm root"]
+        return ReplayValidation(("replay sidecar escapes declared arm root",), None, None, None)
     if not _under(Path(result_path), Path(arm_root)):
-        return ["replay result escapes declared arm root"]
+        return ReplayValidation(("replay result escapes declared arm root",), None, None, None)
     try:
         sidecar_file = bound_file(replay_path)
         result_file = bound_file(result_path)
@@ -565,12 +713,17 @@ def revalidate_replay_sidecar(
         sidecar = _decode_object(sidecar_file.content, "replay sidecar")
         result = _decode_object(result_file.content, "result")
     except (OSError, ValueError) as exc:
-        return [f"replay binding read failed: {type(exc).__name__}: {exc}"]
+        return ReplayValidation(
+            (f"replay binding read failed: {type(exc).__name__}: {exc}",),
+            None, None, None,
+        )
     if set(sidecar) != {"schema_version", "facts"} or sidecar.get("schema_version") != 1:
-        return ["replay sidecar schema is not exact"]
+        return ReplayValidation(("replay sidecar schema is not exact",), None, None,
+                                sidecar_file.sha256)
     raw_facts = sidecar.get("facts")
     if not isinstance(raw_facts, list):
-        return ["replay sidecar facts must be a list"]
+        return ReplayValidation(("replay sidecar facts must be a list",), None, None,
+                                sidecar_file.sha256)
     observed: list[ReplayFacts] = []
     for index, raw in enumerate(raw_facts):
         try:
@@ -621,8 +774,36 @@ def revalidate_replay_sidecar(
         try:
             run = select_benchmark_game_run(benchmark_file.content, clone_id)
             source_file = bound_file(_source_environment_path(environments_dir, source_id))
+            metadata_file = bound_file(source_file.path.parent / "metadata.json")
         except (OSError, ValueError) as exc:
             violations.append(f"{prefix}: authoritative replay input invalid: {exc}")
+            continue
+        for label, expected_digest, observed_digest in (
+            ("result_sha256", result_file.sha256, facts.result_sha256),
+            ("benchmark_sha256", benchmark_file.sha256, facts.benchmark_sha256),
+            ("action_history_sha256", canonical_action_sha256(run),
+             facts.action_history_sha256),
+            ("source_environment_sha256", source_file.sha256,
+             facts.source_environment_sha256),
+        ):
+            if observed_digest != expected_digest:
+                violations.append(
+                    f"{prefix}: {label} mismatch: expected {expected_digest!r}, "
+                    f"got {observed_digest!r}")
+        try:
+            with _captured_environment(
+                source_id, source_file, metadata_file,
+            ) as replay_environment:
+                fresh = replay_runner(
+                    run, clone_id=clone_id, source_id=source_id,
+                    environment_seed=environment_seed,
+                    environments_dir=replay_environment,
+                    replayed_utc=facts.replayed_utc,
+                )
+            if len(matching_rows) == 1:
+                _require_outcome_parity(fresh, matching_rows[0], run)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            violations.append(f"{prefix}: fresh replay failed: {exc}")
             continue
         expected = replace(
             facts,
@@ -632,6 +813,7 @@ def revalidate_replay_sidecar(
             experimental_arm=experimental_arm,
             clone_id=clone_id,
             source_id=source_id,
+            environment_seed=environment_seed,
             result_sha256=result_file.sha256,
             benchmark_sha256=benchmark_file.sha256,
             action_history_sha256=canonical_action_sha256(run),
@@ -643,6 +825,12 @@ def revalidate_replay_sidecar(
             arcengine_code_sha256=arcengine_digest,
             replay_code_sha256=replay_file.sha256,
             attestor_code_sha256=attestor_file.sha256,
+            levels_completed=fresh.levels_completed,
+            levels_total=fresh.levels_total,
+            actions_per_level=fresh.actions_per_level,
+            action_count=fresh.action_count,
+            fresh_score=fresh.score,
+            scorecard_provenance=fresh.scorecard_provenance,
             result_completed_utc=result_completed,
         )
         violations.extend(
@@ -650,7 +838,24 @@ def revalidate_replay_sidecar(
                 expected, facts, now_utc=validation_now,
             )
         )
-    return violations
+        drift = _post_replay_drift(
+            files={
+                "replay sidecar": sidecar_file,
+                "result": result_file, "benchmark": benchmark_file,
+                "source environment": source_file, "source metadata": metadata_file,
+                "toolkit scorecard": toolkit_file, "replay code": replay_file,
+                "attestor code": attestor_file,
+            }, arcengine_root=arcengine_root,
+            initial_arcengine_sha256=arcengine_digest,
+        )
+        if drift:
+            violations.append(
+                f"{prefix}: bound inputs changed during fresh replay: "
+                + ", ".join(drift))
+    return ReplayValidation(
+        tuple(violations), result if not violations else None,
+        result_file.sha256, sidecar_file.sha256,
+    )
 
 
 def _jsonable(value: Any) -> Any:
@@ -871,7 +1076,11 @@ def compare_replay(
 
 
 def _identity(facts: ReplayFacts) -> tuple[str, str, str]:
-    return tuple(getattr(facts, name) for name in _IDENTITY_FIELDS)  # type: ignore[return-value]
+    values: list[str] = []
+    for name in _IDENTITY_FIELDS:
+        value = getattr(facts, name)
+        values.append(value if isinstance(value, str) else f"<invalid-{name}:{type(value).__name__}>")
+    return tuple(values)  # type: ignore[return-value]
 
 
 def _identity_label(identity: tuple[str, str, str]) -> str:

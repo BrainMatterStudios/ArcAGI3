@@ -17,7 +17,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Mapping
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -82,9 +82,15 @@ except ModuleNotFoundError:
     )
 
 try:
-    from replay_attestation import revalidate_replay_sidecar  # type: ignore[import-not-found]
+    from replay_attestation import (  # type: ignore[import-not-found]
+        ReplayValidation,
+        revalidate_replay_sidecar_bound,
+    )
 except ModuleNotFoundError:
-    from offkaggle.replay_attestation import revalidate_replay_sidecar
+    from offkaggle.replay_attestation import (
+        ReplayValidation,
+        revalidate_replay_sidecar_bound,
+    )
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -101,6 +107,12 @@ ARM_VALUES = (
 MAX_AGGREGATE_CONCURRENCY = 28
 MAX_INITIAL_PER_GAME_S = 3600
 RESULT_FILENAME = "patch_closure_result.json"
+REMAINING_GLOBAL_GATES = [
+    "one-use finalist evaluation",
+    "protected holdout decision",
+    "GPU saturation and runtime attestation",
+    "competition submission evidence",
+]
 
 
 @dataclass(frozen=True)
@@ -277,9 +289,12 @@ def summarize_block(
     """Fail-closed production summary from an immutable manifest and paths."""
     replay_status = "not_run"
     replay_violations: list[str] = []
+    global_violations: list[str] = []
+    replay_results: dict[str, Mapping[str, Any]] = {}
+    replay_digests: dict[str, str] = {}
     if expectation.promotion_mode:
         if expectation.purpose == "queue_stress":
-            replay_violations.append("queue-stress screens are structurally non-promotion")
+            global_violations.append("queue-stress screens are structurally non-promotion")
         expected_arms = {arm.experimental_arm for arm in expectation.arms}
         if replay_paths is None:
             replay_violations.append("promotion mode requires explicit replay sidecars")
@@ -303,9 +318,7 @@ def summarize_block(
                             replay_violations.append(
                                 f"{arm.experimental_arm}: explicit result path is missing")
                             continue
-                        replay_violations.extend(
-                            f"{arm.experimental_arm}: {item}" for item in
-                            revalidate_replay_sidecar(
+                        validation = revalidate_replay_sidecar_bound(
                                 replay_path=replay_paths[arm.experimental_arm],
                                 result_path=result_path,
                                 benchmark_path=(result_path.parent /
@@ -316,6 +329,7 @@ def summarize_block(
                                 experimental_arm=arm.experimental_arm,
                                 clone_map=arm.clone_map,
                                 environments_dir=environment_root,
+                                environment_seed=int(arm.config["seed"]),
                                 environment_manifest_sha256=(
                                     environment_manifest_sha256(environment_root)),
                                 toolkit_revision=toolkit_revision(),
@@ -324,8 +338,17 @@ def summarize_block(
                                 arcengine_version=arcengine_version,
                                 arcengine_root=arcengine_root,
                             )
-                        )
-                except (ImportError, KeyError, OSError, RuntimeError, ValueError) as exc:
+                        replay_violations.extend(
+                            f"{arm.experimental_arm}: {item}"
+                            for item in validation.violations)
+                        if validation.result_payload is not None:
+                            replay_results[arm.experimental_arm] = validation.result_payload
+                        else:
+                            replay_violations.append(
+                                f"{arm.experimental_arm}: bound result snapshot is unavailable")
+                        if validation.sidecar_sha256 is not None:
+                            replay_digests[arm.experimental_arm] = validation.sidecar_sha256
+                except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
                     replay_violations.append(
                         f"replay dependency attestation failed:{type(exc).__name__}")
                 if replay_violations:
@@ -337,11 +360,16 @@ def summarize_block(
             "status": "invalid",
             "promotion_ready": False,
             "replay_status": replay_status,
-            "violations": [*replay_violations, *quarantine],
+            "replay_sidecar_sha256": dict(sorted(replay_digests.items())),
+            "remaining_global_gates": list(REMAINING_GLOBAL_GATES),
+            "violations": [*global_violations, *replay_violations, *quarantine],
         }
     results: dict[str, dict[str, Any]] = {}
     read_errors: list[str] = []
     for arm in expectation.arms:
+        if arm.experimental_arm in replay_results:
+            results[arm.experimental_arm] = dict(replay_results[arm.experimental_arm])
+            continue
         path = result_paths.get(arm.experimental_arm)
         if path is None:
             read_errors.append(f"{arm.experimental_arm}: explicit result path is missing")
@@ -354,7 +382,7 @@ def summarize_block(
             continue
         results[arm.experimental_arm] = decoded
     violations = [
-        *replay_violations, *read_errors,
+        *global_violations, *replay_violations, *read_errors,
         *validate_block_results(expectation, results, result_paths),
     ]
     if violations:
@@ -366,15 +394,17 @@ def summarize_block(
             "status": status,
             "promotion_ready": False,
             "replay_status": replay_status,
+            "replay_sidecar_sha256": dict(sorted(replay_digests.items())),
+            "remaining_global_gates": list(REMAINING_GLOBAL_GATES),
             "violations": violations,
         }
     return {
         "block_id": expectation.block_id,
         "status": COMPLETE_VALID_STATUS,
-        "promotion_ready": bool(
-            expectation.promotion_mode and expectation.purpose == "quality"
-            and replay_status == "complete"),
+        "promotion_ready": False,
         "replay_status": replay_status,
+        "replay_sidecar_sha256": dict(sorted(replay_digests.items())),
+        "remaining_global_gates": list(REMAINING_GLOBAL_GATES),
         **_summarize_metrics(results),
     }
 
@@ -523,6 +553,35 @@ def parse_result_paths(raw_paths: list[str] | None, expectation: BlockExpectatio
     return paths
 
 
+def parse_replay_paths(
+    raw_paths: list[str] | None, expectation: BlockExpectation,
+) -> dict[str, Path] | None:
+    """Parse an explicit exact ARM=PATH replay mapping; never discover sidecars."""
+    if raw_paths is None:
+        return None
+    paths: dict[str, Path] = {}
+    by_name = {arm.experimental_arm: arm for arm in expectation.arms}
+    for raw in raw_paths:
+        name, separator, raw_path = raw.partition("=")
+        if not separator or not name or not raw_path:
+            raise ValueError(f"--replay must be ARM=PATH, got {raw!r}")
+        if name in paths:
+            raise ValueError(f"duplicate explicit replay path for {name}")
+        paths[name] = Path(raw_path)
+    if set(paths) != set(by_name):
+        raise ValueError(
+            f"explicit replay paths must match manifest arms; got={sorted(paths)} "
+            f"expected={sorted(by_name)}")
+    for name, path in paths.items():
+        try:
+            path.resolve(strict=False).relative_to(
+                by_name[name].arm_root.resolve(strict=False))
+        except ValueError as exc:
+            raise ValueError(
+                f"explicit replay path for {name} escapes declared arm root") from exc
+    return paths
+
+
 def preflight_qwen38(base_url: str, token: str, timeout_s: float = 3600) -> None:
     base = base_url.rstrip("/")
     deadline = time.monotonic() + timeout_s
@@ -662,6 +721,10 @@ def main(argv: list[str] | None = None) -> int:
         "--result", action="append", metavar="ARM=PATH",
         help="explicit result path for one manifest arm; required with --summarize",
     )
+    parser.add_argument(
+        "--replay", action="append", metavar="ARM=PATH",
+        help="explicit replay sidecar for one manifest arm; no implicit discovery",
+    )
     parser.add_argument("--base-url", default="")
     parser.add_argument("--output-root", type=Path)
     parser.add_argument("--seed", type=int, default=38101)
@@ -675,12 +738,15 @@ def main(argv: list[str] | None = None) -> int:
         expectation = load_block_expectation(args.summarize)
         try:
             result_paths = parse_result_paths(args.result, expectation)
+            replay_paths = parse_replay_paths(args.replay, expectation)
         except ValueError as exc:
             parser.error(str(exc))
-        summary = summarize_block(expectation, result_paths)
+        summary = summarize_block(expectation, result_paths, replay_paths)
         if summary["status"] == COMPLETE_VALID_STATUS:
             write_complete_valid_summary(
                 args.summarize / "screen_summary.json", expectation.block_id, summary)
+        else:
+            atomic_write_json(args.summarize / "screen_summary.json", summary)
         print(json.dumps(summary, indent=2))
         return 0 if summary["status"] == COMPLETE_VALID_STATUS else 2
 

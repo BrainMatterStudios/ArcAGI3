@@ -1655,6 +1655,120 @@ def test_promotion_mode_fails_closed_without_explicit_complete_replay_sidecars(
     assert "queue-stress screens are structurally non-promotion" in summary["violations"]
 
 
+def test_complete_replay_gate_never_sets_overall_promotion_ready_and_uses_bound_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    expectation, paths = _contracted_block(screen, tmp_path)
+    object.__setattr__(expectation, "promotion_mode", True)
+    bound_results = {
+        arm.experimental_arm: json.loads(paths[arm.experimental_arm].read_text(encoding="utf-8"))
+        for arm in expectation.arms
+    }
+    replay_paths = {}
+    for arm in expectation.arms:
+        arm.config["seed"] = 38101
+        replay_path = arm.arm_root / "explicit-replay.json"
+        replay_path.write_text("{}", encoding="utf-8")
+        replay_paths[arm.experimental_arm] = replay_path
+    observed: dict[str, object] = {}
+
+    def fake_revalidate(**kwargs: object):
+        arm = str(kwargs["experimental_arm"])
+        return screen.ReplayValidation(
+            violations=(), result_payload=bound_results[arm],
+            result_sha256="a" * 64, sidecar_sha256=("b" if arm == "control" else "c") * 64,
+        )
+
+    def fake_validate(block: object, results: object, result_paths: object) -> list[str]:
+        observed["results"] = results
+        return []
+
+    monkeypatch.setattr(screen, "revalidate_replay_sidecar_bound", fake_revalidate)
+    monkeypatch.setattr(screen, "validate_block_quarantine", lambda *args: [])
+    monkeypatch.setattr(screen, "validate_block_results", fake_validate)
+    monkeypatch.setattr(screen, "resolve_environment_files", lambda *args: tmp_path)
+    monkeypatch.setattr(screen, "environment_manifest_sha256", lambda root: "e" * 64)
+    monkeypatch.setattr(screen, "toolkit_revision", lambda: "rev")
+    monkeypatch.setattr(screen, "identity_code_paths", lambda runner: {
+        "toolkit_scorecard": tmp_path / "scorecard.py", "replay_code": tmp_path / "replay.py",
+    })
+
+    summary = screen.summarize_block(expectation, paths, replay_paths)
+
+    assert observed["results"] == bound_results
+    assert summary["status"] == screen.COMPLETE_VALID_STATUS
+    assert summary["replay_status"] == "complete"
+    assert summary["promotion_ready"] is False
+    assert summary["replay_sidecar_sha256"] == {
+        "candidate": "c" * 64, "control": "b" * 64,
+    }
+    assert summary["remaining_global_gates"] == [
+        "one-use finalist evaluation",
+        "protected holdout decision",
+        "GPU saturation and runtime attestation",
+        "competition submission evidence",
+    ]
+
+
+def test_parse_replay_paths_is_explicit_exact_and_contained(tmp_path: Path) -> None:
+    screen = load_screen_module()
+    expectation, _ = _contracted_block(screen, tmp_path)
+    raw = []
+    for arm in expectation.arms:
+        path = arm.arm_root / "replay.json"
+        raw.append(f"{arm.experimental_arm}={path}")
+    parsed = screen.parse_replay_paths(raw, expectation)
+    assert parsed == {
+        arm.experimental_arm: arm.arm_root / "replay.json" for arm in expectation.arms
+    }
+    with pytest.raises(ValueError, match="declared arm root"):
+        screen.parse_replay_paths([
+            *raw[:-1], f"{expectation.arms[-1].experimental_arm}={tmp_path / 'outside.json'}",
+        ], expectation)
+
+
+def test_summarize_cli_passes_explicit_replays_and_persists_gate_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    screen = load_screen_module()
+    expectation, result_paths = _contracted_block(screen, tmp_path)
+    replay_paths = {}
+    argv = ["--summarize", str(expectation.block_root)]
+    for arm in expectation.arms:
+        replay = arm.arm_root / "explicit-replay.json"
+        replay.write_text("{}", encoding="utf-8")
+        replay_paths[arm.experimental_arm] = replay
+        argv.extend(["--result", f"{arm.experimental_arm}={result_paths[arm.experimental_arm]}"])
+        argv.extend(["--replay", f"{arm.experimental_arm}={replay}"])
+    observed: dict[str, object] = {}
+    summary = {
+        "block_id": expectation.block_id, "status": "invalid",
+        "promotion_ready": False, "replay_status": "invalid",
+        "replay_sidecar_sha256": {"control": "a" * 64},
+        "remaining_global_gates": list(screen.REMAINING_GLOBAL_GATES),
+        "violations": ["test failure"],
+    }
+    monkeypatch.setattr(screen, "load_block_expectation", lambda root: expectation)
+
+    def fake_summary(block: object, results: object, replays: object) -> dict:
+        observed["results"] = results
+        observed["replays"] = replays
+        return summary
+
+    monkeypatch.setattr(screen, "summarize_block", fake_summary)
+    monkeypatch.setattr(screen, "atomic_write_json", lambda path, payload: observed.update({
+        "state_path": path, "state": payload,
+    }))
+
+    assert screen.main(argv) == 2
+    assert observed["results"] == result_paths
+    assert observed["replays"] == replay_paths
+    assert observed["state"] == summary
+    assert observed["state_path"] == expectation.block_root / "screen_summary.json"
+    assert json.loads(capsys.readouterr().out) == summary
+
+
 def test_write_manifest_clears_stale_success_before_manifest_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

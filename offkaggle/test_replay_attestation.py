@@ -477,18 +477,26 @@ def test_attest_replay_hashes_authoritative_files_before_decode_and_ignores_driv
     result_payload = {
         "block_id": "block-1", "run_id": "run-1", "experimental_arm": "control",
         "ended_utc": "2026-08-17T11:58:00Z",
-        "rows": [{"clone_id": "k000", "source_id": "ar25-0c556536"}],
+        "rows": [{
+            "clone_id": "k000", "source_id": "ar25-0c556536", "score": 12.5,
+            "levels_completed": 1, "levels_total": 2,
+            "actions_per_level": [1, 0], "actions_total": 1, "action_count": 1,
+        }],
     }
     result_path.write_text(json.dumps(result_payload), encoding="utf-8")
     benchmark_path = tmp_path / "benchmark.json"
-    game_run = {"game_id": "k000", "history": [
-        {"action": {"id": "ACTION2", "data": {}}},
-    ]}
+    game_run = {
+        "game_id": "k000", "history": [
+            {"action": {"id": "ACTION2", "data": {}}},
+        ], "levels_completed": 1, "number_of_levels": 2,
+        "actions_per_level": [1, 0], "final_score": 12.5,
+    }
     benchmark_path.write_text(json.dumps({"game_runs": [game_run]}), encoding="utf-8")
     environments = tmp_path / "environments"
     source_file = environments / "ar25/0c556536/ar25.py"
     source_file.parent.mkdir(parents=True)
     source_file.write_bytes(b"class AR25: pass\n")
+    (source_file.parent / "metadata.json").write_text("{}", encoding="utf-8")
     toolkit_scorecard = tmp_path / "scorecard.py"
     toolkit_scorecard.write_bytes(b"scorecard bytes\n")
     replay_code = tmp_path / "subject.py"
@@ -573,19 +581,28 @@ def test_sidecar_revalidation_detects_result_or_benchmark_mutation(tmp_path: Pat
     result = {
         "block_id": "block-1", "run_id": "run-1", "experimental_arm": "control",
         "ended_utc": "2026-08-17T11:58:00Z",
-        "rows": [{"clone_id": "k000", "source_id": "ar25-0c556536"}],
+        "rows": [{
+            "clone_id": "k000", "source_id": "ar25-0c556536", "score": 7.0833,
+            "levels_completed": 2, "levels_total": 8,
+            "actions_per_level": [64, 32, 9, 0, 0, 0, 0, 0],
+            "actions_total": 105, "action_count": 105,
+        }],
     }
     result_path.write_text(json.dumps(result), encoding="utf-8")
     benchmark_path = result_root / "taaf_harness_artifacts/benchmark.json"
     benchmark_path.parent.mkdir()
-    game_run = {"game_id": "k000", "history": [
-        {"action": {"id": "ACTION2", "data": {}}},
-    ]}
+    game_run = {
+        "game_id": "k000",
+        "history": [{"action": {"id": "ACTION2", "data": {}}}] * 105,
+        "levels_completed": 2, "number_of_levels": 8,
+        "actions_per_level": [64, 32, 9, 0, 0, 0, 0, 0], "final_score": 7.0833,
+    }
     benchmark_path.write_text(json.dumps({"game_runs": [game_run]}), encoding="utf-8")
     environments = tmp_path / "environments"
     source_path = environments / "ar25/0c556536/ar25.py"
     source_path.parent.mkdir(parents=True)
     source_path.write_bytes(b"source\n")
+    (source_path.parent / "metadata.json").write_text("{}", encoding="utf-8")
     toolkit_path = tmp_path / "scorecard.py"
     toolkit_path.write_bytes(b"toolkit\n")
     replay_code = tmp_path / "replay.py"
@@ -617,11 +634,18 @@ def test_sidecar_revalidation_detects_result_or_benchmark_mutation(tmp_path: Pat
     kwargs = dict(
         replay_path=replay_path, result_path=result_path, benchmark_path=benchmark_path,
         arm_root=arm_root, block_id="block-1", run_id="run-1",
-        experimental_arm="control", clone_map=(("k000", "ar25-0c556536"),),
-        environments_dir=environments, environment_manifest_sha256="e" * 64,
+            experimental_arm="control", clone_map=(("k000", "ar25-0c556536"),),
+            environments_dir=environments, environment_seed=38101,
+            environment_manifest_sha256="e" * 64,
         toolkit_revision="rev-1", toolkit_scorecard_path=toolkit_path,
         replay_code_path=replay_code, arcengine_version="test",
         arcengine_root=arcengine_root, now_utc=NOW,
+        replay_runner=lambda *args, **kwargs: ReplayOutcome(
+            levels_completed=2, levels_total=8,
+            actions_per_level=(64, 32, 9, 0, 0, 0, 0, 0),
+            action_count=105, score=7.0833,
+            scorecard_provenance=_facts().scorecard_provenance,
+        ),
     )
     assert revalidate_replay_sidecar(**kwargs) == []
 
@@ -660,3 +684,259 @@ def test_replay_adapter_has_no_driver_or_true_score_import_boundary() -> None:
     assert not any("pc_driver" in name for name in imported)
     assert "true_score" not in imported
     assert "pc_env_score" not in calls
+
+
+def _strict_replay_fixture(tmp_path: Path) -> dict[str, object]:
+    result_root = tmp_path / "arm/run"
+    result_root.mkdir(parents=True)
+    result_path = result_root / "patch_closure_result.json"
+    row = {
+        "clone_id": "k000", "source_id": "ar25-0c556536", "score": 12.5,
+        "levels_completed": 1, "levels_total": 2,
+        "actions_per_level": [1, 0], "actions_total": 1, "action_count": 1,
+    }
+    result_path.write_text(json.dumps({
+        "block_id": "block-1", "run_id": "run-1", "experimental_arm": "control",
+        "ended_utc": "2026-08-17T11:58:00Z", "rows": [row],
+    }), encoding="utf-8")
+    benchmark_path = result_root / "taaf_harness_artifacts/benchmark.json"
+    benchmark_path.parent.mkdir()
+    game_run = {
+        "game_id": "k000", "history": [{"action": {"id": "ACTION2", "data": {}}}],
+        "levels_completed": 1, "number_of_levels": 2,
+        "actions_per_level": [1, 0], "final_score": 12.5,
+    }
+    benchmark_path.write_text(json.dumps({"game_runs": [game_run]}), encoding="utf-8")
+    environments = tmp_path / "environments"
+    source = environments / "ar25/0c556536/ar25.py"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"source\n")
+    (source.parent / "metadata.json").write_text(json.dumps({
+        "game_id": "ar25-0c556536", "baseline_actions": [2, 3],
+    }), encoding="utf-8")
+    toolkit = tmp_path / "scorecard.py"
+    toolkit.write_bytes(b"toolkit\n")
+    replay_code = tmp_path / "replay.py"
+    replay_code.write_bytes(b"replay\n")
+    engine = tmp_path / "arcengine"
+    engine.mkdir()
+    (engine / "engine.py").write_bytes(b"engine\n")
+    return {
+        "result_path": result_path, "benchmark_path": benchmark_path,
+        "row": row, "game_run": game_run, "environments_dir": environments,
+        "source_path": source, "toolkit_scorecard_path": toolkit,
+        "replay_code_path": replay_code, "arcengine_root": engine,
+    }
+
+
+def _strict_outcome(*, score: float = 12.5) -> ReplayOutcome:
+    return scorecard_outcome(
+        {"score": score, "environments": [{
+            "id": "k000", "level_count": 2, "runs": [{
+                "id": None, "score": score, "levels_completed": 1,
+                "actions": 1, "resets": 0, "state": "NOT_FINISHED",
+                "level_actions": [1, 0], "level_baseline_actions": [2, 3],
+            }],
+        }]}, clone_id="k000", declared_clone_id="k000",
+        source_id="ar25-0c556536", environment_seed=38101,
+        replayed_utc="2026-08-17T12:00:00Z", nonce="strict-nonce",
+    )
+
+
+def _strict_attest_kwargs(fixture: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "result_path": fixture["result_path"],
+        "benchmark_path": fixture["benchmark_path"],
+        "block_id": "block-1", "run_id": "run-1", "experimental_arm": "control",
+        "clone_id": "k000", "source_id": "ar25-0c556536", "environment_seed": 38101,
+        "environments_dir": fixture["environments_dir"],
+        "environment_manifest_sha256": "e" * 64,
+        "toolkit_revision": "rev-1",
+        "toolkit_scorecard_path": fixture["toolkit_scorecard_path"],
+        "replay_code_path": fixture["replay_code_path"],
+        "arcengine_version": "test", "arcengine_root": fixture["arcengine_root"],
+        "replayed_utc": "2026-08-17T12:00:00Z", "now_utc": NOW,
+    }
+
+
+@pytest.mark.parametrize("target,field,value,match", [
+    ("result", "score", 99.0, "stored result score"),
+    ("result", "levels_completed", 0, "stored result levels_completed"),
+    ("result", "levels_total", 3, "stored result levels_total"),
+    ("result", "actions_per_level", [0, 1], "stored result actions_per_level"),
+    ("result", "action_count", 2, "stored result action_count"),
+    ("benchmark", "final_score", 99.0, "benchmark final_score"),
+    ("benchmark", "levels_completed", 0, "benchmark levels_completed"),
+    ("benchmark", "number_of_levels", 3, "benchmark number_of_levels"),
+    ("benchmark", "actions_per_level", [0, 1], "benchmark actions_per_level"),
+])
+def test_attest_replay_rejects_fresh_result_or_benchmark_metric_mismatch(
+    tmp_path: Path, target: str, field: str, value: object, match: str,
+) -> None:
+    fixture = _strict_replay_fixture(tmp_path)
+    path = fixture["result_path"] if target == "result" else fixture["benchmark_path"]
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    if target == "result":
+        payload["rows"][0][field] = value
+    else:
+        payload["game_runs"][0][field] = value
+    Path(path).write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        attest_replay(
+            **_strict_attest_kwargs(fixture),
+            replay_runner=lambda *args, **kwargs: _strict_outcome(),
+        )
+
+
+def test_attest_replay_rejects_benchmark_history_count_mismatch(tmp_path: Path) -> None:
+    fixture = _strict_replay_fixture(tmp_path)
+    payload = json.loads(Path(fixture["benchmark_path"]).read_text(encoding="utf-8"))
+    payload["game_runs"][0]["actions_per_level"] = [2, 0]
+    with pytest.raises(ValueError, match="benchmark actions_per_level"):
+        Path(fixture["benchmark_path"]).write_text(json.dumps(payload), encoding="utf-8")
+        attest_replay(
+            **_strict_attest_kwargs(fixture),
+            replay_runner=lambda *args, **kwargs: _strict_outcome(),
+        )
+
+
+def test_attest_replay_rejects_post_replay_bound_file_drift(tmp_path: Path) -> None:
+    fixture = _strict_replay_fixture(tmp_path)
+
+    def mutate_during_replay(*args: object, **kwargs: object) -> ReplayOutcome:
+        Path(fixture["result_path"]).write_text("{}", encoding="utf-8")
+        Path(fixture["source_path"]).write_bytes(b"mutated\n")
+        return _strict_outcome()
+
+    with pytest.raises(ValueError, match="changed during fresh replay"):
+        attest_replay(**_strict_attest_kwargs(fixture), replay_runner=mutate_during_replay)
+
+
+def test_attest_replay_executes_from_the_exact_captured_environment_snapshot(
+    tmp_path: Path,
+) -> None:
+    fixture = _strict_replay_fixture(tmp_path)
+    original_root = Path(fixture["environments_dir"])
+
+    def inspect_snapshot(*args: object, **kwargs: object) -> ReplayOutcome:
+        snapshot = Path(kwargs["environments_dir"])
+        assert snapshot != original_root
+        assert (snapshot / "ar25/0c556536/ar25.py").read_bytes() == b"source\n"
+        assert json.loads(
+            (snapshot / "ar25/0c556536/metadata.json").read_text(encoding="utf-8")
+        )["game_id"] == "ar25-0c556536"
+        return _strict_outcome()
+
+    facts = attest_replay(
+        **_strict_attest_kwargs(fixture), replay_runner=inspect_snapshot,
+    )
+    assert facts.fresh_score == 12.5
+
+
+def test_scorecard_outcome_rejects_extra_environment_even_if_expected_is_exact() -> None:
+    closed = {
+        "score": 0.0,
+        "environments": [
+            {"id": "k000", "level_count": 1, "runs": [{
+                "id": None, "score": 0.0, "levels_completed": 0, "actions": 0,
+                "resets": 0, "state": "NOT_FINISHED", "level_actions": [0],
+                "level_baseline_actions": [1],
+            }]},
+            {"id": "k999", "level_count": 1, "runs": []},
+        ],
+    }
+    with pytest.raises(ValueError, match="exactly one environment"):
+        scorecard_outcome(
+            closed, clone_id="k000", source_id="ar25-0c556536",
+            environment_seed=1, replayed_utc="2026-08-17T12:00:00Z", nonce="n",
+        )
+
+
+def test_validate_replay_set_malformed_identity_is_stable_not_a_crash() -> None:
+    malformed = replace(_facts(), experimental_arm=["not", "hashable"])  # type: ignore[arg-type]
+    first = validate_replay_set((_facts(),), (malformed,), now_utc=NOW)
+    second = validate_replay_set((_facts(),), (malformed,), now_utc=NOW)
+    assert first == second
+    assert any("experimental_arm" in item for item in first)
+
+
+def test_revalidate_sidecar_reruns_and_rejects_self_consistent_forged_score(
+    tmp_path: Path,
+) -> None:
+    fixture = _strict_replay_fixture(tmp_path)
+    genuine = attest_replay(
+        **_strict_attest_kwargs(fixture),
+        replay_runner=lambda *args, **kwargs: _strict_outcome(),
+    )
+    forged_outcome = _strict_outcome(score=99.0)
+    forged = replace(
+        genuine, fresh_score=99.0,
+        scorecard_provenance=forged_outcome.scorecard_provenance,
+    )
+    replay_path = Path(fixture["result_path"]).parent / "replay_attestation.json"
+    replay_path.write_text(json.dumps({
+        "schema_version": 1, "facts": [replay_facts_to_dict(forged)],
+    }), encoding="utf-8")
+    violations = revalidate_replay_sidecar(
+        replay_path=replay_path, result_path=fixture["result_path"],
+        benchmark_path=fixture["benchmark_path"], arm_root=tmp_path / "arm",
+        block_id="block-1", run_id="run-1", experimental_arm="control",
+        clone_map=(("k000", "ar25-0c556536"),),
+        environments_dir=fixture["environments_dir"], environment_seed=38101,
+        environment_manifest_sha256="e" * 64, toolkit_revision="rev-1",
+        toolkit_scorecard_path=fixture["toolkit_scorecard_path"],
+        replay_code_path=fixture["replay_code_path"], arcengine_version="test",
+        arcengine_root=fixture["arcengine_root"], now_utc=NOW,
+        replay_runner=lambda *args, **kwargs: _strict_outcome(),
+    )
+    assert any("fresh_score mismatch" in item for item in violations)
+
+
+def test_fresh_replay_rejects_outcome_count_that_differs_from_canonical_history() -> None:
+    calls: list[object] = []
+    source = "ar25-0c556536"
+    with pytest.raises(ValueError, match="canonical action count"):
+        run_fresh_replay(
+            {"game_id": "k000", "history": [
+                {"action": {"id": "ACTION2", "data": {}}},
+            ]}, clone_id="k000", source_id=source, environment_seed=1,
+            environments_dir=Path("/verified/environments"),
+            server_factory=lambda **kwargs: _FakeServer(calls, source),
+            client_factory=lambda **kwargs: _FakeClient(calls, _outcome()),
+            action_resolver=lambda name: name,
+            outcome_reader=lambda closed, **kwargs: replace(
+                _outcome(), action_count=99,
+            ),
+        )
+    assert calls[-1] == "stop"
+
+
+def test_revalidate_sidecar_rejects_drift_created_by_fresh_rerun(tmp_path: Path) -> None:
+    fixture = _strict_replay_fixture(tmp_path)
+    genuine = attest_replay(
+        **_strict_attest_kwargs(fixture),
+        replay_runner=lambda *args, **kwargs: _strict_outcome(),
+    )
+    replay_path = Path(fixture["result_path"]).parent / "replay_attestation.json"
+    replay_path.write_text(json.dumps({
+        "schema_version": 1, "facts": [replay_facts_to_dict(genuine)],
+    }), encoding="utf-8")
+
+    def mutate(*args: object, **kwargs: object) -> ReplayOutcome:
+        Path(fixture["toolkit_scorecard_path"]).write_bytes(b"mutated toolkit\n")
+        return _strict_outcome()
+
+    violations = revalidate_replay_sidecar(
+        replay_path=replay_path, result_path=fixture["result_path"],
+        benchmark_path=fixture["benchmark_path"], arm_root=tmp_path / "arm",
+        block_id="block-1", run_id="run-1", experimental_arm="control",
+        clone_map=(("k000", "ar25-0c556536"),),
+        environments_dir=fixture["environments_dir"], environment_seed=38101,
+        environment_manifest_sha256="e" * 64, toolkit_revision="rev-1",
+        toolkit_scorecard_path=fixture["toolkit_scorecard_path"],
+        replay_code_path=fixture["replay_code_path"], arcengine_version="test",
+        arcengine_root=fixture["arcengine_root"], now_utc=NOW,
+        replay_runner=mutate,
+    )
+    assert any("toolkit scorecard" in item and "changed during fresh replay" in item
+               for item in violations)
