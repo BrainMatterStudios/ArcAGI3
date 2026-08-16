@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import hashlib
 import importlib
 import importlib.util
@@ -59,6 +60,7 @@ import pickle
 import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -73,7 +75,17 @@ TOOLKIT = REPO / "reference/arc-agi-toolkit"
 DEFAULT_OUT = REPO / "offkaggle/results"
 
 RESULT_FILENAME = "patch_closure_result.json"  # pc_driver's own artifact name
+DEADLINE_REPORT_FILENAME = "deadline_policy_report.json"
 ARMS = ("shipped", "base")
+
+# Candidate sensitivity inputs for the local observation sidecar.  These do
+# not alter the scored notebook or its registered no-soft-end-time policy.
+LOCAL_DEADLINE_TOTAL_S = 32_400.0
+LOCAL_SETUP_RESERVE_S = 900.0
+LOCAL_FINALIZATION_RESERVE_S = 300.0
+LOCAL_REQUEST_RESERVE_S = 900.0
+LOCAL_TOOL_RESERVE_S = 30.0
+LOCAL_CANCELLATION_GRACE_S = 60.0
 
 # ARC3_WAVE_SERVED_MODEL overrides for candidate-brain waves (e.g. the
 # Qwen3.8 arm on arc3-vllm38, 2026-08-15). Default = the scored contract;
@@ -329,6 +341,7 @@ def identity_code_paths(runner: Path) -> dict[str, Path]:
         "shipped_screen_config": AB / "shipped_screen_config.py",
         "duck_patches": REPO / "submission/_duck_patched/duck_patches.py",
         "evaluator": REPO / "offkaggle/qwen38_result_contract.py",
+        "deadline_policy": REPO / "offkaggle/deadline_policy.py",
         "driver": AB / "pc_driver.py",
         "notebook": resolve_checkout_path(
             REPO, common, Path("submission/_duck_base/duck-base.ipynb")),
@@ -586,6 +599,132 @@ def registered_identity_config(
             "scorecard_cleanup_mode": "local_server_no_cleanup_loop",
         },
     }
+
+
+class _DeadlineObserver:
+    """Own one temporary class-level ``_play_one`` observation seam."""
+
+    def __init__(self, solver: object, budget: object) -> None:
+        solver_class = type(solver)
+        original = getattr(solver_class, "_play_one", None)
+        if not callable(original):
+            raise TypeError("solver class must define callable _play_one")
+        self._solver_class = solver_class
+        self._original = original
+        self._lock = threading.Lock()
+        self._errors: list[str] = []
+        self._restored = False
+
+        @functools.wraps(original)
+        def observed(instance, game, index, pass_index, local_server=None):
+            run = getattr(game, "game_run", None)
+            job_id = getattr(run, "game_id", None)
+            try:
+                budget.record_launch(job_id)
+            except BaseException as exc:  # monitoring must never alter the played call
+                self._record_error("launch", exc)
+            try:
+                return original(instance, game, index, pass_index, local_server)
+            finally:
+                try:
+                    state = getattr(getattr(game, "game_run", None), "state", None)
+                    state = getattr(state, "value", state)
+                    if isinstance(state, str) and state.lower() == "cancelled":
+                        budget.record_cancellation(job_id, "observed_game_state_cancelled")
+                    elif isinstance(state, str) and state and state.lower() != "playing":
+                        budget.record_completion(job_id, state)
+                except BaseException as exc:  # preserve original return/exception exactly
+                    self._record_error("terminal", exc)
+
+        self._wrapper = observed
+        setattr(solver_class, "_play_one", observed)
+
+    def _record_error(self, phase: str, exc: BaseException) -> None:
+        with self._lock:
+            self._errors.append(f"{phase}:{type(exc).__name__}")
+
+    @property
+    def errors(self) -> list[str]:
+        with self._lock:
+            return list(self._errors)
+
+    def restore(self) -> None:
+        with self._lock:
+            if self._restored:
+                return
+            setattr(self._solver_class, "_play_one", self._original)
+            self._restored = True
+
+
+def install_deadline_observer(solver: object, budget: object) -> _DeadlineObserver:
+    """Install a local-only observer; the caller must restore it in ``finally``."""
+
+    return _DeadlineObserver(solver, budget)
+
+
+def write_deadline_policy_report(
+    destination: Path,
+    *,
+    budget: object,
+    observer_errors: list[str],
+    policy_sha256: str,
+    toolkit_revision: str,
+) -> None:
+    """Atomically write the sidecar without mutating the certified result."""
+
+    if (not isinstance(policy_sha256, str) or len(policy_sha256) != 64
+            or any(char not in "0123456789abcdef" for char in policy_sha256)):
+        raise ValueError("policy_sha256 must be a lowercase SHA-256 digest")
+    payload = budget.coverage_report()
+    payload["identity"] = {
+        "deadline_policy_sha256": policy_sha256,
+        "toolkit_revision": str(toolkit_revision),
+    }
+    payload["observer_errors"] = list(observer_errors)
+    encoded = json.dumps(
+        payload, sort_keys=True, indent=2, allow_nan=False, ensure_ascii=True,
+    ) + "\n"
+    destination = Path(destination)
+    temporary = destination.with_name(destination.name + ".tmp")
+    temporary.write_text(encoded, encoding="utf-8")
+    os.replace(temporary, destination)
+
+
+def run_with_deadline_observation(
+    *,
+    solver: object,
+    budget: object,
+    run,
+    report_path: Path,
+    policy_sha256: str,
+    toolkit_revision: str,
+):
+    """Run one exact ``pc_main`` call through the local observation seam."""
+
+    if not callable(run):
+        raise TypeError("run must be a zero-argument async callable")
+    observer = install_deadline_observer(solver, budget)
+    active_failure: BaseException | None = None
+    try:
+        return asyncio.run(run())
+    except BaseException as exc:
+        active_failure = exc
+        raise
+    finally:
+        observer.restore()
+        try:
+            write_deadline_policy_report(
+                report_path,
+                budget=budget,
+                observer_errors=observer.errors,
+                policy_sha256=policy_sha256,
+                toolkit_revision=toolkit_revision,
+            )
+        except BaseException:
+            # A sidecar failure is actionable on an otherwise completed local
+            # run, but it must never replace the original pc_main exception.
+            if active_failure is None:
+                raise
 
 
 def load_arm_provenance(manifest_path: Path, experimental_arm: str) -> dict[str, object]:
@@ -966,6 +1105,9 @@ def main(argv: list[str] | None = None) -> int:
     module_from_verified_bytes(
         "shipped_screen_config", bound_ab / "shipped_screen_config.py",
         execution_inputs["shipped_screen_config"])
+    deadline_policy = module_from_verified_bytes(
+        "deadline_policy", identity_paths["deadline_policy"],
+        execution_inputs["deadline_policy"])
     verify_loaded_snapshot_modules(snapshot_root)
     contract = arm_contract(args.arm)
     overrides = {}
@@ -1013,7 +1155,21 @@ def main(argv: list[str] | None = None) -> int:
     if not args.skip_preflight and not args.host_check:
         _preflight(base_url, token, args.preflight_timeout)
 
+    deadline_jobs = tuple(
+        deadline_policy.DeadlineJob(job_id, source_id)
+        for job_id, source_id in provenance["clone_map"]
+    )
+    deadline_budget = deadline_policy.DeadlineBudget(
+        jobs=deadline_jobs,
+        total_s=LOCAL_DEADLINE_TOTAL_S,
+        setup_reserve_s=LOCAL_SETUP_RESERVE_S,
+        finalization_reserve_s=LOCAL_FINALIZATION_RESERVE_S,
+        request_reserve_s=LOCAL_REQUEST_RESERVE_S,
+        tool_reserve_s=LOCAL_TOOL_RESERVE_S,
+        cancellation_grace_s=LOCAL_CANCELLATION_GRACE_S,
+    )
     state = _setup_arm(args.arm, out_dir, execution_inputs, snapshot_root)
+    deadline_budget.mark_setup_complete()
     verify_imported_snapshot_origins(snapshot_root, (
         "patch_closure_config", "shipped_screen_config", "build_patch_closure",
         "dry_run", "behav_probe", "pc_driver", "inference.agent.tool_agent",
@@ -1036,21 +1192,28 @@ def main(argv: list[str] | None = None) -> int:
                 current_revision.encode("utf-8")).hexdigest(),
         }
 
-    result = asyncio.run(state["drv"].pc_main(
-        bm=SimpleNamespace(solver=state["bm"].solver),
-        target=state["target"],
-        working_dir=out_dir,
-        arm=args.arm,
-        arm_env=contract["arm_env"],
-        hypothesis=contract["hypothesis"],
-        geometry=geometry,
-        source_base_sha256=state["source_hash"],
-        patch_sha256=patch_sha,
-        reading=contract["reading"],
-        behav_report=state["behav_probe"].report,
-        behav_assert=state["behav_probe"].assert_observed,
-        provenance=provenance,
-        identity_re_attest=re_attest_identity))
+    result = run_with_deadline_observation(
+        solver=state["bm"].solver,
+        budget=deadline_budget,
+        run=lambda: state["drv"].pc_main(
+            bm=SimpleNamespace(solver=state["bm"].solver),
+            target=state["target"],
+            working_dir=out_dir,
+            arm=args.arm,
+            arm_env=contract["arm_env"],
+            hypothesis=contract["hypothesis"],
+            geometry=geometry,
+            source_base_sha256=state["source_hash"],
+            patch_sha256=patch_sha,
+            reading=contract["reading"],
+            behav_report=state["behav_probe"].report,
+            behav_assert=state["behav_probe"].assert_observed,
+            provenance=provenance,
+            identity_re_attest=re_attest_identity),
+        report_path=out_dir / DEADLINE_REPORT_FILENAME,
+        policy_sha256=bound_code_hashes["deadline_policy"],
+        toolkit_revision=revision,
+    )
 
     _post_asserts(args.arm, result, geometry)
     artifact = out_dir / RESULT_FILENAME
