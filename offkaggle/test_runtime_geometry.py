@@ -126,6 +126,40 @@ def test_schedule_rejects_job_duration_subclass_that_suppresses_validation() -> 
         schedule_fifo([bypass], concurrency=1, deadline_s=10)
 
 
+def test_schedule_rejects_exact_job_duration_forged_without_initialization() -> None:
+    forged = object.__new__(JobDuration)
+    object.__setattr__(forged, "name", "forged-negative")
+    object.__setattr__(forged, "seconds", -5)
+    object.__setattr__(forged, "arm", None)
+
+    with pytest.raises(ValueError, match="seconds"):
+        schedule_fifo([forged], concurrency=1, deadline_s=10)
+
+
+def test_schedule_rejects_exact_job_duration_with_missing_fields() -> None:
+    forged = object.__new__(JobDuration)
+
+    with pytest.raises((TypeError, ValueError), match="missing"):
+        schedule_fifo([forged], concurrency=1, deadline_s=10)
+
+
+def test_job_duration_rejects_blank_string_subclass_spoof() -> None:
+    class BlankSpoof(str):
+        def strip(self, chars: str | None = None) -> str:
+            return "spoofed-nonblank"
+
+    with pytest.raises(TypeError, match="built-in str"):
+        JobDuration(BlankSpoof(""), 1)
+
+
+def test_job_duration_rejects_numeric_subclass() -> None:
+    class NumericSpoof(float):
+        pass
+
+    with pytest.raises(TypeError, match="built-in int or float"):
+        JobDuration("numeric-spoof", NumericSpoof(1))
+
+
 def test_schedule_rejects_nonfinite_derived_completion() -> None:
     with pytest.raises(ValueError, match="completion"):
         schedule_fifo(
@@ -440,6 +474,80 @@ def test_direct_derivation_rejects_timestamp_subclass_bypass() -> None:
         )
 
 
+def _forged_timestamp(
+    *,
+    value_s: object,
+    clock_id: object,
+    domain: object,
+    kind: object,
+    provenance: object,
+) -> Timestamp:
+    forged = object.__new__(Timestamp)
+    object.__setattr__(forged, "value_s", value_s)
+    object.__setattr__(forged, "clock_id", clock_id)
+    object.__setattr__(forged, "domain", domain)
+    object.__setattr__(forged, "kind", kind)
+    object.__setattr__(forged, "provenance", provenance)
+    return forged
+
+
+def test_direct_derivation_rejects_exact_forged_timestamp_raw_values() -> None:
+    forged_start = _forged_timestamp(
+        value_s=-5,
+        clock_id="client-clock",
+        domain="client",
+        kind="client_request_start",
+        provenance="forged negative timestamp",
+    )
+    valid_end = Timestamp(
+        10,
+        "client-clock",
+        "client",
+        "client_response",
+        "valid response",
+    )
+
+    with pytest.raises(ValueError, match="timestamp value_s"):
+        derive_same_clock_duration(
+            forged_start,
+            valid_end,
+            provenance="raw validation probe",
+        )
+
+
+def test_timestamp_rejects_blank_string_subclass_spoof() -> None:
+    class BlankSpoof(str):
+        def strip(self, chars: str | None = None) -> str:
+            return "spoofed-nonblank"
+
+    with pytest.raises(TypeError, match="built-in str"):
+        Timestamp(
+            1,
+            BlankSpoof(""),
+            "client",
+            "client_request_start",
+            "provenance",
+        )
+
+
+def test_direct_derivation_rejects_exact_timestamp_with_missing_fields() -> None:
+    forged = object.__new__(Timestamp)
+    valid_end = Timestamp(
+        10,
+        "client-clock",
+        "client",
+        "client_response",
+        "valid response",
+    )
+
+    with pytest.raises((TypeError, ValueError), match="missing"):
+        derive_same_clock_duration(
+            forged,
+            valid_end,
+            provenance="missing timestamp fields",
+        )
+
+
 def test_same_clock_with_wrong_semantic_kind_cannot_be_subtracted() -> None:
     with pytest.raises(ValueError, match="authorized"):
         derive_same_clock_duration(
@@ -608,6 +716,36 @@ def test_builder_rejects_timestamp_subclass_bypass_even_for_partial_pair(
         )
 
 
+@pytest.mark.parametrize("include_pair_mate", [False, True])
+def test_builder_rejects_exact_forged_timestamp_for_partial_and_full_pair(
+    include_pair_mate: bool,
+) -> None:
+    forged_received = _forged_timestamp(
+        value_s=-1,
+        clock_id="",
+        domain="endpoint",
+        kind="endpoint_request_received",
+        provenance="forged endpoint receive",
+    )
+    forged_start = (
+        _forged_timestamp(
+            value_s=2,
+            clock_id="",
+            domain="endpoint",
+            kind="endpoint_service_start",
+            provenance="forged endpoint start",
+        )
+        if include_pair_mate
+        else None
+    )
+
+    with pytest.raises((TypeError, ValueError), match="timestamp value_s|clock_id"):
+        build_runtime_telemetry(
+            endpoint_request_received=forged_received,
+            endpoint_service_start=forged_start,
+        )
+
+
 def test_runtime_telemetry_report_is_frozen() -> None:
     report = build_runtime_telemetry()
 
@@ -757,6 +895,96 @@ def test_component_serialization_preserves_semantic_identity() -> None:
     component = build_runtime_telemetry().endpoint.queue
 
     assert component.as_dict()["semantic"] == "endpoint.queue"
+
+
+@pytest.mark.parametrize(
+    ("value_s", "status", "provenance", "match"),
+    [
+        (-1, "observed", "source", "value_s"),
+        (1, "invented", "source", "status"),
+        (1, "observed", "", "provenance"),
+    ],
+)
+def test_container_rejects_exact_component_forged_without_initialization(
+    value_s: object,
+    status: object,
+    provenance: object,
+    match: str,
+) -> None:
+    empty = build_runtime_telemetry()
+    forged = object.__new__(type(empty.endpoint.queue))
+    object.__setattr__(forged, "value_s", value_s)
+    object.__setattr__(forged, "status", status)
+    object.__setattr__(forged, "provenance", provenance)
+
+    with pytest.raises((TypeError, ValueError), match=match):
+        EndpointTelemetry(
+            queue=forged,
+            model_service=empty.endpoint.model_service,
+            generation=empty.endpoint.generation,
+        )
+    with pytest.raises((TypeError, ValueError), match=match):
+        forged.as_dict()
+
+
+def test_container_rejects_exact_component_with_missing_fields() -> None:
+    empty = build_runtime_telemetry()
+    forged = object.__new__(type(empty.endpoint.queue))
+
+    with pytest.raises((TypeError, ValueError), match="missing"):
+        EndpointTelemetry(
+            queue=forged,
+            model_service=empty.endpoint.model_service,
+            generation=empty.endpoint.generation,
+        )
+
+
+def test_top_report_revalidates_exact_nested_container_contents() -> None:
+    empty = build_runtime_telemetry()
+    forged = object.__new__(type(empty.endpoint.queue))
+    object.__setattr__(forged, "value_s", -1)
+    object.__setattr__(forged, "status", "observed")
+    object.__setattr__(forged, "provenance", "nested raw forgery")
+    object.__setattr__(empty.endpoint, "queue", forged)
+
+    with pytest.raises(ValueError, match="value_s"):
+        RuntimeTelemetryReport(
+            harness=empty.harness,
+            client=empty.client,
+            endpoint=empty.endpoint,
+            game=empty.game,
+        )
+
+
+def test_top_report_rejects_exact_nested_container_with_missing_fields_stably() -> None:
+    empty = build_runtime_telemetry()
+    forged_endpoint = object.__new__(EndpointTelemetry)
+
+    with pytest.raises((TypeError, ValueError), match="missing"):
+        RuntimeTelemetryReport(
+            harness=empty.harness,
+            client=empty.client,
+            endpoint=forged_endpoint,
+            game=empty.game,
+        )
+
+
+def test_top_report_uses_nonvirtual_nested_revalidation() -> None:
+    empty = build_runtime_telemetry()
+    forged = object.__new__(type(empty.endpoint.queue))
+    object.__setattr__(forged, "value_s", -1)
+    object.__setattr__(forged, "status", "observed")
+    object.__setattr__(forged, "provenance", "nonvirtual probe")
+    object.__setattr__(empty.endpoint, "queue", forged)
+    object.__setattr__(empty.endpoint, "__post_init__", lambda: None)
+
+    with pytest.raises(ValueError, match="value_s"):
+        RuntimeTelemetryReport(
+            harness=empty.harness,
+            client=empty.client,
+            endpoint=empty.endpoint,
+            game=empty.game,
+        )
 
 
 @pytest.mark.parametrize(

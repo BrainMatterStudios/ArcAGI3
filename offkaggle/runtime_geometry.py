@@ -13,12 +13,19 @@ from typing import Iterable, Literal
 
 
 def _finite_nonnegative(value: object, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"{field} must be a real number, not a boolean")
+    if type(value) not in (int, float):
+        raise TypeError(f"{field} must be an exact built-in int or float")
     number = float(value)
     if not math.isfinite(number) or number < 0:
         raise ValueError(f"{field} must be finite and nonnegative")
     return number
+
+
+def _raw_attribute(value: object, field: str, owner: str) -> object:
+    try:
+        return object.__getattribute__(value, field)
+    except AttributeError as exc:
+        raise ValueError(f"{owner} is missing required field {field!r}") from exc
 
 
 @dataclass(frozen=True)
@@ -28,17 +35,26 @@ class JobDuration:
     arm: str | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, str):
-            raise TypeError("name must be a string")
-        if not self.name.strip():
-            raise ValueError("name must be nonblank")
-        seconds = _finite_nonnegative(self.seconds, "seconds")
+        _, seconds, _ = _validate_job_duration_raw(self)
         object.__setattr__(self, "seconds", seconds)
-        if self.arm is not None:
-            if not isinstance(self.arm, str):
-                raise TypeError("arm must be a string or None")
-            if not self.arm.strip():
-                raise ValueError("arm must be nonblank when provided")
+
+
+def _validate_job_duration_raw(
+    value: object,
+) -> tuple[str, float, str | None]:
+    if type(value) is not JobDuration:
+        raise TypeError("job must be an exact JobDuration value")
+    name = _nonblank_string(
+        _raw_attribute(value, "name", "JobDuration"),
+        "name",
+    )
+    seconds = _finite_nonnegative(
+        _raw_attribute(value, "seconds", "JobDuration"),
+        "seconds",
+    )
+    arm_raw = _raw_attribute(value, "arm", "JobDuration")
+    arm = None if arm_raw is None else _nonblank_string(arm_raw, "arm")
+    return name, seconds, arm
 
 
 @dataclass(frozen=True)
@@ -114,9 +130,9 @@ _TELEMETRY_STATUSES = {
     "unknown_missing_timestamp",
 }
 def _nonblank_string(value: object, field: str) -> str:
-    if not isinstance(value, str):
-        raise TypeError(f"{field} must be a string")
-    if not value.strip():
+    if type(value) is not str:
+        raise TypeError(f"{field} must be an exact built-in str")
+    if not str.strip(value):
         raise ValueError(f"{field} must be nonblank")
     return value
 
@@ -138,11 +154,17 @@ class TelemetryComponent:
         return semantic
 
     def as_dict(self) -> dict[str, float | str | None]:
+        semantic = self.semantic
+        value_s, status, provenance = _validate_component_raw(
+            self,
+            semantic,
+            semantic,
+        )
         return {
-            "value_s": self.value_s,
-            "status": self.status,
-            "provenance": self.provenance,
-            "semantic": self.semantic,
+            "value_s": value_s,
+            "status": status,
+            "provenance": provenance,
+            "semantic": semantic,
         }
 
 
@@ -222,6 +244,45 @@ _SEMANTIC_BY_COMPONENT_TYPE = {
 _TELEMETRY_CONSTRUCTION_TOKEN = object()
 
 
+def _validate_component_raw(
+    value: object,
+    expected_semantic: TelemetrySemantic,
+    field_name: str,
+) -> tuple[float | None, TelemetryStatus, str]:
+    expected_type = _COMPONENT_TYPE_BY_SEMANTIC[expected_semantic]
+    if type(value) is not expected_type:
+        actual_semantic = _SEMANTIC_BY_COMPONENT_TYPE.get(type(value))
+        if actual_semantic is None:
+            raise TypeError(
+                f"{field_name} must be the exact sealed component type for "
+                f"{expected_semantic!r}"
+            )
+        raise ValueError(
+            f"{field_name} requires exact component type for semantic "
+            f"{expected_semantic!r}, got {actual_semantic!r}"
+        )
+
+    status_raw = _raw_attribute(value, "status", field_name)
+    if type(status_raw) is not str:
+        raise TypeError(f"{field_name} status must be an exact built-in str")
+    if status_raw not in _TELEMETRY_STATUSES:
+        raise ValueError(f"{field_name} has unsupported status {status_raw!r}")
+    provenance = _nonblank_string(
+        _raw_attribute(value, "provenance", field_name),
+        f"{field_name} provenance",
+    )
+    value_raw = _raw_attribute(value, "value_s", field_name)
+    if status_raw == "unknown_missing_timestamp":
+        if value_raw is not None:
+            raise ValueError(f"{field_name} unknown status must not carry value_s")
+        value_s: float | None = None
+    else:
+        if value_raw is None:
+            raise ValueError(f"{field_name} known status requires value_s")
+        value_s = _finite_nonnegative(value_raw, f"{field_name} value_s")
+    return value_s, status_raw, provenance
+
+
 def _make_component(
     semantic: TelemetrySemantic,
     value_s: float | None,
@@ -251,6 +312,7 @@ def _make_component(
     object.__setattr__(instance, "value_s", value)
     object.__setattr__(instance, "status", status)
     object.__setattr__(instance, "provenance", source)
+    _validate_component_raw(instance, semantic, semantic)
     return instance
 
 
@@ -263,17 +325,8 @@ class Timestamp:
     provenance: str
 
     def __post_init__(self) -> None:
-        value = _finite_nonnegative(self.value_s, "timestamp value_s")
+        value, _, _, _, _ = _validate_timestamp_raw(self)
         object.__setattr__(self, "value_s", value)
-        _nonblank_string(self.clock_id, "clock_id")
-        if self.domain not in _TIMESTAMP_KINDS_BY_DOMAIN:
-            raise ValueError(f"unsupported timestamp domain: {self.domain!r}")
-        if self.kind not in _TIMESTAMP_KINDS_BY_DOMAIN[self.domain]:
-            raise ValueError(
-                f"timestamp kind {self.kind!r} does not belong to domain "
-                f"{self.domain!r}"
-            )
-        _nonblank_string(self.provenance, "provenance")
 
 
 TimestampDomain = Literal["harness", "client", "endpoint", "game"]
@@ -307,6 +360,40 @@ _TIMESTAMP_KINDS_BY_DOMAIN: dict[str, frozenset[str]] = {
     ),
     "game": frozenset({"game_lifecycle_start", "game_lifecycle_end"}),
 }
+
+
+def _validate_timestamp_raw(
+    value: object,
+) -> tuple[float, str, str, str, str]:
+    if type(value) is not Timestamp:
+        raise TypeError("timestamp must be an exact Timestamp value")
+    value_s = _finite_nonnegative(
+        _raw_attribute(value, "value_s", "Timestamp"),
+        "timestamp value_s",
+    )
+    clock_id = _nonblank_string(
+        _raw_attribute(value, "clock_id", "Timestamp"),
+        "clock_id",
+    )
+    domain = _nonblank_string(
+        _raw_attribute(value, "domain", "Timestamp"),
+        "domain",
+    )
+    kind = _nonblank_string(
+        _raw_attribute(value, "kind", "Timestamp"),
+        "kind",
+    )
+    provenance = _nonblank_string(
+        _raw_attribute(value, "provenance", "Timestamp"),
+        "provenance",
+    )
+    if domain not in _TIMESTAMP_KINDS_BY_DOMAIN:
+        raise ValueError(f"unsupported timestamp domain: {domain!r}")
+    if kind not in _TIMESTAMP_KINDS_BY_DOMAIN[domain]:
+        raise ValueError(
+            f"timestamp kind {kind!r} does not belong to domain {domain!r}"
+        )
+    return value_s, clock_id, domain, kind, provenance
 _AUTHORIZED_DURATION_PAIRS: dict[tuple[str, str, str], TelemetrySemantic] = {
     ("harness", "harness_wait_start", "harness_slot_launch"): "harness.slot_delay",
     (
@@ -339,13 +426,19 @@ def _require_component(
     expected_semantic: TelemetrySemantic,
     field_name: str,
 ) -> None:
-    if not isinstance(value, TelemetryComponent):
-        raise TypeError(f"{field_name} must be a TelemetryComponent")
-    expected_type = _COMPONENT_TYPE_BY_SEMANTIC[expected_semantic]
-    if type(value) is not expected_type:
-        raise ValueError(
-            f"{field_name} requires exact component type for semantic "
-            f"{expected_semantic!r}, got {value.semantic!r}"
+    _validate_component_raw(value, expected_semantic, field_name)
+
+
+def _validate_container_components(
+    value: object,
+    owner: str,
+    fields: tuple[tuple[str, TelemetrySemantic], ...],
+) -> None:
+    for field_name, semantic in fields:
+        _require_component(
+            _raw_attribute(value, field_name, owner),
+            semantic,
+            semantic,
         )
 
 
@@ -357,21 +450,15 @@ class HarnessTelemetry:
     slot_active: TelemetryComponent
 
     def __post_init__(self) -> None:
-        _require_component(
-            self.slot_launch,
-            "harness.slot_launch",
-            "harness.slot_launch",
-        )
-        _require_component(
-            self.slot_completion,
-            "harness.slot_completion",
-            "harness.slot_completion",
-        )
-        _require_component(self.slot_delay, "harness.slot_delay", "harness.slot_delay")
-        _require_component(
-            self.slot_active,
-            "harness.slot_active",
-            "harness.slot_active",
+        _validate_container_components(
+            self,
+            "HarnessTelemetry",
+            (
+                ("slot_launch", "harness.slot_launch"),
+                ("slot_completion", "harness.slot_completion"),
+                ("slot_delay", "harness.slot_delay"),
+                ("slot_active", "harness.slot_active"),
+            ),
         )
 
 
@@ -382,13 +469,15 @@ class ClientTelemetry:
     round_trip: TelemetryComponent
 
     def __post_init__(self) -> None:
-        _require_component(
-            self.request_start,
-            "client.request_start",
-            "client.request_start",
+        _validate_container_components(
+            self,
+            "ClientTelemetry",
+            (
+                ("request_start", "client.request_start"),
+                ("response", "client.response"),
+                ("round_trip", "client.round_trip"),
+            ),
         )
-        _require_component(self.response, "client.response", "client.response")
-        _require_component(self.round_trip, "client.round_trip", "client.round_trip")
 
 
 @dataclass(frozen=True)
@@ -398,16 +487,14 @@ class EndpointTelemetry:
     generation: TelemetryComponent
 
     def __post_init__(self) -> None:
-        _require_component(self.queue, "endpoint.queue", "endpoint.queue")
-        _require_component(
-            self.model_service,
-            "endpoint.model_service",
-            "endpoint.model_service",
-        )
-        _require_component(
-            self.generation,
-            "endpoint.generation",
-            "endpoint.generation",
+        _validate_container_components(
+            self,
+            "EndpointTelemetry",
+            (
+                ("queue", "endpoint.queue"),
+                ("model_service", "endpoint.model_service"),
+                ("generation", "endpoint.generation"),
+            ),
         )
 
 
@@ -418,17 +505,15 @@ class GameTelemetry:
     end_to_end: TelemetryComponent
 
     def __post_init__(self) -> None:
-        _require_component(
-            self.lifecycle_start,
-            "game.lifecycle_start",
-            "game.lifecycle_start",
+        _validate_container_components(
+            self,
+            "GameTelemetry",
+            (
+                ("lifecycle_start", "game.lifecycle_start"),
+                ("lifecycle_end", "game.lifecycle_end"),
+                ("end_to_end", "game.end_to_end"),
+            ),
         )
-        _require_component(
-            self.lifecycle_end,
-            "game.lifecycle_end",
-            "game.lifecycle_end",
-        )
-        _require_component(self.end_to_end, "game.end_to_end", "game.end_to_end")
 
 
 @dataclass(frozen=True)
@@ -439,20 +524,56 @@ class RuntimeTelemetryReport:
     game: GameTelemetry
 
     def __post_init__(self) -> None:
-        for field_name, value, expected_type in (
-            ("harness", self.harness, HarnessTelemetry),
-            ("client", self.client, ClientTelemetry),
-            ("endpoint", self.endpoint, EndpointTelemetry),
-            ("game", self.game, GameTelemetry),
+        nested: list[object] = []
+        for field_name, expected_type in (
+            ("harness", HarnessTelemetry),
+            ("client", ClientTelemetry),
+            ("endpoint", EndpointTelemetry),
+            ("game", GameTelemetry),
         ):
+            value = _raw_attribute(self, field_name, "RuntimeTelemetryReport")
             if type(value) is not expected_type:
                 raise TypeError(
                     f"{field_name} must be a {expected_type.__name__} container"
                 )
-        self.harness.__post_init__()
-        self.client.__post_init__()
-        self.endpoint.__post_init__()
-        self.game.__post_init__()
+            nested.append(value)
+        _validate_container_components(
+            nested[0],
+            "HarnessTelemetry",
+            (
+                ("slot_launch", "harness.slot_launch"),
+                ("slot_completion", "harness.slot_completion"),
+                ("slot_delay", "harness.slot_delay"),
+                ("slot_active", "harness.slot_active"),
+            ),
+        )
+        _validate_container_components(
+            nested[1],
+            "ClientTelemetry",
+            (
+                ("request_start", "client.request_start"),
+                ("response", "client.response"),
+                ("round_trip", "client.round_trip"),
+            ),
+        )
+        _validate_container_components(
+            nested[2],
+            "EndpointTelemetry",
+            (
+                ("queue", "endpoint.queue"),
+                ("model_service", "endpoint.model_service"),
+                ("generation", "endpoint.generation"),
+            ),
+        )
+        _validate_container_components(
+            nested[3],
+            "GameTelemetry",
+            (
+                ("lifecycle_start", "game.lifecycle_start"),
+                ("lifecycle_end", "game.lifecycle_end"),
+                ("end_to_end", "game.end_to_end"),
+            ),
+        )
 
 
 def nearest_rank(observations: Iterable[float], percentile: float) -> float:
@@ -541,21 +662,23 @@ def derive_same_clock_duration(
 ) -> TelemetryComponent:
     """Derive a duration from one explicitly authorized semantic pair."""
 
-    if type(start) is not Timestamp or type(end) is not Timestamp:
-        raise TypeError("start and end must be exact Timestamp values")
+    start_value, start_clock, start_domain, start_kind, _ = _validate_timestamp_raw(
+        start
+    )
+    end_value, end_clock, end_domain, end_kind, _ = _validate_timestamp_raw(end)
     _nonblank_string(provenance, "provenance")
-    pair = (start.domain, start.kind, end.kind)
-    if start.domain != end.domain or pair not in _AUTHORIZED_DURATION_PAIRS:
+    pair = (start_domain, start_kind, end_kind)
+    if start_domain != end_domain or pair not in _AUTHORIZED_DURATION_PAIRS:
         raise ValueError(
             "duration endpoints do not form an authorized semantic pair"
         )
-    if start.clock_id != end.clock_id:
+    if start_clock != end_clock:
         raise ValueError("duration endpoints must use the same clock")
-    if end.value_s < start.value_s:
+    if end_value < start_value:
         raise ValueError("end timestamp cannot precede start timestamp")
     return _make_component(
         _AUTHORIZED_DURATION_PAIRS[pair],
-        end.value_s - start.value_s,
+        end_value - start_value,
         "derived_same_clock",
         provenance,
         _token=_TELEMETRY_CONSTRUCTION_TOKEN,
@@ -578,21 +701,22 @@ def _validate_typed_timestamp(
     expected_domain: TimestampDomain,
     expected_kind: TimestampKind,
     name: str,
-) -> None:
+) -> tuple[float, str, str, str, str] | None:
     if timestamp is None:
-        return
-    if type(timestamp) is not Timestamp:
-        raise TypeError(f"{name} must be an exact Timestamp or None")
-    if timestamp.domain != expected_domain:
+        return None
+    raw = _validate_timestamp_raw(timestamp)
+    _, _, domain, kind, _ = raw
+    if domain != expected_domain:
         raise ValueError(
             f"{name} must belong to domain {expected_domain!r}, got "
-            f"{timestamp.domain!r}"
+            f"{domain!r}"
         )
-    if timestamp.kind != expected_kind:
+    if kind != expected_kind:
         raise ValueError(
             f"{name} must have timestamp kind {expected_kind!r}, got "
-            f"{timestamp.kind!r}"
+            f"{kind!r}"
         )
+    return raw
 
 
 def _timestamp_component(
@@ -602,19 +726,20 @@ def _timestamp_component(
     expected_kind: TimestampKind,
     name: TelemetrySemantic,
 ) -> TelemetryComponent:
-    _validate_typed_timestamp(
+    raw = _validate_typed_timestamp(
         timestamp,
         expected_domain=expected_domain,
         expected_kind=expected_kind,
         name=name,
     )
-    if timestamp is None:
+    if raw is None:
         return _unknown_component(name)
+    value_s, _, _, _, provenance = raw
     return _make_component(
         name,
-        timestamp.value_s,
+        value_s,
         "observed",
-        timestamp.provenance,
+        provenance,
         _token=_TELEMETRY_CONSTRUCTION_TOKEN,
     )
 
@@ -879,34 +1004,33 @@ def schedule_fifo(
         )
 
     materialized = tuple(jobs)
-    if not all(type(job) is JobDuration for job in materialized):
-        raise TypeError("jobs must contain only exact JobDuration values")
-    names = [job.name for job in materialized]
+    validated_jobs = tuple(_validate_job_duration_raw(job) for job in materialized)
+    names = [name for name, _, _ in validated_jobs]
     if len(names) != len(set(names)):
         raise ValueError("job names must be unique within a schedule")
 
     slots = [(0.0, slot_index) for slot_index in range(concurrency)]
     heapq.heapify(slots)
     scheduled: list[ScheduledJob] = []
-    for index, job in enumerate(materialized):
+    for index, (name, seconds, arm) in enumerate(validated_jobs):
         launch_s, slot_index = heapq.heappop(slots)
-        completion_s = launch_s + job.seconds
+        completion_s = launch_s + seconds
         if not math.isfinite(completion_s):
             raise ValueError(
-                f"derived completion for job {job.name!r} must remain finite"
+                f"derived completion for job {name!r} must remain finite"
             )
-        if job.seconds > 0 and completion_s <= launch_s:
+        if seconds > 0 and completion_s <= launch_s:
             raise ValueError(
-                f"positive duration for job {job.name!r} must advance completion"
+                f"positive duration for job {name!r} must advance completion"
             )
         heapq.heappush(slots, (completion_s, slot_index))
         overshoot_s = max(0.0, completion_s - effective_deadline)
         scheduled.append(
             ScheduledJob(
                 input_index=index,
-                name=job.name,
-                arm=job.arm,
-                seconds=job.seconds,
+                name=name,
+                arm=arm,
+                seconds=seconds,
                 slot_index=slot_index,
                 harness_slot_launch_s=launch_s,
                 completion_s=completion_s,
