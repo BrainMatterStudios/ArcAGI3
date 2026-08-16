@@ -1427,6 +1427,112 @@ def test_randomized_receipts_require_exact_schedules_and_globally_unique_referen
         )
 
 
+def test_paired_groups_cannot_reuse_a_schedule_owner() -> None:
+    records = _paired_records((
+        _pair("paired-game-a", 31, 0.0, 1.0),
+        _pair("paired-game-b", 32, 0.0, 1.0),
+    ))
+    shared_schedule = tuple(
+        _attested_record(**{
+            **_run_body(record),
+            "schedule_id": "shared-paired-schedule",
+        })
+        for record in records
+    )
+
+    with pytest.raises(ValueError, match="schedule.*game/seed"):
+        decision._validate_replication_records(
+            shared_schedule, required_mode="paired", allowed_block_orders=("ABBA",),
+            verify_attestation=_valid_attestation,
+        )
+
+    assert decision._validate_replication_records(
+        records, required_mode="paired", allowed_block_orders=("ABBA",),
+        verify_attestation=_valid_attestation,
+    )[0] == "paired"
+
+
+def test_abba_groups_cannot_reuse_a_schedule_owner() -> None:
+    def group(game: str, seed: int, schedule: str, offset: int):
+        return tuple(
+            _attested_record(
+                run_id=f"abba-{game}-{index}", game_token=game, seed=seed, arm=arm,
+                endpoint_id=f"abba-endpoint-{offset + index}",
+                restart_id=f"abba-restart-{offset + index}", schedule_id=schedule,
+                order_position=index, order_scheme="ABBA", requested_seed=None,
+                server_seed_echo=None,
+                request_payload_sha256=hashlib.sha256(
+                    f"{game}-{index}".encode()
+                ).hexdigest(),
+                randomization_receipt=None,
+            )
+            for index, arm in enumerate(("control", "candidate", "candidate", "control"))
+        )
+
+    shared = (
+        *group("abba-game-a", 41, "shared-abba-schedule", 0),
+        *group("abba-game-b", 42, "shared-abba-schedule", 4),
+    )
+    with pytest.raises(ValueError, match="schedule.*game/seed"):
+        decision._validate_replication_records(
+            shared, required_mode="blocked", allowed_block_orders=("ABBA",),
+            verify_attestation=_valid_attestation,
+        )
+
+    distinct = (
+        *group("abba-game-a", 41, "abba-schedule-a", 0),
+        *group("abba-game-b", 42, "abba-schedule-b", 4),
+    )
+    assert decision._validate_replication_records(
+        distinct, required_mode="blocked", allowed_block_orders=("ABBA",),
+        verify_attestation=_valid_attestation,
+    )[0] == "blocked"
+
+
+def test_mixed_abba_and_randomized_groups_cannot_reuse_a_schedule_owner() -> None:
+    receipt = decision.RandomizationReceipt("mixed-reference", "mixed-tag")
+
+    def group(game: str, seed: int, scheme: str, offset: int):
+        arms = (
+            ("control", "candidate", "candidate", "control")
+            if scheme == "ABBA"
+            else ("candidate", "control", "candidate", "control")
+        )
+        return tuple(
+            _attested_record(
+                run_id=f"mixed-{game}-{index}", game_token=game, seed=seed, arm=arm,
+                endpoint_id=f"mixed-endpoint-{offset + index}",
+                restart_id=f"mixed-restart-{offset + index}",
+                schedule_id="shared-mixed-schedule", order_position=index,
+                order_scheme=scheme, requested_seed=None, server_seed_echo=None,
+                request_payload_sha256=hashlib.sha256(
+                    f"{game}-{index}".encode()
+                ).hexdigest(),
+                randomization_receipt=(
+                    receipt.opaque_reference if scheme == "randomized" else None
+                ),
+            )
+            for index, arm in enumerate(arms)
+        )
+
+    records = (
+        *group("mixed-abba", 51, "ABBA", 0),
+        *group("mixed-randomized", 52, "randomized", 4),
+    )
+    with pytest.raises(ValueError, match="schedule.*game/seed"):
+        decision._validate_replication_records(
+            records, required_mode="blocked",
+            allowed_block_orders=("ABBA", "randomized"),
+            verify_attestation=_valid_attestation,
+            randomization_receipts={"shared-mixed-schedule": receipt},
+            verify_randomization=lambda value, schedule, arms: (
+                value == receipt
+                and schedule == "shared-mixed-schedule"
+                and arms == ("candidate", "control", "candidate", "control")
+            ),
+        )
+
+
 @pytest.mark.parametrize(
     ("mode", "variant", "order_scheme"),
     [

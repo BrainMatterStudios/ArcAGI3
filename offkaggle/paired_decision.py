@@ -699,6 +699,18 @@ def _validate_replication_records(
         ):
             raise ValueError("run provenance is incomplete")
         grouped.setdefault((record.game_token, record.seed), []).append(record)
+    schedule_owners: dict[str, tuple[str, int]] = {}
+    for game_seed, group in grouped.items():
+        schedules = {record.schedule_id for record in group}
+        if len(schedules) != 1:
+            raise ValueError("game/seed schedule is inconsistent")
+        schedule = next(iter(schedules))
+        owner = schedule_owners.setdefault(schedule, game_seed)
+        if owner != game_seed:
+            raise ValueError(
+                "replication schedule (including randomized schedule) must have "
+                "exactly one game/seed owner"
+            )
     receipts = dict(randomization_receipts or {})
     used_randomized_schedules = {
         record.schedule_id for record in records
