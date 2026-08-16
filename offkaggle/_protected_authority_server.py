@@ -345,6 +345,24 @@ class AuthorityState:
         self._validate_committed_plan(request, stored["plan"])
         return stored
 
+    def _exact_permit_for_request(
+        self, request: decision.ProtectedEvaluationRequest,
+        permit: decision.EvaluationPermit, *, state: str,
+    ) -> dict[str, Any]:
+        stored = self.permits.get(permit.opaque_reference)
+        if (
+            stored is None
+            or stored["state"] != state
+            or stored["body"]["reference"] != permit.opaque_reference
+            or stored["body"]["request"] != asdict(request)
+            or not hmac.compare_digest(stored["tag"], self.tag(stored["body"]))
+            or not hmac.compare_digest(stored["tag"], permit.authorization_tag)
+            or stored["plan"] != stored["body"].get("replication_plan")
+        ):
+            raise ValueError("protected evaluation rejected")
+        self._validate_committed_plan(request, stored["plan"])
+        return stored
+
     def _validate_committed_plan(
         self, request: decision.ProtectedEvaluationRequest, plan: Any,
     ) -> None:
@@ -405,10 +423,17 @@ class AuthorityState:
 
     def seal_observations(self, payload: dict[str, Any]) -> dict[str, str]:
         item = _exact(
-            payload, {"request", "recipes", "substitute_identity"}, "observation payload"
+            payload,
+            {"request", "permit", "recipes", "substitute_identity"},
+            "observation payload",
         )
         request = _request(item["request"])
-        permit = self._permit_for_request(request, state="authorized")
+        supplied_permit = _opaque(
+            item["permit"], decision.EvaluationPermit, "evaluation permit"
+        )
+        permit = self._exact_permit_for_request(
+            request, supplied_permit, state="authorized"
+        )
         recipes = item["recipes"]
         if not isinstance(recipes, list) or len(recipes) != request.expected_game_count:
             raise ValueError("invalid score recipe")
@@ -434,6 +459,11 @@ class AuthorityState:
                 **recipe,
             })
         parsed_pairs = decision._pairs_from_payload(rows)
+        if (
+            len(rows) != request.expected_game_count
+            or tuple(row["game_id"] for row in rows) != identities
+        ):
+            raise ValueError("protected evaluation rejected")
         expected_metrics = set(request.reliability_metric_names)
         if any(
             set(pair.control_reliability) != expected_metrics
@@ -918,6 +948,7 @@ class AuthorityState:
             stored_permit = self.permits.get(permit.opaque_reference)
             if (
                 stored_permit is None or stored_permit["state"] != "replicated"
+                or stored_permit["body"]["reference"] != permit.opaque_reference
                 or stored_permit["body"]["request"] != asdict(request)
                 or stored_permit["observation_reference"] != observation.opaque_reference
                 or stored_permit["replication_reference"] != replication.opaque_reference
@@ -927,51 +958,62 @@ class AuthorityState:
                 or not hmac.compare_digest(stored_permit["tag"], permit.authorization_tag)
             ):
                 raise ValueError("protected evaluation rejected")
+            stored_observation = self.observations.get(observation.opaque_reference)
+            stored_replication = self.replications.get(replication.opaque_reference)
+            if stored_observation is None or stored_replication is None:
+                raise ValueError("protected evaluation rejected")
+            observation_body, observation_tag = stored_observation
+            replication_body, replication_tag = stored_replication
+            if (
+                observation_body["reference"] != observation.opaque_reference
+                or observation_body["request"] != asdict(request)
+                or not hmac.compare_digest(observation_tag, self.tag(observation_body))
+                or not hmac.compare_digest(
+                    observation_tag, observation.authorization_tag
+                )
+                or replication_body["reference"] != replication.opaque_reference
+                or replication_body["request"] != asdict(request)
+                or replication_body["observation_reference"]
+                != observation.opaque_reference
+                or not hmac.compare_digest(replication_tag, self.tag(replication_body))
+                or not hmac.compare_digest(
+                    replication_tag, replication.authorization_tag
+                )
+            ):
+                raise ValueError("protected evaluation rejected")
+            panel_ids = self.panels.get((
+                request.panel_reference, request.panel_commitment, request.panel_role
+            ))
+            rows = observation_body["payload"]
+            observed_ids = tuple(row["game_id"] for row in rows)
+            if (
+                panel_ids is None or len(rows) != request.expected_game_count
+                or observed_ids != panel_ids
+                or request.panel_role == "official_validation" and len(rows) != 18
+            ):
+                raise ValueError("protected evaluation rejected")
+            spec = decision.DecisionSpec.from_canonical_payload(
+                stored_permit["body"]["spec"]
+            )
+            if (
+                decision.canonical_spec_sha256(stored_permit["body"]["spec"])
+                != request.decision_spec_sha256
+                or tuple(name for name, _ in spec.reliability_noninferiority_margins)
+                != request.reliability_metric_names
+                or spec.interval_level + 1e-15 < 1 - request.authorized_alpha
+            ):
+                raise ValueError("protected evaluation rejected")
+            pairs = decision._pairs_from_payload(rows)
+            if replication_body["observations"] != sorted(
+                [pair.game_id, pair.seed] for pair in pairs
+            ):
+                raise ValueError("protected evaluation rejected")
             stored_permit["state"] = "consumed"
             self.append("consume_evaluation", permit_reference=permit.opaque_reference)
 
         fault = self.faults.get(permit.opaque_reference)
         if fault == "compute":
             raise RuntimeError("synthetic computation failure")
-        stored_observation = self.observations.get(observation.opaque_reference)
-        stored_replication = self.replications.get(replication.opaque_reference)
-        if stored_observation is None or stored_replication is None:
-            raise ValueError("protected evaluation rejected")
-        observation_body, observation_tag = stored_observation
-        replication_body, replication_tag = stored_replication
-        if (
-            observation_body["request"] != asdict(request)
-            or not hmac.compare_digest(observation_tag, observation.authorization_tag)
-            or replication_body["request"] != asdict(request)
-            or replication_body["observation_reference"] != observation.opaque_reference
-            or not hmac.compare_digest(replication_tag, replication.authorization_tag)
-        ):
-            raise ValueError("protected evaluation rejected")
-        panel_ids = self.panels.get((
-            request.panel_reference, request.panel_commitment, request.panel_role
-        ))
-        rows = observation_body["payload"]
-        observed_ids = tuple(sorted(row["game_id"] for row in rows))
-        if (
-            panel_ids is None or len(rows) != request.expected_game_count
-            or observed_ids != tuple(sorted(panel_ids))
-            or request.panel_role == "official_validation" and len(rows) != 18
-        ):
-            raise ValueError("protected evaluation rejected")
-        spec = decision.DecisionSpec.from_canonical_payload(stored_permit["body"]["spec"])
-        if (
-            decision.canonical_spec_sha256(stored_permit["body"]["spec"])
-            != request.decision_spec_sha256
-            or tuple(name for name, _ in spec.reliability_noninferiority_margins)
-            != request.reliability_metric_names
-            or spec.interval_level + 1e-15 < 1 - request.authorized_alpha
-        ):
-            raise ValueError("protected evaluation rejected")
-        pairs = decision._pairs_from_payload(rows)
-        if replication_body["observations"] != sorted(
-            [pair.game_id, pair.seed] for pair in pairs
-        ):
-            raise ValueError("protected evaluation rejected")
         report = decision._evaluate_open_pairs(
             pairs, decision_spec=spec, panel_role=request.panel_role,
             replication_mode=replication_body["mode"],

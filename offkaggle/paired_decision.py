@@ -686,6 +686,10 @@ def _validate_replication_records(
             raise ValueError("run attestation is invalid")
         if record.arm not in {"control", "candidate"}:
             raise ValueError("run arm is invalid")
+        if record.order_scheme != "randomized" and record.randomization_receipt is not None:
+            raise ValueError(
+                "nonrandomized runs must not carry a randomization receipt"
+            )
         if (
             any(not value for value in (
                 record.run_id, record.game_token, record.endpoint_id,
@@ -710,6 +714,7 @@ def _validate_replication_records(
         or len(set(receipt_references)) != len(receipt_references)
     ):
         raise ValueError("randomization receipts must have globally unique references")
+    randomized_schedules: set[str] = set()
     deterministic = all(record.requested_seed is not None for record in records)
     if deterministic:
         for group in grouped.values():
@@ -755,6 +760,11 @@ def _validate_replication_records(
                 if "randomized" not in frozen_orders:
                     raise ValueError("realized order violates the frozen block order")
                 schedule = ordered[0].schedule_id
+                if schedule in randomized_schedules:
+                    raise ValueError(
+                        "randomized schedules must be globally unique per game/seed group"
+                    )
+                randomized_schedules.add(schedule)
                 receipt = receipts.get(schedule)
                 if (
                     receipt is None
