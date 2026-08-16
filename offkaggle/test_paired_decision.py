@@ -349,12 +349,39 @@ class _ExternalAuthorityFixture:
         )
 
     def issue_replication(
-        self, request, observation, records, *, randomization_receipts=None
+        self, request, observation, *, mode: str = "paired",
+        order_scheme: str = "ABBA", randomization_receipts=(),
     ):
-        del records, randomization_receipts
+        opaque_records = self.issue_test_records(
+            request, observation, mode=mode, order_scheme=order_scheme,
+        )
+        return self.issue_replication_from_records(
+            request, observation, opaque_records,
+            randomization_receipts=randomization_receipts,
+        )
+
+    def issue_test_records(
+        self, request, observation, *, mode: str, variant: str = "valid",
+        order_scheme: str = "ABBA",
+    ):
+        return self._admin(
+            "issue_test_records",
+            {
+                "request": _wire(request), "observation": _wire(observation),
+                "mode": mode, "variant": variant, "order_scheme": order_scheme,
+            },
+        )["records"]
+
+    def issue_replication_from_records(
+        self, request, observation, records, *, randomization_receipts=(),
+    ):
         result = self._admin(
             "issue_replication",
-            {"request": _wire(request), "observation": _wire(observation)},
+            {
+                "request": _wire(request), "observation": _wire(observation),
+                "records": records,
+                "randomization_receipts": list(randomization_receipts),
+            },
         )
         return decision.ReplicationReceipt(**result)
 
@@ -407,9 +434,7 @@ def _workflow(pairs=None, *, role="official_validation", spec=None):
         spec_payload=spec.to_canonical_payload(),
     )
     observation = authority.seal_observations(request, pairs)
-    replication = authority.issue_replication(
-        request, observation, _paired_records(pairs)
-    )
+    replication = authority.issue_replication(request, observation)
     return {
         "authority": authority, "client": authority.client(),
         "validator": authority.validator(), "handle": handle, "request": request,
@@ -872,7 +897,7 @@ def test_official_evaluation_rejects_identity_substitution_at_the_same_count() -
         workflow["request"], tuple(substituted)
     )
     replication = workflow["authority"].issue_replication(
-        workflow["request"], observation, _paired_records(tuple(substituted))
+        workflow["request"], observation
     )
     with pytest.raises(ValueError, match="rejected"):
         _run(workflow, observation=observation, replication=replication)
@@ -959,7 +984,7 @@ def test_external_authority_snapshots_the_canonical_spec_payload() -> None:
     )
     payload["minimum_effect"] = 999.0
     observation = authority.seal_observations(request, pairs)
-    replication = authority.issue_replication(request, observation, _paired_records(pairs))
+    replication = authority.issue_replication(request, observation)
     receipt = evaluate_blocked_delta(
         request, permit, observation, replication, service=authority.client()
     )
@@ -1169,6 +1194,201 @@ def test_randomized_block_order_requires_independent_attestation() -> None:
             verify_attestation=_valid_attestation,
             randomization_receipts={"random-schedule": order_receipt},
             verify_randomization=authority._verify_randomization,
+        )
+
+
+@pytest.mark.parametrize(
+    ("mode", "variant", "order_scheme"),
+    [
+        ("paired", "forged", "ABBA"),
+        ("paired", "wrong_seed", "ABBA"),
+        ("blocked", "confounded", "ABBA"),
+        ("blocked", "wrong_order", "ABBA"),
+    ],
+)
+def test_protected_replication_rejects_invalid_child_owned_provenance(
+    mode, variant, order_scheme
+) -> None:
+    workflow = _workflow(spec=_spec(
+        candidate_budget=1, replication_requirement="paired",
+        allowed_block_orders=(order_scheme,),
+    ))
+    records = workflow["authority"].issue_test_records(
+        workflow["request"], workflow["observation"], mode=mode,
+        variant=variant, order_scheme=order_scheme,
+    )
+    with pytest.raises(ValueError):
+        workflow["authority"].issue_replication_from_records(
+            workflow["request"], workflow["observation"], records,
+        )
+
+
+def test_protected_replication_rejects_empty_and_forged_record_receipts() -> None:
+    workflow = _workflow()
+    with pytest.raises(ValueError):
+        workflow["authority"].issue_replication_from_records(
+            workflow["request"], workflow["observation"], [],
+        )
+    records = workflow["authority"].issue_test_records(
+        workflow["request"], workflow["observation"], mode="paired",
+    )
+    assert records and all(
+        set(record) == {"opaque_reference", "authorization_tag"}
+        for record in records
+    )
+    assert not any(
+        f'"{key}"' in json.dumps(records)
+        for key in ("game_token", "seed", "run_id", "endpoint_id", "attestation")
+    )
+    forged = [dict(record) for record in records]
+    forged[0]["authorization_tag"] = "0" * 64
+    with pytest.raises(ValueError):
+        workflow["authority"].issue_replication_from_records(
+            workflow["request"], workflow["observation"], forged,
+        )
+
+
+def test_protected_replication_record_boundary_is_exact_bounded_and_observation_bound() -> None:
+    workflow = _workflow()
+    records = workflow["authority"].issue_test_records(
+        workflow["request"], workflow["observation"], mode="paired",
+    )
+    smuggled = [dict(record) for record in records]
+    smuggled[0]["record"] = {"game_token": "should-never-cross-the-boundary"}
+    with pytest.raises(ValueError):
+        workflow["authority"].issue_replication_from_records(
+            workflow["request"], workflow["observation"], smuggled,
+        )
+    with pytest.raises(ValueError):
+        workflow["authority"].issue_replication_from_records(
+            workflow["request"], workflow["observation"], records * 3,
+        )
+
+    second_observation = workflow["authority"].seal_observations(
+        workflow["request"], workflow["pairs"],
+    )
+    with pytest.raises(ValueError):
+        workflow["authority"].issue_replication_from_records(
+            workflow["request"], second_observation, records,
+        )
+
+
+def test_protected_replication_randomization_boundary_is_exact() -> None:
+    workflow = _workflow()
+    records = workflow["authority"].issue_test_records(
+        workflow["request"], workflow["observation"], mode="blocked",
+        order_scheme="randomized",
+    )
+    receipt = workflow["authority"].issue_randomization(
+        "schedule-0", ("candidate", "control", "candidate", "control"),
+    )
+    with pytest.raises(ValueError):
+        workflow["authority"].issue_replication_from_records(
+            workflow["request"], workflow["observation"], records,
+            randomization_receipts=[{
+                "schedule": "schedule-0", "receipt": _wire(receipt),
+                "unexpected": True,
+            }],
+        )
+
+
+def test_protected_randomized_block_rejects_missing_randomization_receipts() -> None:
+    workflow = _workflow(
+        spec=_spec(
+            candidate_budget=1, replication_requirement="paired",
+            allowed_block_orders=("randomized",),
+        )
+    )
+    records = workflow["authority"].issue_test_records(
+        workflow["request"], workflow["observation"], mode="blocked",
+        order_scheme="randomized",
+    )
+    with pytest.raises(ValueError):
+        workflow["authority"].issue_replication_from_records(
+            workflow["request"], workflow["observation"], records,
+        )
+
+
+def test_protected_randomized_block_validates_complete_child_attestation_set() -> None:
+    authority = _ExternalAuthorityFixture()
+    pairs = _official_pairs()
+    handle = authority.register_panel(
+        "official_validation", tuple(pair.game_id for pair in pairs)
+    )
+    spec = _spec(
+        candidate_budget=1, replication_requirement="blocked",
+        allowed_block_orders=("randomized",),
+    )
+    request, permit = authority.preregister(
+        handle, role="official_validation", candidate_id="candidate-randomized",
+        control_id="control", spec_payload=spec.to_canonical_payload(),
+    )
+    observation = authority.seal_observations(request, pairs)
+    records = authority.issue_test_records(
+        request, observation, mode="blocked", order_scheme="randomized",
+    )
+    arms = ("candidate", "control", "candidate", "control")
+    randomizations = [
+        {
+            "schedule": f"schedule-{index}",
+            "receipt": _wire(authority.issue_randomization(f"schedule-{index}", arms)),
+        }
+        for index in range(len(pairs))
+    ]
+    replication = authority.issue_replication_from_records(
+        request, observation, records, randomization_receipts=randomizations,
+    )
+    receipt = evaluate_blocked_delta(
+        request, permit, observation, replication, service=authority.client(),
+    )
+    report = decision.validate_aggregate_decision(
+        request, receipt, validator=authority.validator(),
+    )
+    assert report["replication"] == {"mode": "blocked", "verified": True}
+
+
+def test_protected_replication_enforces_frozen_mode_and_reports_validated_mode() -> None:
+    paired = _workflow(spec=_spec(candidate_budget=1, replication_requirement="paired"))
+    paired_receipt = _run(paired)
+    assert _validated_report(paired, paired_receipt)["replication"]["mode"] == "paired"
+
+    blocked_spec = _spec(
+        candidate_budget=1, replication_requirement="blocked",
+        allowed_block_orders=("ABBA",),
+    )
+    authority = _ExternalAuthorityFixture()
+    pairs = _official_pairs()
+    handle = authority.register_panel(
+        "official_validation", tuple(pair.game_id for pair in pairs)
+    )
+    request, permit = authority.preregister(
+        handle, role="official_validation", candidate_id="candidate-blocked",
+        control_id="control", spec_payload=blocked_spec.to_canonical_payload(),
+    )
+    observation = authority.seal_observations(request, pairs)
+    blocked_records = authority.issue_test_records(
+        request, observation, mode="blocked", order_scheme="ABBA",
+    )
+    replication = authority.issue_replication_from_records(
+        request, observation, blocked_records,
+    )
+    receipt = evaluate_blocked_delta(
+        request, permit, observation, replication, service=authority.client(),
+    )
+    report = decision.validate_aggregate_decision(
+        request, receipt, validator=authority.validator(),
+    )
+    assert report["replication"]["mode"] == "blocked"
+
+    paired_only = _workflow(
+        spec=_spec(candidate_budget=1, replication_requirement="paired")
+    )
+    incompatible = paired_only["authority"].issue_test_records(
+        paired_only["request"], paired_only["observation"], mode="blocked",
+    )
+    with pytest.raises(ValueError):
+        paired_only["authority"].issue_replication_from_records(
+            paired_only["request"], paired_only["observation"], incompatible,
         )
 
 

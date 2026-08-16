@@ -116,6 +116,28 @@ def _aggregate_receipt(value: Any) -> decision.AggregateDecisionReceipt:
     return decision.AggregateDecisionReceipt(**item)
 
 
+def _opaque_record(value: Any) -> dict[str, str]:
+    item = _exact(value, {"opaque_reference", "authorization_tag"}, "run record receipt")
+    if (
+        not isinstance(item["opaque_reference"], str)
+        or not item["opaque_reference"]
+        or not isinstance(item["authorization_tag"], str)
+        or len(item["authorization_tag"]) != 64
+    ):
+        raise ValueError("invalid run record receipt")
+    return item
+
+
+def _run_record(value: Any) -> decision.RunRecord:
+    item = _exact(value, {
+        "run_id", "game_token", "seed", "arm", "endpoint_id", "restart_id",
+        "schedule_id", "order_position", "order_scheme", "requested_seed",
+        "server_seed_echo", "request_payload_sha256", "randomization_receipt",
+        "attestation",
+    }, "run record")
+    return decision.RunRecord(**item)
+
+
 class AuthorityState:
     def __init__(self) -> None:
         self.key = secrets.token_bytes(32)
@@ -126,6 +148,7 @@ class AuthorityState:
         self.registrations: set[tuple[str, str, str]] = set()
         self.permits: dict[str, dict[str, Any]] = {}
         self.observations: dict[str, tuple[dict[str, Any], str]] = {}
+        self.run_records: dict[str, tuple[dict[str, Any], str]] = {}
         self.replications: dict[str, tuple[dict[str, Any], str]] = {}
         self.randomizations: dict[str, tuple[dict[str, Any], str]] = {}
         self.completions: dict[str, dict[str, Any]] = {}
@@ -239,26 +262,208 @@ class AuthorityState:
         self.observations[reference] = (body, tag)
         return {"opaque_reference": reference, "authorization_tag": tag}
 
-    def issue_replication(self, payload: dict[str, Any]) -> dict[str, str]:
-        item = _exact(payload, {"request", "observation"}, "replication payload")
+    def _stored_observation(
+        self, request: decision.ProtectedEvaluationRequest,
+        observation: decision.ObservationReceipt,
+    ) -> dict[str, Any]:
+        stored = self.observations.get(observation.opaque_reference)
+        if stored is None:
+            raise ValueError("protected evaluation rejected")
+        body, tag = stored
+        if (
+            body["request"] != asdict(request)
+            or not hmac.compare_digest(observation.authorization_tag, tag)
+            or not hmac.compare_digest(tag, self.tag(body))
+        ):
+            raise ValueError("protected evaluation rejected")
+        return body
+
+    def _spec_for_request(
+        self, request: decision.ProtectedEvaluationRequest,
+    ) -> decision.DecisionSpec:
+        matches = [
+            stored["body"]["spec"] for stored in self.permits.values()
+            if (
+                stored["body"]["request"] == asdict(request)
+                and stored["state"] == "authorized"
+            )
+        ]
+        if len(matches) != 1:
+            raise ValueError("protected evaluation rejected")
+        spec = decision.DecisionSpec.from_canonical_payload(matches[0])
+        if spec.sha256 != request.decision_spec_sha256:
+            raise ValueError("protected evaluation rejected")
+        return spec
+
+    def _attest_record(self, values: dict[str, Any]) -> decision.RunRecord:
+        attestation = self.tag({"run_record": values})
+        return decision.RunRecord(**values, attestation=attestation)
+
+    def _verify_record_attestation(self, record: decision.RunRecord) -> bool:
+        body = decision._run_body(asdict(record))
+        return hmac.compare_digest(
+            record.attestation, self.tag({"run_record": body})
+        )
+
+    def issue_test_records(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Mint opaque child-owned run records for integration tests only."""
+        item = _exact(payload, {
+            "request", "observation", "mode", "variant", "order_scheme",
+        }, "test record payload")
         request = _request(item["request"])
         observation = _opaque(
             item["observation"], decision.ObservationReceipt, "observation receipt"
         )
-        stored = self.observations.get(observation.opaque_reference)
-        if stored is None:
+        observation_body = self._stored_observation(request, observation)
+        self._spec_for_request(request)
+        mode = item["mode"]
+        variant = item["variant"]
+        order_scheme = item["order_scheme"]
+        if (
+            mode not in {"paired", "blocked"}
+            or variant not in {
+                "valid", "forged", "wrong_seed", "confounded", "wrong_order",
+            }
+            or order_scheme not in {"ABBA", "randomized"}
+        ):
+            raise ValueError("invalid test record payload")
+        records: list[decision.RunRecord] = []
+        for game_index, row in enumerate(observation_body["payload"]):
+            if mode == "paired":
+                arms = ("control", "candidate")
+            elif order_scheme == "randomized":
+                arms = ("candidate", "control", "candidate", "control")
+            elif variant == "wrong_order":
+                arms = ("control", "candidate", "control", "candidate")
+            else:
+                arms = ("control", "candidate", "candidate", "control")
+            schedule_id = f"schedule-{game_index}"
+            for position, arm in enumerate(arms):
+                endpoint_id = f"endpoint-{game_index}-{position}-{secrets.token_hex(8)}"
+                if variant == "confounded":
+                    endpoint_id = "confounded-endpoint"
+                values = {
+                    "run_id": f"run-{game_index}-{position}-{secrets.token_hex(8)}",
+                    "game_token": row["game_id"], "seed": row["seed"], "arm": arm,
+                    "endpoint_id": endpoint_id,
+                    "restart_id": f"restart-{game_index}-{position}-{secrets.token_hex(8)}",
+                    "schedule_id": schedule_id, "order_position": position,
+                    "order_scheme": "matched" if mode == "paired" else order_scheme,
+                    "requested_seed": row["seed"] if mode == "paired" else None,
+                    "server_seed_echo": row["seed"] if mode == "paired" else None,
+                    "request_payload_sha256": hashlib.sha256(_canonical({
+                        "request": asdict(request), "game_index": game_index,
+                        "position": position, "arm": arm,
+                    })).hexdigest(),
+                    "randomization_receipt": None,
+                }
+                if variant == "wrong_seed" and not records:
+                    values["server_seed_echo"] = row["seed"] + 1
+                record = self._attest_record(values)
+                if variant == "forged" and not records:
+                    forged = asdict(record)
+                    forged["server_seed_echo"] = row["seed"] + 1
+                    record = decision.RunRecord(**forged)
+                records.append(record)
+        receipts: list[dict[str, str]] = []
+        for record in records:
+            reference = "record_" + secrets.token_urlsafe(18)
+            body = {
+                "reference": reference, "request": asdict(request),
+                "observation_reference": observation.opaque_reference,
+                "record": asdict(record),
+            }
+            tag = self.tag(body)
+            self.run_records[reference] = (body, tag)
+            receipts.append({"opaque_reference": reference, "authorization_tag": tag})
+        return {"records": receipts}
+
+    def _resolve_records(
+        self, values: Any, *, request: decision.ProtectedEvaluationRequest,
+        observation: decision.ObservationReceipt,
+    ) -> tuple[decision.RunRecord, ...]:
+        if (
+            not isinstance(values, list) or not values
+            or len(values) > request.expected_game_count * 4
+        ):
             raise ValueError("protected evaluation rejected")
-        observation_body, observation_tag = stored
-        if not hmac.compare_digest(observation.authorization_tag, observation_tag):
-            raise ValueError("protected evaluation rejected")
-        observations = sorted(
-            [row["game_id"], row["seed"]] for row in observation_body["payload"]
+        records: list[decision.RunRecord] = []
+        seen: set[str] = set()
+        for value in values:
+            receipt = _opaque_record(value)
+            reference = receipt["opaque_reference"]
+            stored = self.run_records.get(reference)
+            if reference in seen or stored is None:
+                raise ValueError("protected evaluation rejected")
+            seen.add(reference)
+            body, tag = stored
+            if (
+                body["request"] != asdict(request)
+                or body["observation_reference"] != observation.opaque_reference
+                or not hmac.compare_digest(receipt["authorization_tag"], tag)
+                or not hmac.compare_digest(tag, self.tag(body))
+            ):
+                raise ValueError("protected evaluation rejected")
+            records.append(_run_record(body["record"]))
+        return tuple(records)
+
+    def _resolve_randomizations(
+        self, values: Any, *, maximum: int,
+    ) -> dict[str, decision.RandomizationReceipt]:
+        if not isinstance(values, list) or len(values) > maximum:
+            raise ValueError("invalid randomization receipts")
+        result: dict[str, decision.RandomizationReceipt] = {}
+        for value in values:
+            item = _exact(value, {"schedule", "receipt"}, "randomization receipt entry")
+            schedule = item["schedule"]
+            if not isinstance(schedule, str) or not schedule or schedule in result:
+                raise ValueError("invalid randomization receipts")
+            result[schedule] = _opaque(
+                item["receipt"], decision.RandomizationReceipt, "randomization receipt"
+            )
+        return result
+
+    def issue_replication(self, payload: dict[str, Any]) -> dict[str, str]:
+        item = _exact(payload, {
+            "request", "observation", "records", "randomization_receipts",
+        }, "replication payload")
+        request = _request(item["request"])
+        observation = _opaque(
+            item["observation"], decision.ObservationReceipt, "observation receipt"
         )
+        observation_body = self._stored_observation(request, observation)
+        spec = self._spec_for_request(request)
+        records = self._resolve_records(
+            item["records"], request=request, observation=observation,
+        )
+        randomizations = self._resolve_randomizations(
+            item["randomization_receipts"], maximum=request.expected_game_count,
+        )
+        expected_randomization_schedules = {
+            record.schedule_id for record in records
+            if record.order_scheme == "randomized"
+        }
+        if set(randomizations) != expected_randomization_schedules:
+            raise ValueError("protected evaluation rejected")
+        mode, observations = decision._validate_replication_records(
+            records, required_mode=spec.replication_requirement,
+            allowed_block_orders=spec.allowed_block_orders,
+            verify_attestation=self._verify_record_attestation,
+            randomization_receipts=randomizations,
+            verify_randomization=lambda receipt, schedule, arms: self.verify_randomization({
+                "receipt": asdict(receipt), "schedule": schedule, "arms": list(arms),
+            }),
+        )
+        expected_observations = tuple(sorted(
+            (row["game_id"], row["seed"]) for row in observation_body["payload"]
+        ))
+        if observations != expected_observations:
+            raise ValueError("protected evaluation rejected")
         reference = "replication_" + secrets.token_urlsafe(18)
         body = {
             "reference": reference, "request": asdict(request),
             "observation_reference": observation.opaque_reference,
-            "mode": "paired", "observations": observations,
+            "mode": mode, "observations": [list(item) for item in observations],
             "evidence": secrets.token_hex(32),
         }
         tag = self.tag(body)
@@ -481,6 +686,7 @@ class Server:
             ),
             "preregister": self.state.preregister,
             "seal_observations": self.state.seal_observations,
+            "issue_test_records": self.state.issue_test_records,
             "issue_replication": self.state.issue_replication,
             "issue_randomization": self.state.issue_randomization,
             "verify_randomization": self.state.verify_randomization,
