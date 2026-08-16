@@ -7,8 +7,9 @@ import hmac
 import json
 import math
 from random import Random
+import secrets
 from statistics import NormalDist, mean
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Protocol, Sequence
 
 
 def _canonical_bytes(payload: Any) -> bytes:
@@ -63,9 +64,12 @@ class DecisionSpec:
             or not isinstance(self.resampling_seed, int)
             or isinstance(self.resamples, bool)
             or not isinstance(self.resamples, int)
-            or self.resamples < 1
+            or self.resamples < 2_000
+            or self.resamples * (1 - self.interval_level) / 2 < 10
         ):
-            raise ValueError("resampling requires an explicit integer seed and count")
+            raise ValueError(
+                "resampling requires an explicit seed and adequate tail resolution"
+            )
         if not self.reliability_noninferiority_margins:
             raise ValueError("mandatory reliability metrics and margins are required")
         names = [name for name, _ in self.reliability_noninferiority_margins]
@@ -80,7 +84,7 @@ class DecisionSpec:
             or not isinstance(self.candidate_budget, int)
             or self.candidate_budget < 1
             or not 0 < self.familywise_alpha <= 0.05
-            or not self.alpha_spending_policy
+            or self.alpha_spending_policy != "bonferroni"
         ):
             raise ValueError("candidate budget and alpha policy are invalid")
         if self.replication_requirement not in {"paired", "blocked", "either"}:
@@ -143,123 +147,415 @@ def _run_body(values: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in values.items() if key != "attestation"}
 
 
-def attest_run_record(*, provenance_key: bytes, **values: Any) -> RunRecord:
-    if len(provenance_key) < 24:
-        raise ValueError("external provenance key is required")
-    body = dict(values)
-    tag = hmac.new(provenance_key, _canonical_bytes(body), hashlib.sha256).hexdigest()
-    return RunRecord(**body, attestation=tag)
+@dataclass(frozen=True)
+class RandomizationReceipt:
+    opaque_reference: str
+    authorization_tag: str
+
+
+class RandomizationAuthority:
+    """Independent authority for realized randomized arm orders."""
+
+    def __init__(self, *, signing_key: bytes, capability_token: bytes) -> None:
+        if len(signing_key) < 24 or not capability_token:
+            raise ValueError("randomization authority requires external credentials")
+        self._key = bytes(signing_key)
+        self._capability_digest = hashlib.sha256(capability_token).digest()
+        self._issued: dict[str, tuple[str, tuple[str, ...], str]] = {}
+
+    def attest(
+        self, *, schedule_id: str, realized_arms: Sequence[str], capability: bytes | None
+    ) -> RandomizationReceipt:
+        supplied = hashlib.sha256(capability or b"").digest()
+        if not hmac.compare_digest(supplied, self._capability_digest):
+            raise ValueError("randomization capability is invalid")
+        arms = tuple(realized_arms)
+        reference = "randomization_" + secrets.token_urlsafe(24)
+        body = (reference, schedule_id, arms)
+        tag = hmac.new(self._key, _canonical_bytes(body), hashlib.sha256).hexdigest()
+        self._issued[reference] = (schedule_id, arms, tag)
+        return RandomizationReceipt(reference, tag)
+
+    def verify(
+        self, receipt: RandomizationReceipt, *, schedule_id: str,
+        realized_arms: Sequence[str],
+    ) -> None:
+        issued = self._issued.get(receipt.opaque_reference)
+        arms = tuple(realized_arms)
+        body = (receipt.opaque_reference, schedule_id, arms)
+        expected = hmac.new(self._key, _canonical_bytes(body), hashlib.sha256).hexdigest()
+        if (
+            issued != (schedule_id, arms, expected)
+            or not hmac.compare_digest(receipt.authorization_tag, expected)
+        ):
+            raise ValueError("randomized order attestation is invalid")
 
 
 @dataclass(frozen=True)
-class VerifiedReplication:
-    mode: str
-    observation_sha256: str
-    record_count: int
-    evidence_sha256: str
-    verification_tag: str
+class ReplicationReceipt:
+    opaque_reference: str
+    authorization_tag: str
 
 
-def _observation_digest(keys: set[tuple[str, int]]) -> str:
-    return hashlib.sha256(_canonical_bytes(sorted(keys))).hexdigest()
+class ReplicationAuthority:
+    """External issuer/verifier; evaluation callers receive only opaque receipts."""
 
+    def __init__(
+        self, *, signing_key: bytes, capability_token: bytes,
+        randomization_authority: RandomizationAuthority | None = None,
+    ) -> None:
+        if len(signing_key) < 24 or not capability_token:
+            raise ValueError("replication authority requires external credentials")
+        self._key = bytes(signing_key)
+        self._capability_digest = hashlib.sha256(capability_token).digest()
+        self._randomization_authority = randomization_authority
+        self._issued: dict[str, tuple[dict[str, Any], str]] = {}
 
-def verify_replication(
-    records: Sequence[RunRecord], *, provenance_key: bytes, required_mode: str
-) -> VerifiedReplication:
-    if len(provenance_key) < 24 or not records:
-        raise ValueError("attested run provenance is required")
-    if required_mode not in {"paired", "blocked", "either"}:
-        raise ValueError("required replication mode is invalid")
-    for record in records:
-        expected = hmac.new(
-            provenance_key, _canonical_bytes(_run_body(asdict(record))), hashlib.sha256
-        ).hexdigest()
-        if not hmac.compare_digest(expected, record.attestation):
-            raise ValueError("run attestation is invalid")
-        if record.arm not in {"control", "candidate"}:
-            raise ValueError("run arm is invalid")
-        if len(record.request_payload_sha256) != 64:
-            raise ValueError("request provenance is incomplete")
+    def _authorize(self, capability: bytes | None) -> None:
+        supplied = hashlib.sha256(capability or b"").digest()
+        if not hmac.compare_digest(supplied, self._capability_digest):
+            raise ValueError("replication capability is invalid")
 
-    deterministic = all(record.requested_seed is not None for record in records)
-    if deterministic:
-        groups: dict[tuple[str, int], list[RunRecord]] = {}
+    def attest_run(self, *, capability: bytes | None, **values: Any) -> RunRecord:
+        self._authorize(capability)
+        body = dict(values)
+        tag = hmac.new(self._key, _canonical_bytes(body), hashlib.sha256).hexdigest()
+        return RunRecord(**body, attestation=tag)
+
+    def _verify_attestations(self, records: Sequence[RunRecord]) -> None:
         for record in records:
-            if record.requested_seed != record.seed or record.server_seed_echo != record.seed:
-                raise ValueError("paired seed provenance does not match")
-            groups.setdefault((record.game_token, record.seed), []).append(record)
-        for group in groups.values():
+            expected = hmac.new(
+                self._key, _canonical_bytes(_run_body(asdict(record))), hashlib.sha256
+            ).hexdigest()
+            if not hmac.compare_digest(expected, record.attestation):
+                raise ValueError("run attestation is invalid")
+
+    def _verify_records(
+        self,
+        records: Sequence[RunRecord],
+        *,
+        required_mode: str,
+        allowed_block_orders: Sequence[str],
+        randomization_receipts: Mapping[str, RandomizationReceipt],
+    ) -> tuple[str, tuple[tuple[str, int], ...]]:
+        if not records:
+            raise ValueError("attested run provenance is required")
+        self._verify_attestations(records)
+        deterministic = all(record.requested_seed is not None for record in records)
+        grouped: dict[tuple[str, int], list[RunRecord]] = {}
+        for record in records:
+            if record.arm not in {"control", "candidate"}:
+                raise ValueError("run arm is invalid")
             if (
-                len(group) != 2
-                or {item.arm for item in group} != {"control", "candidate"}
-                or len({item.schedule_id for item in group}) != 1
-                or {item.order_position for item in group} != {0, 1}
-                or any(item.order_scheme != "matched" for item in group)
+                any(not value for value in (
+                    record.run_id, record.game_token, record.endpoint_id,
+                    record.restart_id, record.schedule_id,
+                ))
+                or len(record.request_payload_sha256) != 64
             ):
-                raise ValueError("paired runs require a matched schedule")
-        mode = "paired"
-        observations = set(groups)
-    else:
-        if any(record.requested_seed is not None or record.server_seed_echo is not None
-               for record in records):
-            raise ValueError("blocked seed provenance is inconsistent")
-        if len(records) < 4 or len({record.schedule_id for record in records}) != 1:
-            raise ValueError("blocked replication requires one realized four-run schedule")
-        if (
-            len({record.restart_id for record in records}) != len(records)
-            or len({record.endpoint_id for record in records}) != len(records)
-        ):
-            raise ValueError("blocked runs require distinct restart and endpoint IDs")
-        ordered = sorted(records, key=lambda item: item.order_position)
-        if [item.order_position for item in ordered] != list(range(len(ordered))):
-            raise ValueError("blocked order positions are incomplete")
-        schemes = {item.order_scheme for item in ordered}
-        if len(schemes) != 1:
-            raise ValueError("blocked order scheme is inconsistent")
-        scheme = next(iter(schemes))
-        arms = [item.arm for item in ordered]
-        if scheme == "ABBA":
-            if len(arms) != 4 or not (
-                arms[0] == arms[3] and arms[1] == arms[2] and arms[0] != arms[1]
-            ):
-                raise ValueError("realized ABBA order is invalid")
-        elif scheme == "randomized":
-            if (
-                set(arms) != {"control", "candidate"}
-                or arms.count("control") != arms.count("candidate")
-                or any(not item.randomization_receipt for item in ordered)
-            ):
-                raise ValueError("realized randomized order is invalid")
+                raise ValueError("run provenance is incomplete")
+            grouped.setdefault((record.game_token, record.seed), []).append(record)
+        if deterministic:
+            for group in grouped.values():
+                if any(
+                    item.requested_seed != item.seed or item.server_seed_echo != item.seed
+                    for item in group
+                ):
+                    raise ValueError("paired seed provenance does not match")
+                if (
+                    len(group) != 2
+                    or {item.arm for item in group} != {"control", "candidate"}
+                    or len({item.schedule_id for item in group}) != 1
+                    or {item.order_position for item in group} != {0, 1}
+                    or any(item.order_scheme != "matched" for item in group)
+                ):
+                    raise ValueError("paired runs require both arms on a matched schedule")
+            mode = "paired"
         else:
-            raise ValueError("blocked order must be realized ABBA or randomized")
-        mode = "blocked"
-        observations = {(record.game_token, record.seed) for record in records}
-    if required_mode != "either" and mode != required_mode:
-        raise ValueError("verified replication mode does not meet the frozen requirement")
-    evidence = hashlib.sha256(_canonical_bytes([
-        _run_body(asdict(record)) | {"attestation": record.attestation}
-        for record in records
-    ])).hexdigest()
-    observation_sha = _observation_digest(observations)
-    body = (mode, observation_sha, len(records), evidence)
-    tag = hmac.new(provenance_key, _canonical_bytes(body), hashlib.sha256).hexdigest()
-    return VerifiedReplication(mode, observation_sha, len(records), evidence, tag)
+            if any(item.requested_seed is not None or item.server_seed_echo is not None
+                   for item in records):
+                raise ValueError("blocked seed provenance is inconsistent")
+            if (
+                len({item.endpoint_id for item in records}) != len(records)
+                or len({item.restart_id for item in records}) != len(records)
+            ):
+                raise ValueError("blocked runs require fresh distinct endpoint/restart provenance")
+            for key, group in grouped.items():
+                if len(group) != 4 or {item.arm for item in group} != {"control", "candidate"}:
+                    raise ValueError("blocked runs require both arms for every game/seed")
+                if len({item.schedule_id for item in group}) != 1:
+                    raise ValueError("blocked game/seed schedule is inconsistent")
+                ordered = sorted(group, key=lambda item: item.order_position)
+                if [item.order_position for item in ordered] != [0, 1, 2, 3]:
+                    raise ValueError("blocked order positions are incomplete")
+                arms = tuple(item.arm for item in ordered)
+                scheme = {item.order_scheme for item in ordered}
+                if scheme == {"ABBA"}:
+                    if "ABBA" not in allowed_block_orders:
+                        raise ValueError("realized order violates the frozen block order")
+                    if not (arms[0] == arms[3] and arms[1] == arms[2] and arms[0] != arms[1]):
+                        raise ValueError("realized ABBA order is invalid")
+                elif scheme == {"randomized"}:
+                    if "randomized" not in allowed_block_orders:
+                        raise ValueError("realized order violates the frozen block order")
+                    schedule_id = ordered[0].schedule_id
+                    receipt = randomization_receipts.get(schedule_id)
+                    if receipt is None or self._randomization_authority is None:
+                        raise ValueError("independent randomized order attestation is missing")
+                    self._randomization_authority.verify(
+                        receipt, schedule_id=schedule_id, realized_arms=arms
+                    )
+                    if arms.count("control") != 2 or arms.count("candidate") != 2:
+                        raise ValueError("realized randomized order is unbalanced")
+                else:
+                    raise ValueError("blocked order must be ABBA or independently randomized")
+            mode = "blocked"
+        if required_mode != "either" and mode != required_mode:
+            raise ValueError("replication mode does not meet the frozen requirement")
+        return mode, tuple(sorted(grouped))
+
+    def issue_receipt(
+        self,
+        records: Sequence[RunRecord],
+        *,
+        panel_id: str,
+        panel_role: str,
+        candidate_id: str,
+        control_id: str,
+        observation_reference: str,
+        required_mode: str,
+        allowed_block_orders: Sequence[str],
+        capability: bytes | None,
+        randomization_receipts: Mapping[str, RandomizationReceipt] | None = None,
+    ) -> ReplicationReceipt:
+        self._authorize(capability)
+        frozen_orders = tuple(allowed_block_orders)
+        if required_mode not in {"paired", "blocked", "either"}:
+            raise ValueError("frozen replication requirement is invalid")
+        if (
+            not frozen_orders
+            or any(order not in {"ABBA", "randomized"} for order in frozen_orders)
+            or len(set(frozen_orders)) != len(frozen_orders)
+        ):
+            raise ValueError("frozen block orders are invalid")
+        mode, observations = self._verify_records(
+            records, required_mode=required_mode,
+            allowed_block_orders=frozen_orders,
+            randomization_receipts=randomization_receipts or {},
+        )
+        reference = "replication_" + secrets.token_urlsafe(24)
+        evidence = hashlib.sha256(_canonical_bytes([asdict(item) for item in records])).hexdigest()
+        body = {
+            "reference": reference,
+            "panel_id": panel_id,
+            "panel_role": panel_role,
+            "candidate_id": candidate_id,
+            "control_id": control_id,
+            "observation_reference": observation_reference,
+            "mode": mode,
+            "required_mode": required_mode,
+            "allowed_block_orders": frozen_orders,
+            "observations": observations,
+            "record_count": len(records),
+            "evidence": evidence,
+        }
+        tag = hmac.new(self._key, _canonical_bytes(body), hashlib.sha256).hexdigest()
+        self._issued[reference] = (body, tag)
+        return ReplicationReceipt(reference, tag)
+
+    def verify_receipt(
+        self,
+        receipt: ReplicationReceipt,
+        *,
+        panel_id: str,
+        panel_role: str,
+        candidate_id: str,
+        control_id: str,
+        observation_reference: str,
+        observations: Iterable[tuple[str, int]],
+        required_mode: str,
+        allowed_block_orders: Sequence[str],
+    ) -> str:
+        issued = self._issued.get(receipt.opaque_reference)
+        if issued is None:
+            raise ValueError("replication receipt is unavailable")
+        body, tag = issued
+        expected_binding = {
+            "panel_id": panel_id,
+            "panel_role": panel_role,
+            "candidate_id": candidate_id,
+            "control_id": control_id,
+            "observation_reference": observation_reference,
+            "observations": tuple(sorted(set(observations))),
+            "required_mode": required_mode,
+            "allowed_block_orders": tuple(allowed_block_orders),
+        }
+        if any(body.get(key) != value for key, value in expected_binding.items()):
+            raise ValueError("replication receipt binding is invalid")
+        expected = hmac.new(self._key, _canonical_bytes(body), hashlib.sha256).hexdigest()
+        if (
+            not hmac.compare_digest(tag, expected)
+            or not hmac.compare_digest(receipt.authorization_tag, expected)
+        ):
+            raise ValueError("replication receipt is invalid")
+        return str(body["mode"])
 
 
-def _verify_design(
-    pairs: Sequence[GamePair], design: VerifiedReplication, *, provenance_key: bytes,
-    requirement: str,
-) -> None:
-    body = (design.mode, design.observation_sha256, design.record_count, design.evidence_sha256)
-    expected = hmac.new(provenance_key, _canonical_bytes(body), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, design.verification_tag):
-        raise ValueError("replication verification tag is invalid")
-    if requirement != "either" and design.mode != requirement:
-        raise ValueError("replication design conflicts with the frozen spec")
-    observations = {(pair.game_id, pair.seed) for pair in pairs}
-    if _observation_digest(observations) != design.observation_sha256:
-        raise ValueError("replication observation schedule does not match evaluated games")
+class AggregateEvaluationService(Protocol):
+    """Narrow service surface that can return only aggregate decision reports."""
+
+    def evaluate(
+        self, *, decision_spec: DecisionSpec, evaluation_permit: Any,
+        observation_receipt: Any, replication_receipt: ReplicationReceipt,
+        panel_id: str, panel_role: str, candidate_id: str, control_id: str,
+    ) -> dict[str, Any]: ...
+
+
+def _finite_number(value: Any, label: str, *, nonnegative: bool = True) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or (nonnegative and float(value) < 0)
+    ):
+        raise ValueError(f"{label} must be a finite valid number")
+    return float(value)
+
+
+def _reliability_payload(value: Any) -> dict[str, ReliabilityCount]:
+    if not isinstance(value, Mapping):
+        raise ValueError("sealed reliability observations are invalid")
+    result: dict[str, ReliabilityCount] = {}
+    for name, counts in value.items():
+        if not isinstance(name, str) or not name or not isinstance(counts, Mapping):
+            raise ValueError("sealed reliability observations are invalid")
+        try:
+            result[name] = ReliabilityCount(
+                events=counts["events"], opportunities=counts["opportunities"]
+            )
+        except (KeyError, TypeError) as exc:
+            raise ValueError("sealed reliability observations are invalid") from exc
+    return result
+
+
+def _pairs_from_payload(payload: Sequence[Mapping[str, Any]]) -> tuple[GamePair, ...]:
+    pairs: list[GamePair] = []
+    for item in payload:
+        if not isinstance(item, Mapping):
+            raise ValueError("sealed score observations are invalid")
+        try:
+            game_id = item["game_id"]
+            seed = item["seed"]
+            if not isinstance(game_id, str) or not game_id:
+                raise ValueError("sealed game identity is invalid")
+            if isinstance(seed, bool) or not isinstance(seed, int):
+                raise ValueError("sealed seed is invalid")
+            pairs.append(GamePair(
+                game_id=game_id,
+                seed=seed,
+                control_score=_finite_number(item["control_score"], "control score"),
+                candidate_score=_finite_number(item["candidate_score"], "candidate score"),
+                control_levels=_finite_number(item.get("control_levels", 0.0), "control levels"),
+                candidate_levels=_finite_number(
+                    item.get("candidate_levels", 0.0), "candidate levels"
+                ),
+                control_reliability=_reliability_payload(
+                    item.get("control_reliability", {})
+                ),
+                candidate_reliability=_reliability_payload(
+                    item.get("candidate_reliability", {})
+                ),
+            ))
+        except KeyError as exc:
+            raise ValueError("sealed score observations are incomplete") from exc
+    return tuple(pairs)
+
+
+class _AggregateEvaluationFacade:
+    __slots__ = ("_transaction",)
+
+    def __init__(self, transaction: Any) -> None:
+        self._transaction = transaction
+
+    def evaluate(self, **request: Any) -> dict[str, Any]:
+        return self._transaction(**request)
+
+
+class ProtectedDecisionAuthority:
+    """Privileged boundary that never releases sealed per-game observations."""
+
+    def __init__(
+        self,
+        *,
+        ledger_backend: Any,
+        observation_authority: Any,
+        replication_authority: ReplicationAuthority,
+        ledger_capability: bytes,
+    ) -> None:
+        if not ledger_capability:
+            raise ValueError("protected decision authority requires ledger capability")
+        self._ledger = ledger_backend
+        self._observations = observation_authority
+        self._replication = replication_authority
+        self._capability = bytes(ledger_capability)
+
+    def evaluator_service(self) -> AggregateEvaluationService:
+        return _AggregateEvaluationFacade(self._evaluate_transaction)
+
+    def _evaluate_transaction(
+        self,
+        *,
+        decision_spec: DecisionSpec,
+        evaluation_permit: Any,
+        observation_receipt: Any,
+        replication_receipt: ReplicationReceipt,
+        panel_id: str,
+        panel_role: str,
+        candidate_id: str,
+        control_id: str,
+    ) -> dict[str, Any]:
+        if panel_role not in {"official_validation", "arc_interactive"}:
+            raise ValueError("panel role is invalid")
+        observation_reference = observation_receipt.opaque_reference
+        # The CAS consumption is first. Any later opening, validation, or
+        # computation failure permanently burns this authorized attempt.
+        self._ledger.consume_evaluation(
+            evaluation_permit,
+            panel_id=panel_id,
+            panel_role=panel_role,
+            candidate_id=candidate_id,
+            control_id=control_id,
+            observation_reference=observation_reference,
+            spec_sha256=decision_spec.sha256,
+            capability=self._capability,
+        )
+        payload = self._observations.open_results(
+            observation_receipt,
+            panel_id=panel_id,
+            panel_role=panel_role,
+            candidate_id=candidate_id,
+            control_id=control_id,
+        )
+        if decision_spec.interval_level + 1e-15 < 1.0 - evaluation_permit.requested_alpha:
+            raise ValueError("interval level is weaker than the authorized alpha")
+        pairs = _pairs_from_payload(payload)
+        replication_mode = self._replication.verify_receipt(
+            replication_receipt,
+            panel_id=panel_id,
+            panel_role=panel_role,
+            candidate_id=candidate_id,
+            control_id=control_id,
+            observation_reference=observation_reference,
+            observations=((pair.game_id, pair.seed) for pair in pairs),
+            required_mode=decision_spec.replication_requirement,
+            allowed_block_orders=decision_spec.allowed_block_orders,
+        )
+        return _evaluate_open_pairs(
+            pairs,
+            decision_spec=decision_spec,
+            panel_role=panel_role,
+            replication_mode=replication_mode,
+        )
 
 
 def _quantile(values: Sequence[float], probability: float) -> float:
@@ -373,30 +669,18 @@ def _reliability(
     return result
 
 
-def evaluate_blocked_delta(
+def _evaluate_open_pairs(
     pairs: Sequence[GamePair],
     *,
     decision_spec: DecisionSpec,
-    authorization: Any,
-    authorization_backend: Any,
-    access_capability: bytes,
-    replication_design: VerifiedReplication,
-    provenance_key: bytes,
     panel_role: str,
+    replication_mode: str,
 ) -> dict[str, Any]:
-    """Evaluate only under an anchored frozen spec and verified run design."""
     if not pairs:
-        raise ValueError("at least one game observation is required")
-    authorization_backend.verify_spec_receipt(
-        authorization, spec_sha256=decision_spec.sha256, capability=access_capability
-    )
-    _verify_design(
-        pairs, replication_design, provenance_key=provenance_key,
-        requirement=decision_spec.replication_requirement,
-    )
-    if panel_role not in {"official_validation", "arc_interactive"}:
-        raise ValueError("panel role is invalid")
+        raise ValueError("at least two distinct games are required")
     games = _game_aggregates(pairs)
+    if len(games) < 2:
+        raise ValueError("at least two distinct games are required before leave-one-out")
     deltas = sorted(game["delta"] for game in games)
     exact_delta = mean(deltas)
     lower, upper = _bootstrap_interval(
@@ -409,9 +693,7 @@ def evaluate_blocked_delta(
     losses = sum(delta < -decision_spec.tie_tolerance for delta in deltas)
     ties = len(deltas) - wins - losses
     loo = [mean(deltas[:index] + deltas[index + 1:]) for index in range(len(deltas))]
-    if len(deltas) < 2:
-        loo_stable = False
-    elif exact_delta > decision_spec.loo_threshold:
+    if exact_delta > decision_spec.loo_threshold:
         loo_stable = all(value > decision_spec.loo_threshold for value in loo)
     elif exact_delta < -decision_spec.loo_threshold:
         loo_stable = all(value < -decision_spec.loo_threshold for value in loo)
@@ -424,6 +706,13 @@ def evaluate_blocked_delta(
     seed_groups: dict[int, list[float]] = {}
     for pair in pairs:
         seed_groups.setdefault(pair.seed, []).append(pair.candidate_score - pair.control_score)
+    seed_means = [mean(values) for values in seed_groups.values()]
+    if exact_delta > decision_spec.tie_tolerance:
+        seed_consistent = all(value > decision_spec.tie_tolerance for value in seed_means)
+    elif exact_delta < -decision_spec.tie_tolerance:
+        seed_consistent = all(value < -decision_spec.tie_tolerance for value in seed_means)
+    else:
+        seed_consistent = all(abs(value) <= decision_spec.tie_tolerance for value in seed_means)
     interval_positive = lower > 0.0
     effect_floor_met = exact_delta >= decision_spec.minimum_effect
     concentration_ok = concentration <= decision_spec.maximum_single_game_share
@@ -451,17 +740,17 @@ def evaluate_blocked_delta(
         "wins": wins,
         "losses": losses,
         "ties": ties,
-        "blocked_seed_deltas": [
-            {"seed": seed, "delta": _clean(mean(values))}
-            for seed, values in sorted(seed_groups.items())
-        ],
+        # Coarse robustness only: per-seed deltas can expose protected scores.
+        "seed_robustness": {
+            "distinct_seed_count": len(seed_groups),
+            "aggregate_sign_consistent": seed_consistent,
+        },
         "interval": {
             "level": decision_spec.interval_level, "lower": lower, "upper": upper,
         },
         "interval_positive": interval_positive,
         "resampling": {
             "method": "game_cluster_bootstrap",
-            "seed": decision_spec.resampling_seed,
             "resamples": decision_spec.resamples,
         },
         # No LOO values: their vector algebraically reveals every game delta.
@@ -482,8 +771,7 @@ def evaluate_blocked_delta(
         },
         "reliability": reliability,
         "replication": {
-            "mode": replication_design.mode,
-            "record_count": replication_design.record_count,
+            "mode": replication_mode,
             "verified": True,
         },
         "candidate_budget_alpha": {
@@ -498,6 +786,31 @@ def evaluate_blocked_delta(
         },
         "decision": verdict,
     }
+
+
+def evaluate_blocked_delta(
+    *,
+    decision_spec: DecisionSpec,
+    evaluation_permit: Any,
+    protected_evaluation_service: AggregateEvaluationService,
+    observation_receipt: Any,
+    replication_receipt: ReplicationReceipt,
+    panel_id: str,
+    panel_role: str,
+    candidate_id: str,
+    control_id: str,
+) -> dict[str, Any]:
+    """Request an aggregate-only decision from the protected authority."""
+    return protected_evaluation_service.evaluate(
+        decision_spec=decision_spec,
+        evaluation_permit=evaluation_permit,
+        observation_receipt=observation_receipt,
+        replication_receipt=replication_receipt,
+        panel_id=panel_id,
+        panel_role=panel_role,
+        candidate_id=candidate_id,
+        control_id=control_id,
+    )
 
 
 @dataclass(frozen=True)
@@ -537,6 +850,105 @@ def _transfer_base(
     }
 
 
+def _invalid_transfer_base(history: Sequence[SubmittedVariant]) -> dict[str, Any]:
+    """JSON-safe fail-closed result that never echoes invalid numeric inputs."""
+    return {
+        "status": "insufficient_calibration",
+        "local_control_delta": None,
+        "local_control_ratio": None,
+        "coverage": None,
+        "breadth_depth": {
+            "newly_progressed_games": None,
+            "completed_levels_delta": None,
+        },
+        "maximum_single_game_share": None,
+        "cross_panel_signs": {
+            "official_validation": None,
+            "arc_interactive": None,
+        },
+        "calibration_quality": {
+            "minimum_history": 8,
+            "historical_variant_count": len(history),
+            "unique_variant_ids": len({
+                item.variant_id for item in history if isinstance(item.variant_id, str)
+            }),
+            "loo_adequate": False,
+        },
+        "parameter_uncertainty": None,
+        "predicted_live_uplift": None,
+        "leader_plus_margin_probability": None,
+    }
+
+
+def _valid_transfer_inputs(
+    history: Sequence[SubmittedVariant],
+    *,
+    current_control_metric: Any,
+    current_candidate_metric: Any,
+    current_live_control_score: Any,
+    coverage: Any,
+    current_leader_score: Any,
+    safety_margin: Any,
+    newly_progressed_games: Any,
+    completed_levels_delta: Any,
+    maximum_single_game_share: Any,
+    official_panel_sign: Any,
+    arc_interactive_sign: Any,
+) -> bool:
+    nonnegative_numbers = (
+        current_control_metric, current_candidate_metric, current_live_control_score,
+        current_leader_score, safety_margin,
+    )
+    if any(
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or float(value) < 0
+        for value in nonnegative_numbers
+    ):
+        return False
+    if (
+        isinstance(completed_levels_delta, bool)
+        or not isinstance(completed_levels_delta, (int, float))
+        or not math.isfinite(float(completed_levels_delta))
+        or isinstance(maximum_single_game_share, bool)
+        or not isinstance(maximum_single_game_share, (int, float))
+        or not math.isfinite(float(maximum_single_game_share))
+        or not 0 <= float(maximum_single_game_share) <= 1
+        or isinstance(coverage, bool)
+        or not isinstance(coverage, int)
+        or coverage < 0
+        or isinstance(newly_progressed_games, bool)
+        or not isinstance(newly_progressed_games, int)
+        or newly_progressed_games < 0
+        or official_panel_sign not in {"positive", "neutral", "negative"}
+        or arc_interactive_sign not in {"positive", "neutral", "negative", "noninferior"}
+    ):
+        return False
+    for item in history:
+        if not isinstance(item.variant_id, str) or not item.variant_id:
+            return False
+        metrics = (
+            item.local_control_metric, item.local_candidate_metric,
+            item.live_control_score, item.live_candidate_score,
+        )
+        if any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            or float(value) < 0
+            for value in metrics
+        ):
+            return False
+        if (
+            isinstance(item.coverage, bool)
+            or not isinstance(item.coverage, int)
+            or item.coverage < 0
+        ):
+            return False
+    return True
+
+
 def leaderboard_transfer_report(
     history: Sequence[SubmittedVariant],
     *,
@@ -555,6 +967,21 @@ def leaderboard_transfer_report(
     arc_interactive_sign: str,
 ) -> dict[str, Any]:
     """Return transfer probability only after adequate out-of-sample calibration."""
+    if not _valid_transfer_inputs(
+        history,
+        current_control_metric=current_control_metric,
+        current_candidate_metric=current_candidate_metric,
+        current_live_control_score=current_live_control_score,
+        coverage=coverage,
+        current_leader_score=current_leader_score,
+        safety_margin=safety_margin,
+        newly_progressed_games=newly_progressed_games,
+        completed_levels_delta=completed_levels_delta,
+        maximum_single_game_share=maximum_single_game_share,
+        official_panel_sign=official_panel_sign,
+        arc_interactive_sign=arc_interactive_sign,
+    ):
+        return _invalid_transfer_base(history)
     local_delta = current_candidate_metric - current_control_metric
     local_ratio = current_candidate_metric / current_control_metric if current_control_metric else None
     diagnostics = {

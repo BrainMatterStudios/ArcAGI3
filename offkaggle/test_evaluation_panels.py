@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 import sys
 import threading
+import subprocess
 
 import pytest
 
@@ -76,8 +77,14 @@ def _ready_bundle(tmp_path: Path):
     return records, store, bundle
 
 
-def _backend(tmp_path: Path, *, allow_unblinding: bool = True):
-    anchor = MemoryRootAnchor()
+def _backend(
+    tmp_path: Path, *, allow_unblinding: bool = True, durable_external: bool = False
+):
+    anchor = (
+        panels.SimulatedExternalRootAnchor()
+        if durable_external
+        else MemoryRootAnchor()
+    )
     backend = AnchoredLedgerBackend(
         tmp_path / "ledger.json",
         anchor=anchor,
@@ -406,3 +413,223 @@ def test_valid_whole_chain_replacement_is_rejected_by_external_anchor(tmp_path: 
             capability=CAPABILITY,
         )
     assert anchor.read() == original.new_root
+
+
+def test_protected_evaluation_permit_is_bound_budgeted_and_one_use(tmp_path: Path) -> None:
+    _, backend = _backend(tmp_path, durable_external=True)
+    observation_authority = panels.ObservationAuthority(
+        signing_key=b"literal-observation-authority-key",
+        capability_token=CAPABILITY,
+    )
+    root = backend.current_root()
+    committed = backend.commit_spec(
+        panel_id="panel_random_literal",
+        spec_sha256="1" * 64,
+        candidate_budget=2,
+        familywise_alpha=0.04,
+        alpha_spending_policy="bonferroni",
+        expected_root=root,
+        capability=CAPABILITY,
+    )
+    observation = observation_authority.seal_results(
+        panel_id="panel_random_literal",
+        panel_role="official_validation",
+        candidate_id="candidate-a",
+        control_id="control-a",
+        observation_payload=(
+            {"game_id": "game-token-a", "seed": 11, "control_score": 0.0,
+             "candidate_score": 1.0},
+            {"game_id": "game-token-b", "seed": 11, "control_score": 0.0,
+             "candidate_score": 1.0},
+        ),
+        capability=CAPABILITY,
+    )
+    permit = backend.authorize_evaluation(
+        panel_id="panel_random_literal",
+        panel_role="official_validation",
+        candidate_id="candidate-a",
+        control_id="control-a",
+        attempt=1,
+        requested_alpha=0.02,
+        observation_reference=observation.opaque_reference,
+        spec_sha256="1" * 64,
+        expected_root=committed.new_root,
+        capability=CAPABILITY,
+    )
+    consumed = backend.consume_evaluation(
+        permit,
+        panel_id="panel_random_literal",
+        panel_role="official_validation",
+        candidate_id="candidate-a",
+        control_id="control-a",
+        observation_reference=observation.opaque_reference,
+        spec_sha256="1" * 64,
+        capability=CAPABILITY,
+    )
+    assert consumed.action == "consume_evaluation"
+    with pytest.raises(AccessDenied, match="used|stale"):
+        backend.consume_evaluation(
+            permit,
+            panel_id="panel_random_literal",
+            panel_role="official_validation",
+            candidate_id="candidate-a",
+            control_id="control-a",
+            observation_reference=observation.opaque_reference,
+            spec_sha256="1" * 64,
+            capability=CAPABILITY,
+        )
+
+
+def test_candidate_budget_alpha_regating_and_observation_substitution_fail(tmp_path: Path) -> None:
+    _, backend = _backend(tmp_path, durable_external=True)
+    committed = backend.commit_spec(
+        panel_id="panel_random_budget",
+        spec_sha256="2" * 64,
+        candidate_budget=1,
+        familywise_alpha=0.05,
+        alpha_spending_policy="bonferroni",
+        expected_root=backend.current_root(),
+        capability=CAPABILITY,
+    )
+    with pytest.raises(AccessDenied, match="alpha"):
+        backend.authorize_evaluation(
+            panel_id="panel_random_budget", panel_role="official_validation",
+            candidate_id="candidate-a", control_id="control-a", attempt=1,
+            requested_alpha=0.051, observation_reference="observation_random_a",
+            spec_sha256="2" * 64, expected_root=committed.new_root,
+            capability=CAPABILITY,
+        )
+    permit = backend.authorize_evaluation(
+        panel_id="panel_random_budget", panel_role="official_validation",
+        candidate_id="candidate-a", control_id="control-a", attempt=1,
+        requested_alpha=0.05, observation_reference="observation_random_a",
+        spec_sha256="2" * 64, expected_root=committed.new_root,
+        capability=CAPABILITY,
+    )
+    with pytest.raises(AccessDenied, match="binding"):
+        backend.consume_evaluation(
+            permit,
+            panel_id="panel_random_budget", panel_role="official_validation",
+            candidate_id="candidate-a", control_id="control-a",
+            observation_reference="observation_substituted",
+            spec_sha256="2" * 64,
+            capability=CAPABILITY,
+        )
+    with pytest.raises(AccessDenied, match="budget"):
+        backend.authorize_evaluation(
+            panel_id="panel_random_budget", panel_role="official_validation",
+            candidate_id="candidate-b", control_id="control-a", attempt=2,
+            requested_alpha=0.05, observation_reference="observation_random_b",
+            spec_sha256="2" * 64, expected_root=permit.new_root,
+            capability=CAPABILITY,
+        )
+    with pytest.raises(AccessDenied, match="spec"):
+        backend.authorize_evaluation(
+            panel_id="panel_random_budget", panel_role="official_validation",
+            candidate_id="candidate-b", control_id="control-a", attempt=2,
+            requested_alpha=0.05, observation_reference="observation_random_b",
+            spec_sha256="3" * 64, expected_root=permit.new_root,
+            capability=CAPABILITY,
+        )
+
+
+def test_attempts_are_sequential_consumed_and_candidate_ids_cannot_be_regated(
+    tmp_path: Path,
+) -> None:
+    _, backend = _backend(tmp_path, durable_external=True)
+    committed = backend.commit_spec(
+        panel_id="panel-sequential", spec_sha256="4" * 64,
+        candidate_budget=2, familywise_alpha=0.04,
+        alpha_spending_policy="bonferroni", expected_root=backend.current_root(),
+        capability=CAPABILITY,
+    )
+    first = backend.authorize_evaluation(
+        panel_id="panel-sequential", panel_role="official_validation",
+        candidate_id="candidate-a", control_id="control", attempt=1,
+        requested_alpha=0.02, observation_reference="observation-a",
+        spec_sha256="4" * 64, expected_root=committed.new_root,
+        capability=CAPABILITY,
+    )
+    with pytest.raises(AccessDenied, match="consumed"):
+        backend.authorize_evaluation(
+            panel_id="panel-sequential", panel_role="official_validation",
+            candidate_id="candidate-b", control_id="control", attempt=2,
+            requested_alpha=0.02, observation_reference="observation-b",
+            spec_sha256="4" * 64, expected_root=first.new_root,
+            capability=CAPABILITY,
+        )
+    consumed = backend.consume_evaluation(
+        first, panel_id="panel-sequential", panel_role="official_validation",
+        candidate_id="candidate-a", control_id="control",
+        observation_reference="observation-a", spec_sha256="4" * 64,
+        capability=CAPABILITY,
+    )
+    with pytest.raises(AccessDenied, match="candidate.*already"):
+        backend.authorize_evaluation(
+            panel_id="panel-sequential", panel_role="official_validation",
+            candidate_id="candidate-a", control_id="control", attempt=2,
+            requested_alpha=0.02, observation_reference="observation-c",
+            spec_sha256="4" * 64, expected_root=consumed.new_root,
+            capability=CAPABILITY,
+        )
+    second = backend.authorize_evaluation(
+        panel_id="panel-sequential", panel_role="official_validation",
+        candidate_id="candidate-b", control_id="control", attempt=2,
+        requested_alpha=0.02, observation_reference="observation-b",
+        spec_sha256="4" * 64, expected_root=consumed.new_root,
+        capability=CAPABILITY,
+    )
+    assert second.attempt == 2
+
+
+@pytest.mark.parametrize("unsupported_policy", ["holm", "fixed_sequence"])
+def test_non_bonferroni_labels_are_rejected_without_ordered_stop_rules(
+    tmp_path: Path, unsupported_policy: str,
+) -> None:
+    _, backend = _backend(tmp_path)
+    with pytest.raises(AccessDenied, match="alpha-spending"):
+        backend.commit_spec(
+            panel_id="panel-no-holm", spec_sha256="5" * 64,
+            candidate_budget=2, familywise_alpha=0.05,
+            alpha_spending_policy=unsupported_policy, expected_root=backend.current_root(),
+            capability=CAPABILITY,
+        )
+
+
+def test_process_local_anchor_cannot_authorize_protected_evaluation(tmp_path: Path) -> None:
+    _, backend = _backend(tmp_path)
+    committed = backend.commit_spec(
+        panel_id="panel-ephemeral", spec_sha256="6" * 64,
+        candidate_budget=1, familywise_alpha=0.05,
+        alpha_spending_policy="bonferroni", expected_root=backend.current_root(),
+        capability=CAPABILITY,
+    )
+    with pytest.raises(AccessDenied, match="durable external"):
+        backend.authorize_evaluation(
+            panel_id="panel-ephemeral", panel_role="official_validation",
+            candidate_id="candidate", control_id="control", attempt=1,
+            requested_alpha=0.05, observation_reference="observation",
+            spec_sha256="6" * 64, expected_root=committed.new_root,
+            capability=CAPABILITY,
+        )
+
+
+def test_large_family_partition_finishes_without_exponential_enumeration() -> None:
+    module_path = str(Path(__file__).with_name("evaluation_panels.py"))
+    script = f'''
+import importlib.util, pathlib, sys
+p = pathlib.Path({module_path!r})
+s = importlib.util.spec_from_file_location("partition_perf", p)
+m = importlib.util.module_from_spec(s); sys.modules[s.name] = m; s.loader.exec_module(m)
+records = tuple(m.PinnedEnvironment(f"g{{i}}", f"f{{i}}", pathlib.Path("."), "0" * 64) for i in range(40))
+result = m._exact_family_partition(records, 20)
+print(len(result[0]), len(result[1]))
+'''
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        text=True,
+        capture_output=True,
+        timeout=1.0,
+        check=True,
+    )
+    assert completed.stdout.strip() == "20 20"

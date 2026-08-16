@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import inspect
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -26,15 +27,15 @@ DecisionSpec = decision.DecisionSpec
 GamePair = decision.GamePair
 ReliabilityCount = decision.ReliabilityCount
 SubmittedVariant = decision.SubmittedVariant
-attest_run_record = decision.attest_run_record
 evaluate_blocked_delta = decision.evaluate_blocked_delta
 leaderboard_transfer_report = decision.leaderboard_transfer_report
-verify_replication = decision.verify_replication
 
 
 ACCESS_CAPABILITY = b"literal-access-capability"
 SIGNING_KEY = b"literal-access-signing-key-32-byte"
 PROVENANCE_KEY = b"literal-run-provenance-key-32-bytes"
+OBSERVATION_KEY = b"literal-observation-signing-key-32"
+REPLICATION_CAPABILITY = b"literal-replication-capability"
 
 
 def _spec(**changes) -> DecisionSpec:
@@ -43,15 +44,15 @@ def _spec(**changes) -> DecisionSpec:
         "loo_threshold": 0.0,
         "minimum_effect": 0.3,
         "resampling_seed": 9001,
-        "resamples": 500,
-        "interval_level": 0.95,
+        "resamples": 4000,
+        "interval_level": 0.99,
         "maximum_single_game_share": 0.9,
         "official_noninferiority_margin": 0.0,
         "arc_noninferiority_margin": 0.5,
         "reliability_noninferiority_margins": (("malformed", 15.0),),
         "candidate_budget": 4,
         "familywise_alpha": 0.05,
-        "alpha_spending_policy": "holm",
+        "alpha_spending_policy": "bonferroni",
         "replication_requirement": "paired",
         "allowed_block_orders": ("ABBA", "randomized"),
     }
@@ -82,11 +83,30 @@ def _pair(
     )
 
 
-def _verified_paired(pairs: tuple[GamePair, ...]):
+def _pair_payload(pair: GamePair) -> dict:
+    return {
+        "game_id": pair.game_id,
+        "seed": pair.seed,
+        "control_score": pair.control_score,
+        "candidate_score": pair.candidate_score,
+        "control_levels": pair.control_levels,
+        "candidate_levels": pair.candidate_levels,
+        "control_reliability": {
+            name: {"events": value.events, "opportunities": value.opportunities}
+            for name, value in pair.control_reliability.items()
+        },
+        "candidate_reliability": {
+            name: {"events": value.events, "opportunities": value.opportunities}
+            for name, value in pair.candidate_reliability.items()
+        },
+    }
+
+
+def _paired_records(pairs: tuple[GamePair, ...], authority):
     records = []
     for index, pair in enumerate(pairs):
         for position, arm in enumerate(("control", "candidate")):
-            records.append(attest_run_record(
+            records.append(authority.attest_run(
                 run_id=f"run-{index}-{arm}",
                 game_token=pair.game_id,
                 seed=pair.seed,
@@ -102,17 +122,15 @@ def _verified_paired(pairs: tuple[GamePair, ...]):
                     f"{pair.game_id}-{pair.seed}-{arm}".encode()
                 ).hexdigest(),
                 randomization_receipt=None,
-                provenance_key=PROVENANCE_KEY,
+                capability=REPLICATION_CAPABILITY,
             ))
-    return verify_replication(
-        tuple(records), provenance_key=PROVENANCE_KEY, required_mode="paired"
-    )
+    return tuple(records)
 
 
 def _authorization(tmp_path: Path, spec: DecisionSpec):
     backend = panels.AnchoredLedgerBackend(
         tmp_path / "decision-ledger.json",
-        anchor=panels.MemoryRootAnchor(),
+        anchor=panels.SimulatedExternalRootAnchor(),
         signing_key=SIGNING_KEY,
         capability_token=ACCESS_CAPABILITY,
         allow_unblinding=False,
@@ -120,29 +138,111 @@ def _authorization(tmp_path: Path, spec: DecisionSpec):
     receipt = backend.commit_spec(
         panel_id="opaque-literal-panel",
         spec_sha256=spec.sha256,
+        candidate_budget=spec.candidate_budget,
+        familywise_alpha=spec.familywise_alpha,
+        alpha_spending_policy=spec.alpha_spending_policy,
         expected_root=backend.current_root(),
         capability=ACCESS_CAPABILITY,
     )
     return backend, receipt
 
 
-def _evaluate(tmp_path: Path, pairs: tuple[GamePair, ...], spec: DecisionSpec, **kwargs):
-    backend, receipt = _authorization(tmp_path, spec)
-    return evaluate_blocked_delta(
-        pairs,
-        decision_spec=spec,
-        authorization=receipt,
-        authorization_backend=backend,
-        access_capability=ACCESS_CAPABILITY,
-        replication_design=_verified_paired(pairs),
-        provenance_key=PROVENANCE_KEY,
-        panel_role=kwargs.pop("panel_role", "official_validation"),
-        **kwargs,
+def _workflow(
+    tmp_path: Path, pairs: tuple[GamePair, ...], spec: DecisionSpec, **changes
+):
+    panel_id = changes.pop("panel_id", "opaque-literal-panel")
+    panel_role = changes.pop("panel_role", "official_validation")
+    candidate_id = changes.pop("candidate_id", "candidate-a")
+    control_id = changes.pop("control_id", "control-a")
+    backend, committed = _authorization(tmp_path, spec)
+    observation_authority = panels.ObservationAuthority(
+        signing_key=OBSERVATION_KEY, capability_token=ACCESS_CAPABILITY
     )
+    observation = observation_authority.seal_results(
+        panel_id=panel_id,
+        panel_role=panel_role,
+        candidate_id=candidate_id,
+        control_id=control_id,
+        observation_payload=tuple(_pair_payload(pair) for pair in pairs),
+        capability=ACCESS_CAPABILITY,
+    )
+    permit = backend.authorize_evaluation(
+        panel_id=panel_id,
+        panel_role=panel_role,
+        candidate_id=candidate_id,
+        control_id=control_id,
+        attempt=1,
+        requested_alpha=0.01,
+        observation_reference=observation.opaque_reference,
+        spec_sha256=spec.sha256,
+        expected_root=committed.new_root,
+        capability=ACCESS_CAPABILITY,
+    )
+    replication_authority = decision.ReplicationAuthority(
+        signing_key=PROVENANCE_KEY,
+        capability_token=REPLICATION_CAPABILITY,
+    )
+    records = _paired_records(pairs, replication_authority)
+    replication = replication_authority.issue_receipt(
+        records,
+        panel_id=panel_id,
+        panel_role=panel_role,
+        candidate_id=candidate_id,
+        control_id=control_id,
+        observation_reference=observation.opaque_reference,
+        required_mode=spec.replication_requirement,
+        allowed_block_orders=spec.allowed_block_orders,
+        capability=REPLICATION_CAPABILITY,
+    )
+    protected_authority = decision.ProtectedDecisionAuthority(
+        ledger_backend=backend,
+        observation_authority=observation_authority,
+        replication_authority=replication_authority,
+        ledger_capability=ACCESS_CAPABILITY,
+    )
+    protected_service = protected_authority.evaluator_service()
+    return {
+        "backend": backend,
+        "permit": permit,
+        "observation": observation,
+        "replication": replication,
+        "protected_service": protected_service,
+        "panel_id": panel_id,
+        "panel_role": panel_role,
+        "candidate_id": candidate_id,
+        "control_id": control_id,
+    }
+
+
+def _run(workflow, spec: DecisionSpec, **changes):
+    values = dict(
+        decision_spec=spec,
+        evaluation_permit=workflow["permit"],
+        protected_evaluation_service=workflow["protected_service"],
+        observation_receipt=workflow["observation"],
+        replication_receipt=workflow["replication"],
+        panel_id=workflow["panel_id"],
+        panel_role=workflow["panel_role"],
+        candidate_id=workflow["candidate_id"],
+        control_id=workflow["control_id"],
+    )
+    values.update(changes)
+    return evaluate_blocked_delta(**values)
+
+
+def _evaluate(tmp_path: Path, pairs: tuple[GamePair, ...], spec: DecisionSpec, **kwargs):
+    workflow = _workflow(tmp_path, pairs, spec, **kwargs)
+    return _run(workflow, spec)
 
 
 def test_decision_spec_is_frozen_complete_and_committed_once(tmp_path: Path) -> None:
     spec = _spec()
+    with pytest.raises(ValueError, match="alpha policy"):
+        _spec(alpha_spending_policy="fixed_sequence")
+    with pytest.raises(ValueError, match="resolution"):
+        _spec(resamples=1999)
+    with pytest.raises(ValueError, match="resolution"):
+        _spec(resamples=2000, interval_level=0.999)
     with pytest.raises(Exception):
         spec.minimum_effect = 0.0
     backend, receipt = _authorization(tmp_path, spec)
@@ -160,35 +260,16 @@ def test_missing_reliability_gate_and_threshold_regating_are_refused(tmp_path: P
         _spec(reliability_noninferiority_margins=())
     frozen = _spec()
     altered = _spec(minimum_effect=0.0)
-    backend, receipt = _authorization(tmp_path, frozen)
     pairs = (_pair("literal-a", 1, 0.0, 1.0), _pair("literal-b", 1, 0.0, 1.0))
-
-    with pytest.raises(panels.AccessDenied, match="frozen spec"):
-        evaluate_blocked_delta(
-            pairs,
-            decision_spec=altered,
-            authorization=receipt,
-            authorization_backend=backend,
-            access_capability=ACCESS_CAPABILITY,
-            replication_design=_verified_paired(pairs),
-            provenance_key=PROVENANCE_KEY,
-            panel_role="official_validation",
-        )
+    workflow = _workflow(tmp_path, pairs, frozen)
+    with pytest.raises(panels.AccessDenied, match="binding"):
+        _run(workflow, altered)
 
     missing = tuple(GamePair(pair.game_id, pair.seed, pair.control_score, pair.candidate_score)
                     for pair in pairs)
-    altered_backend, altered_receipt = _authorization(tmp_path / "missing", altered)
+    missing_workflow = _workflow(tmp_path / "missing", missing, altered)
     with pytest.raises(ValueError, match="mandatory reliability"):
-        evaluate_blocked_delta(
-            missing,
-            decision_spec=altered,
-            authorization=altered_receipt,
-            authorization_backend=altered_backend,
-            access_capability=ACCESS_CAPABILITY,
-            replication_design=_verified_paired(missing),
-            provenance_key=PROVENANCE_KEY,
-            panel_role="official_validation",
-        )
+        _run(missing_workflow, altered)
 
 
 def test_exact_score_game_unit_ties_and_noninvertible_loo(tmp_path: Path) -> None:
@@ -202,7 +283,11 @@ def test_exact_score_game_unit_ties_and_noninvertible_loo(tmp_path: Path) -> Non
     assert report["inference_unit"] == "game"
     assert report["exact_score_delta"] == pytest.approx(0.35)
     assert (report["wins"], report["losses"], report["ties"]) == (1, 1, 1)
-    assert report["blocked_seed_deltas"] == [{"seed": 101, "delta": 0.35}]
+    assert "blocked_seed_deltas" not in report
+    assert report["seed_robustness"] == {
+        "distinct_seed_count": 1,
+        "aggregate_sign_consistent": True,
+    }
     assert report["leave_one_game_out"] == {
         "evaluated_games": 3,
         "threshold": 0.0,
@@ -273,75 +358,270 @@ def test_arc_interactive_uses_frozen_noninferiority_not_positive_veto(tmp_path: 
     assert robustness["decision"] == "pass_noninferiority"
 
 
+def test_evaluator_inputs_expose_only_consume_open_and_verify_services(tmp_path: Path) -> None:
+    pairs = (_pair("literal-a", 1, 0.0, 1.0), _pair("literal-b", 1, 0.0, 1.0))
+    workflow = _workflow(tmp_path, pairs, _spec())
+    assert set(inspect.signature(evaluate_blocked_delta).parameters).isdisjoint(
+        {"pairs", "authorization_backend", "access_capability", "provenance_key"}
+    )
+    expected = {"protected_service": {"evaluate"}}
+    for name, public in expected.items():
+        surface = {item for item in dir(workflow[name]) if not item.startswith("_")}
+        assert surface == public
+        assert surface.isdisjoint(
+            {"issue", "authorize_evaluation", "backend", "capability", "key"}
+        )
+
+
+def test_evaluation_is_one_use_and_bound_to_actual_sealed_scores(tmp_path: Path) -> None:
+    pairs = (_pair("literal-a", 1, 0.0, 1.0), _pair("literal-b", 1, 0.0, 1.0))
+    workflow = _workflow(tmp_path, pairs, _spec())
+    assert _run(workflow, _spec())["exact_score_delta"] == 1.0
+    with pytest.raises(panels.AccessDenied, match="used|stale"):
+        _run(workflow, _spec())
+
+    substituted = _workflow(
+        tmp_path / "substituted",
+        tuple(replace(pair, candidate_score=99.0) for pair in pairs),
+        _spec(),
+    )
+    with pytest.raises(panels.AccessDenied, match="binding"):
+        _run(workflow, _spec(), observation_receipt=substituted["observation"])
+
+
+def test_authorized_alpha_controls_intervals_and_rejection_burns_attempt(tmp_path: Path) -> None:
+    pairs = (_pair("literal-a", 1, 0.0, 1.0), _pair("literal-b", 1, 0.0, 1.0))
+    mismatched = _spec(interval_level=0.95)
+    workflow = _workflow(tmp_path, pairs, mismatched)
+    with pytest.raises(ValueError, match="authorized alpha"):
+        _run(workflow, mismatched)
+    with pytest.raises(panels.AccessDenied, match="used|stale"):
+        _run(workflow, mismatched)
+
+
+def test_opener_failure_still_consumes_evaluation_permit(tmp_path: Path) -> None:
+    pairs = (_pair("literal-a", 1, 0.0, 1.0), _pair("literal-b", 1, 0.0, 1.0))
+    workflow = _workflow(tmp_path, pairs, _spec())
+
+    corrupted = replace(workflow["observation"], authorization_tag="0" * 64)
+    with pytest.raises(panels.AccessDenied, match="observation authorization"):
+        _run(
+            workflow,
+            _spec(),
+            observation_receipt=corrupted,
+        )
+    with pytest.raises(panels.AccessDenied, match="used|stale"):
+        _run(workflow, _spec())
+
+
+def test_scores_cannot_be_opened_outside_the_one_use_transaction(tmp_path: Path) -> None:
+    pairs = (
+        _pair("literal-secret-a", 424242, 10.0, 123.456),
+        _pair("literal-secret-b", 424243, 20.0, 234.567),
+    )
+    workflow = _workflow(tmp_path, pairs, _spec())
+    service = workflow["protected_service"]
+    assert not hasattr(service, "open")
+    report = _run(workflow, _spec())
+    visible = json.dumps(report, sort_keys=True)
+    assert "literal-secret" not in visible
+    assert "424242" not in visible and "424243" not in visible
+    assert "123.456" not in visible and "234.567" not in visible
+    assert '"seed":' not in visible
+    assert "blocked_seed_deltas" not in report
+    with pytest.raises(panels.AccessDenied, match="used|stale"):
+        _run(workflow, _spec())
+
+
 def test_paired_replication_requires_attested_seed_provenance_and_matched_schedule() -> None:
     pair = _pair("literal-a", 17, 0.0, 1.0)
-    good = _verified_paired((pair,))
-    assert good.mode == "paired"
-    forged = attest_run_record(
+    authority = decision.ReplicationAuthority(
+        signing_key=PROVENANCE_KEY, capability_token=REPLICATION_CAPABILITY
+    )
+    good = _paired_records((pair,), authority)
+    receipt = authority.issue_receipt(
+        good, panel_id="panel", panel_role="official_validation",
+        candidate_id="candidate", control_id="control", observation_reference="observation",
+        required_mode="paired", allowed_block_orders=("ABBA",),
+        capability=REPLICATION_CAPABILITY,
+    )
+    assert authority.verify_receipt(
+        receipt, panel_id="panel", panel_role="official_validation",
+        candidate_id="candidate", control_id="control", observation_reference="observation",
+        observations=((pair.game_id, pair.seed),), required_mode="paired",
+        allowed_block_orders=("ABBA",),
+    ) == "paired"
+    bad_echo = authority.attest_run(
         run_id="forged", game_token="literal-a", seed=17, arm="control",
         endpoint_id="endpoint", restart_id="restart", schedule_id="schedule",
         order_position=0, order_scheme="matched", requested_seed=17,
         server_seed_echo=18, request_payload_sha256="a" * 64,
-        randomization_receipt=None, provenance_key=PROVENANCE_KEY,
+        randomization_receipt=None, capability=REPLICATION_CAPABILITY,
     )
     with pytest.raises(ValueError, match="seed provenance"):
-        verify_replication((forged,), provenance_key=PROVENANCE_KEY, required_mode="paired")
+        authority.issue_receipt(
+            (bad_echo,), panel_id="panel", panel_role="official_validation",
+            candidate_id="candidate", control_id="control", observation_reference="observation",
+            required_mode="paired", allowed_block_orders=("ABBA",),
+            capability=REPLICATION_CAPABILITY,
+        )
     with pytest.raises(ValueError, match="attestation"):
-        verify_replication(
-            (replace(forged, server_seed_echo=17),),
-            provenance_key=PROVENANCE_KEY,
-            required_mode="paired",
+        authority.issue_receipt(
+            (replace(good[0], server_seed_echo=18), good[1]),
+            panel_id="panel", panel_role="official_validation",
+            candidate_id="candidate", control_id="control", observation_reference="observation",
+            required_mode="paired", allowed_block_orders=("ABBA",),
+            capability=REPLICATION_CAPABILITY,
+        )
+    with pytest.raises(ValueError, match="binding"):
+        authority.verify_receipt(
+            receipt, panel_id="panel", panel_role="official_validation",
+            candidate_id="other", control_id="control", observation_reference="observation",
+            observations=((pair.game_id, pair.seed),), required_mode="paired",
+            allowed_block_orders=("ABBA",),
+        )
+    with pytest.raises(ValueError, match="binding"):
+        authority.verify_receipt(
+            receipt, panel_id="panel", panel_role="official_validation",
+            candidate_id="candidate", control_id="control",
+            observation_reference="observation",
+            observations=((pair.game_id, pair.seed),), required_mode="either",
+            allowed_block_orders=("ABBA",),
         )
 
 
 def test_blocked_replication_requires_distinct_restarts_endpoints_and_realized_order() -> None:
+    authority = decision.ReplicationAuthority(
+        signing_key=PROVENANCE_KEY, capability_token=REPLICATION_CAPABILITY
+    )
+
     def blocked_record(index: int, arm: str, endpoint: str, restart: str, scheme: str = "ABBA"):
-        return attest_run_record(
-            run_id=f"run-{index}", game_token=f"block-{index}", seed=index, arm=arm,
+        return authority.attest_run(
+            run_id=f"run-{index}", game_token="block-game", seed=7, arm=arm,
             endpoint_id=endpoint, restart_id=restart, schedule_id="block-schedule",
             order_position=index, order_scheme=scheme, requested_seed=None,
             server_seed_echo=None, request_payload_sha256=hashlib.sha256(str(index).encode()).hexdigest(),
-            randomization_receipt="literal-randomization-receipt",
-            provenance_key=PROVENANCE_KEY,
+            randomization_receipt=None,
+            capability=REPLICATION_CAPABILITY,
         )
 
     records = tuple(
         blocked_record(i, arm, f"endpoint-{i}", f"restart-{i}")
         for i, arm in enumerate(("control", "candidate", "candidate", "control"))
     )
-    assert verify_replication(
-        records, provenance_key=PROVENANCE_KEY, required_mode="blocked"
-    ).mode == "blocked"
+    receipt = authority.issue_receipt(
+        records, panel_id="panel", panel_role="official_validation",
+        candidate_id="candidate", control_id="control", observation_reference="observation",
+        required_mode="blocked", allowed_block_orders=("ABBA",),
+        capability=REPLICATION_CAPABILITY,
+    )
+    assert authority.verify_receipt(
+        receipt, panel_id="panel", panel_role="official_validation",
+        candidate_id="candidate", control_id="control", observation_reference="observation",
+        observations=(("block-game", 7),), required_mode="blocked",
+        allowed_block_orders=("ABBA",),
+    ) == "blocked"
     confounded = tuple(
         blocked_record(i, arm, "same-endpoint", f"restart-{i}")
         for i, arm in enumerate(("control", "candidate", "candidate", "control"))
     )
-    with pytest.raises(ValueError, match="distinct restart and endpoint"):
-        verify_replication(confounded, provenance_key=PROVENANCE_KEY, required_mode="blocked")
+    with pytest.raises(ValueError, match="fresh distinct"):
+        authority.issue_receipt(
+            confounded, panel_id="panel", panel_role="official_validation",
+            candidate_id="candidate", control_id="control", observation_reference="observation",
+            required_mode="blocked", allowed_block_orders=("ABBA",),
+            capability=REPLICATION_CAPABILITY,
+        )
     wrong_order = tuple(
         blocked_record(i, arm, f"endpoint-x-{i}", f"restart-x-{i}")
         for i, arm in enumerate(("control", "candidate", "control", "candidate"))
     )
-    with pytest.raises(ValueError, match="realized ABBA"):
-        verify_replication(wrong_order, provenance_key=PROVENANCE_KEY, required_mode="blocked")
+    with pytest.raises(ValueError, match="ABBA"):
+        authority.issue_receipt(
+            wrong_order, panel_id="panel", panel_role="official_validation",
+            candidate_id="candidate", control_id="control", observation_reference="observation",
+            required_mode="blocked", allowed_block_orders=("ABBA",),
+            capability=REPLICATION_CAPABILITY,
+        )
+    missing_arm = tuple(
+        blocked_record(i, "control", f"endpoint-y-{i}", f"restart-y-{i}")
+        for i in range(4)
+    )
+    with pytest.raises(ValueError, match="both arms"):
+        authority.issue_receipt(
+            missing_arm, panel_id="panel", panel_role="official_validation",
+            candidate_id="candidate", control_id="control", observation_reference="observation",
+            required_mode="blocked", allowed_block_orders=("ABBA",),
+            capability=REPLICATION_CAPABILITY,
+        )
+
+
+def test_randomized_block_order_requires_independent_attestation() -> None:
+    randomization_capability = b"literal-randomization-capability"
+    randomization = decision.RandomizationAuthority(
+        signing_key=b"literal-randomization-signing-key",
+        capability_token=randomization_capability,
+    )
+    authority = decision.ReplicationAuthority(
+        signing_key=PROVENANCE_KEY,
+        capability_token=REPLICATION_CAPABILITY,
+        randomization_authority=randomization,
+    )
+    arms = ("candidate", "control", "candidate", "control")
+    records = tuple(
+        authority.attest_run(
+            run_id=f"random-{index}", game_token="block-game", seed=9, arm=arm,
+            endpoint_id=f"endpoint-{index}", restart_id=f"restart-{index}",
+            schedule_id="random-schedule", order_position=index,
+            order_scheme="randomized", requested_seed=None, server_seed_echo=None,
+            request_payload_sha256=hashlib.sha256(str(index).encode()).hexdigest(),
+            randomization_receipt=None, capability=REPLICATION_CAPABILITY,
+        )
+        for index, arm in enumerate(arms)
+    )
+    with pytest.raises(ValueError, match="independent randomized"):
+        authority.issue_receipt(
+            records, panel_id="panel", panel_role="official_validation",
+            candidate_id="candidate", control_id="control", observation_reference="observation",
+            required_mode="blocked", allowed_block_orders=("randomized",),
+            capability=REPLICATION_CAPABILITY,
+        )
+    order_receipt = randomization.attest(
+        schedule_id="random-schedule", realized_arms=arms,
+        capability=randomization_capability,
+    )
+    receipt = authority.issue_receipt(
+        records, panel_id="panel", panel_role="official_validation",
+        candidate_id="candidate", control_id="control", observation_reference="observation",
+        required_mode="blocked", allowed_block_orders=("randomized",),
+        capability=REPLICATION_CAPABILITY,
+        randomization_receipts={"random-schedule": order_receipt},
+    )
+    assert receipt.opaque_reference.startswith("replication_")
+    with pytest.raises(ValueError, match="frozen block order"):
+        authority.issue_receipt(
+            records, panel_id="panel", panel_role="official_validation",
+            candidate_id="candidate", control_id="control", observation_reference="observation",
+            required_mode="blocked", allowed_block_orders=("ABBA",),
+            capability=REPLICATION_CAPABILITY,
+            randomization_receipts={"random-schedule": order_receipt},
+        )
 
 
 def test_evaluation_refuses_replication_metadata_for_other_observations(tmp_path: Path) -> None:
-    evaluated = (_pair("literal-a", 1, 0.0, 1.0),)
-    other = (_pair("literal-b", 1, 0.0, 1.0),)
+    evaluated = (_pair("literal-a", 1, 0.0, 1.0), _pair("literal-c", 1, 0.0, 1.0))
+    other = (_pair("literal-b", 1, 0.0, 1.0), _pair("literal-c", 1, 0.0, 1.0))
     spec = _spec()
-    backend, receipt = _authorization(tmp_path, spec)
-    with pytest.raises(ValueError, match="observation schedule"):
-        evaluate_blocked_delta(
-            evaluated,
-            decision_spec=spec,
-            authorization=receipt,
-            authorization_backend=backend,
-            access_capability=ACCESS_CAPABILITY,
-            replication_design=_verified_paired(other),
-            provenance_key=PROVENANCE_KEY,
-            panel_role="official_validation",
-        )
+    evaluated_flow = _workflow(tmp_path / "evaluated", evaluated, spec)
+    other_flow = _workflow(tmp_path / "other", other, spec)
+    with pytest.raises(ValueError, match="replication receipt (binding|is unavailable)"):
+        _run(evaluated_flow, spec, replication_receipt=other_flow["replication"])
+
+
+def test_evaluation_requires_two_distinct_games_before_leave_one_out(tmp_path: Path) -> None:
+    workflow = _workflow(tmp_path, (_pair("literal-a", 1, 0.0, 1.0),), _spec())
+    with pytest.raises(ValueError, match="at least two distinct games"):
+        _run(workflow, _spec())
 
 
 def _variant(index: int, x: float, y: float, *, variant_id: str | None = None):
@@ -406,3 +686,45 @@ def test_calibration_reports_parameter_and_predictive_uncertainty_without_extrem
     uplift = report["predicted_live_uplift"]
     assert uplift["lower"] < uplift["upper"]
     assert 0.0 < report["leader_plus_margin_probability"] < 1.0
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_calibration_fails_closed_and_remains_json_safe_for_nonfinite_inputs(bad: float) -> None:
+    live = (0.4, 1.2, 1.3, 2.2, 2.4, 3.1, 3.4, 4.3)
+    valid = tuple(_variant(i, float(i), y) for i, y in enumerate(live, 1))
+    historical = (replace(valid[0], live_candidate_score=bad),) + valid[1:]
+    reports = (
+        _transfer(valid, current_candidate_metric=bad),
+        _transfer(valid, current_leader_score=bad),
+        _transfer(valid, safety_margin=bad),
+        _transfer(valid, completed_levels_delta=bad),
+        _transfer(valid, maximum_single_game_share=bad),
+        _transfer(historical),
+    )
+    for report in reports:
+        assert report["status"] == "insufficient_calibration"
+        assert report["predicted_live_uplift"] is None
+        assert report["leader_plus_margin_probability"] is None
+        json.dumps(report, allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    ("changes", "historical_change"),
+    [
+        ({"safety_margin": -0.1}, None),
+        ({"maximum_single_game_share": 1.1}, None),
+        ({"newly_progressed_games": -1}, None),
+        ({"coverage": -1}, None),
+        ({}, {"coverage": -1}),
+        ({}, {"local_control_metric": -1.0}),
+    ],
+)
+def test_calibration_semantically_invalid_inputs_fail_closed(changes, historical_change) -> None:
+    live = (0.4, 1.2, 1.3, 2.2, 2.4, 3.1, 3.4, 4.3)
+    history = tuple(_variant(i, float(i), y) for i, y in enumerate(live, 1))
+    if historical_change is not None:
+        history = (replace(history[0], **historical_change),) + history[1:]
+    report = _transfer(history, **changes)
+    assert report["status"] == "insufficient_calibration"
+    assert report["leader_plus_margin_probability"] is None
+    json.dumps(report, allow_nan=False)
