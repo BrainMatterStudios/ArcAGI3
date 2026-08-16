@@ -272,27 +272,27 @@
   and end-to-end game duration when timestamped traces exist; missing components
   are reported as unknown, never inferred.
 
-- [ ] **Step 1: Write RED literal tests for one-wave seven and four-wave 110 geometry**
+- [x] **Step 1: Write RED literal tests for one-wave seven and four-wave 110 geometry**
 
   Seven equal 3,600-second jobs at concurrency seven finish at 3,600. One
   hundred ten equal 7,920-second jobs at concurrency 28 form four waves; the
   final 26 finish at 31,680 before reserve.
 
-- [ ] **Step 2: Implement heterogeneous FIFO scheduling and verify GREEN**
+- [x] **Step 2: Implement heterogeneous FIFO scheduling and verify GREEN**
 
-- [ ] **Step 3: Add RED tests for deadline/reserve sensitivity and unknown telemetry**
+- [x] **Step 3: Add RED tests for deadline/reserve sensitivity and unknown telemetry**
 
   Reserve is an explicit labeled scenario. Slot delay is not called endpoint
   wait. P90/P95 scenarios and slowdown margins use supplied observations.
 
-- [ ] **Step 4: Implement sensitivity and telemetry reports; verify GREEN**
+- [x] **Step 4: Implement sensitivity and telemetry reports; verify GREEN**
 
-- [ ] **Step 5: Run a read-only historical report**
+- [x] **Step 5: Run a read-only historical report**
 
   Use available b1/b2 arm durations separately; do not mislabel the two-arm b2
   root as a four-arm stress block. The output remains untracked.
 
-- [ ] **Step 6: Run focused tests and commit Task 5**
+- [x] **Step 6: Run focused tests and commit Task 5**
 
 ### Task 6: Cryptographically Bound Finalist Replay Attestation
 
