@@ -541,8 +541,8 @@ def derive_same_clock_duration(
 ) -> TelemetryComponent:
     """Derive a duration from one explicitly authorized semantic pair."""
 
-    if not isinstance(start, Timestamp) or not isinstance(end, Timestamp):
-        raise TypeError("start and end must be Timestamp values")
+    if type(start) is not Timestamp or type(end) is not Timestamp:
+        raise TypeError("start and end must be exact Timestamp values")
     _nonblank_string(provenance, "provenance")
     pair = (start.domain, start.kind, end.kind)
     if start.domain != end.domain or pair not in _AUTHORIZED_DURATION_PAIRS:
@@ -581,8 +581,8 @@ def _validate_typed_timestamp(
 ) -> None:
     if timestamp is None:
         return
-    if not isinstance(timestamp, Timestamp):
-        raise TypeError(f"{name} must be a Timestamp or None")
+    if type(timestamp) is not Timestamp:
+        raise TypeError(f"{name} must be an exact Timestamp or None")
     if timestamp.domain != expected_domain:
         raise ValueError(
             f"{name} must belong to domain {expected_domain!r}, got "
@@ -879,8 +879,8 @@ def schedule_fifo(
         )
 
     materialized = tuple(jobs)
-    if not all(isinstance(job, JobDuration) for job in materialized):
-        raise TypeError("jobs must contain only JobDuration values")
+    if not all(type(job) is JobDuration for job in materialized):
+        raise TypeError("jobs must contain only exact JobDuration values")
     names = [job.name for job in materialized]
     if len(names) != len(set(names)):
         raise ValueError("job names must be unique within a schedule")

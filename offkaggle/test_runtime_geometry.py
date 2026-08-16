@@ -115,6 +115,17 @@ def test_schedule_rejects_duplicate_names() -> None:
         )
 
 
+def test_schedule_rejects_job_duration_subclass_that_suppresses_validation() -> None:
+    class BypassJobDuration(JobDuration):
+        def __post_init__(self) -> None:
+            pass
+
+    bypass = BypassJobDuration("invalid-negative-job", -5)
+
+    with pytest.raises(TypeError, match="exact JobDuration"):
+        schedule_fifo([bypass], concurrency=1, deadline_s=10)
+
+
 def test_schedule_rejects_nonfinite_derived_completion() -> None:
     with pytest.raises(ValueError, match="completion"):
         schedule_fifo(
@@ -401,6 +412,34 @@ def test_different_clock_timestamps_cannot_be_subtracted() -> None:
         )
 
 
+def test_direct_derivation_rejects_timestamp_subclass_bypass() -> None:
+    class BypassTimestamp(Timestamp):
+        def __post_init__(self) -> None:
+            pass
+
+    invalid_start = BypassTimestamp(
+        -5,
+        "",
+        "client",
+        "client_request_start",
+        "invalid subclass",
+    )
+    valid_end = Timestamp(
+        10,
+        "client-clock",
+        "client",
+        "client_response",
+        "valid response",
+    )
+
+    with pytest.raises(TypeError, match="exact Timestamp"):
+        derive_same_clock_duration(
+            invalid_start,
+            valid_end,
+            provenance="subclass bypass probe",
+        )
+
+
 def test_same_clock_with_wrong_semantic_kind_cannot_be_subtracted() -> None:
     with pytest.raises(ValueError, match="authorized"):
         derive_same_clock_duration(
@@ -532,6 +571,40 @@ def test_runtime_builder_rejects_harness_timestamp_in_endpoint_domain() -> None:
             endpoint_request_received=Timestamp(
                 1, "shared-clock", "harness", "harness_wait_start", "wrong source"
             )
+        )
+
+
+@pytest.mark.parametrize("include_pair_mate", [False, True])
+def test_builder_rejects_timestamp_subclass_bypass_even_for_partial_pair(
+    include_pair_mate: bool,
+) -> None:
+    class BypassTimestamp(Timestamp):
+        def __post_init__(self) -> None:
+            pass
+
+    invalid_received = BypassTimestamp(
+        -1,
+        "",
+        "endpoint",
+        "endpoint_request_received",
+        "invalid subclass",
+    )
+    service_start = (
+        Timestamp(
+            2,
+            "endpoint-clock",
+            "endpoint",
+            "endpoint_service_start",
+            "valid service start",
+        )
+        if include_pair_mate
+        else None
+    )
+
+    with pytest.raises(TypeError, match="exact Timestamp"):
+        build_runtime_telemetry(
+            endpoint_request_received=invalid_received,
+            endpoint_service_start=service_start,
         )
 
 
