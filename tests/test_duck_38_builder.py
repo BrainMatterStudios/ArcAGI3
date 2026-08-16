@@ -48,12 +48,21 @@ def test_built_notebook_and_metadata_bind_the_same_q38_identity() -> None:
     source = code_source(notebook)
 
     assert PUBLIC_REF in metadata["dataset_sources"]
+    assert metadata["enable_gpu"] is True
+    assert metadata["machine_shape"] == "NvidiaRtxPro6000"
     assert PUBLIC_REF in source
     assert "Qwen/Qwen3.8-27B-FP8" in source
     assert "driessmit1/vrfai-qwen3-6-27b-fp8-hf-snapshot" not in source
     assert "_38_missed" in source
     assert "_d38_wheel_dirs" in source
     assert "_d38_env_candidates" in source
+
+
+def test_builder_documents_the_required_rtx_push_flag() -> None:
+    builder = load_builder()
+
+    assert builder.MACHINE_SHAPE == "NvidiaRtxPro6000"
+    assert "--accelerator NvidiaRtxPro6000" in builder.__doc__
 
 
 def test_builder_changes_only_the_four_declared_cells() -> None:
@@ -74,6 +83,7 @@ def test_builder_changes_only_the_four_declared_cells() -> None:
 
 def test_builder_is_deterministic_and_clears_execution_state() -> None:
     before = CANDIDATE.read_bytes()
+    metadata_before = METADATA.read_bytes()
 
     proc = subprocess.run(
         [sys.executable, str(BUILDER_PATH)],
@@ -85,6 +95,7 @@ def test_builder_is_deterministic_and_clears_execution_state() -> None:
 
     after = CANDIDATE.read_bytes()
     assert after == before
+    assert METADATA.read_bytes() == metadata_before
     assert "canonical hash: 417c1eedb7e3cfae" in proc.stdout
     assert hashlib.sha256(after).hexdigest() == "308d3a42b45ff144b6c25114a31a98180193ac3413317ecc47483174f2e386e1"
     notebook = json.loads(after)
