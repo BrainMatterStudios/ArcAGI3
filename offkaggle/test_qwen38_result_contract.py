@@ -49,6 +49,11 @@ def _expectations(contract, tmp_path: Path):
                 "max_output_tokens": None,
                 "multimodal_upscale": 4,
                 "request_timeout_s": 900.0,
+                "policy": {
+                    "retry_policy": "context_overflow_trim_retry",
+                    "cancellation_policy": "benchmark_no_soft_end_time",
+                    "scorecard_cleanup_mode": "local_server_no_cleanup_loop",
+                },
             },
             mandatory_hashes={
                 "driver": "a" * 64,
@@ -112,7 +117,11 @@ def _result(contract, arm):
         "geometry": dict(arm.geometry),
         "identity": {
             "model": arm.model,
-            "config": dict(arm.config),
+            "config": {key: value for key, value in arm.config.items() if key != "policy"},
+            "policy": {
+                "configured": dict(arm.config["policy"]),
+                "observed": dict(arm.config["policy"]),
+            },
             "serving": {
                 "endpoint": dict(arm.endpoint_fingerprint),
                 "configured": {"model": arm.model},
@@ -475,6 +484,28 @@ def test_endpoint_fingerprint_rejects_secret_bearing_urls(url: str) -> None:
         contract.canonical_endpoint_fingerprint(url)
 
 
+def test_endpoint_fingerprint_collapses_host_default_port_and_path_aliases() -> None:
+    contract = load_contract_module()
+
+    assert contract.canonical_endpoint_fingerprint(
+        "HTTPS://EXAMPLE.TEST:443/v1//") == contract.canonical_endpoint_fingerprint(
+        "https://example.test/v1")
+
+
+def test_quality_block_rejects_canonical_shared_endpoint_alias(tmp_path: Path) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    first, second = expectation.arms
+    object.__setattr__(second, "endpoint", "HTTPS://CONTROL.EXAMPLE:443/v1/")
+    object.__setattr__(second, "endpoint_fingerprint", dict(first.endpoint_fingerprint))
+    paths = {arm.experimental_arm: arm.result_root / "result.json" for arm in expectation.arms}
+    results = {arm.experimental_arm: _result(contract, arm) for arm in expectation.arms}
+
+    violations = contract.validate_block_results(expectation, results, paths)
+
+    assert any("shared endpoint" in item for item in violations), violations
+
+
 @pytest.mark.parametrize("mutation", ["reorder", "omit", "add"])
 def test_arm_contract_requires_exact_ordered_full_environment_ids(
     tmp_path: Path, mutation: str
@@ -516,3 +547,19 @@ def test_arm_contract_rejects_extra_identity_evidence_and_marks_unknown_remote_i
 
     assert any("serving.observed schema" in item for item in violations), violations
     assert any("request_sample.payload schema" in item for item in violations), violations
+
+
+@pytest.mark.parametrize("name", [
+    "retry_policy", "cancellation_policy", "scorecard_cleanup_mode",
+])
+def test_arm_contract_rejects_observed_policy_drift(tmp_path: Path, name: str) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    arm = expectation.arms[0]
+    result = _result(contract, arm)
+    result["identity"]["policy"]["observed"][name] = "drifted"
+
+    violations = contract.validate_arm_result(
+        expectation, arm, result, arm.result_root / "result.json")
+
+    assert any(f"policy.observed.{name}" in item for item in violations), violations

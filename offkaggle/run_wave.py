@@ -50,6 +50,7 @@ import argparse
 import asyncio
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -276,6 +277,11 @@ def full_environment_ids(root: Path) -> tuple[str, ...]:
 def _regular_bytes(path: Path) -> bytes:
     """Read a declared identity input only when lstat proves it is a regular file."""
     path = Path(path)
+    current = path.parent
+    while current != current.parent:
+        if current.is_symlink():
+            raise ValueError(f"identity input has symlink ancestor: {current}")
+        current = current.parent
     try:
         before = path.lstat()
     except FileNotFoundError:
@@ -307,6 +313,12 @@ def identity_code_paths(runner: Path) -> dict[str, Path]:
     toolkit = resolve_checkout_path(REPO, common, Path("reference/arc-agi-toolkit"))
     return {
         "source": AB / "build_patch_closure.py",
+        "build_shipped_screen": AB / "build_shipped_screen.py",
+        "dry_run": AB / "dry_run.py",
+        "behav_probe": RIG / "behav_probe.py",
+        "patch_closure_config": AB / "patch_closure_config.py",
+        "shipped_screen_config": AB / "shipped_screen_config.py",
+        "duck_patches": REPO / "submission/_duck_patched/duck_patches.py",
         "evaluator": REPO / "offkaggle/qwen38_result_contract.py",
         "driver": AB / "pc_driver.py",
         "notebook": resolve_checkout_path(
@@ -314,12 +326,20 @@ def identity_code_paths(runner: Path) -> dict[str, Path]:
         "bundle": TAAF_ROOT / "setup_commands.json",
         "harness_pickle": resolve_checkout_path(
             REPO, common, Path("scratchpad/taaf_scored_ref/benchmark_initial.pkl")),
+        "deploy_target_pickle": resolve_checkout_path(
+            REPO, common, Path("scratchpad/taaf_scored_ref/deploy_target.pkl")),
         "replay_code": TAAF_ROOT / "src/ARC3-Inference/inference/framework/geodesic_postpass.py",
         "runner": Path(runner),
         "serving": REPO / "offkaggle/modal_vllm_serve_qwen38.py",
         "tool_agent": TAAF_ROOT / "src/ARC3-Inference/inference/agent/tool_agent.py",
+        "python_tool_sandbox": TAAF_ROOT / "src/ARC3-Inference/inference/agent/python_tool_sandbox.py",
+        "framework_solver": TAAF_ROOT / "src/ARC3-Inference/inference/framework/solver.py",
         "request_builder": TAAF_ROOT / "src/ARC3-Inference/inference/utils/openai_compat.py",
         "vision_encoder": TAAF_ROOT / "src/ARC3-Inference/inference/agent/vision_context.py",
+        "taaf_benchmark": TAAF_ROOT / "src/tufa-arc-agi-framework/src/taaf/benchmark.py",
+        "taaf_competition_arcade": (
+            TAAF_ROOT / "src/tufa-arc-agi-framework/src/taaf/competition_arcade.py"),
+        "taaf_game_api": TAAF_ROOT / "src/tufa-arc-agi-framework/src/taaf/game_api.py",
         "toolkit_api": toolkit / "arc_agi/api.py",
         "toolkit_base": toolkit / "arc_agi/base.py",
         "toolkit_scorecard": toolkit / "arc_agi/scorecard.py",
@@ -332,6 +352,22 @@ def identity_code_hashes(runner: Path) -> dict[str, str]:
         name: _sha256_content(path)
         for name, path in identity_code_paths(runner).items()
     }
+
+
+def verified_execution_inputs(paths: dict[str, Path]) -> dict[str, bytes]:
+    """Snapshot verified regular-file bytes once for subsequent execution/loading."""
+    return {name: _regular_bytes(path) for name, path in paths.items()}
+
+
+def module_from_verified_bytes(name: str, path: Path, source: bytes):
+    spec = importlib.util.spec_from_loader(name, loader=None, origin=str(path))
+    if spec is None:
+        raise RuntimeError(f"cannot construct verified module {name}")
+    module = importlib.util.module_from_spec(spec)
+    module.__file__ = str(path)
+    sys.modules[name] = module
+    exec(compile(source, str(path), "exec"), module.__dict__)  # noqa: S102
+    return module
 
 
 def registered_identity_config(
@@ -357,6 +393,11 @@ def registered_identity_config(
         "per_game_s": float(per_game_s),
         "max_actions_per_game": None,
         "concurrency": int(concurrency),
+        "policy": {
+            "retry_policy": "context_overflow_trim_retry",
+            "cancellation_policy": "benchmark_no_soft_end_time",
+            "scorecard_cleanup_mode": "local_server_no_cleanup_loop",
+        },
     }
 
 
@@ -531,8 +572,18 @@ def _preflight(base_url: str, token: str, deadline_s: float) -> None:
 # --- arm setup (dry_run_shipped machinery, remote brain) --------------------
 
 
-def _setup_arm(arm: str, workdir: Path) -> dict:
-    from dry_run import load_duck_patches_like_the_kernel  # kernel-shaped loader
+def _setup_arm(arm: str, workdir: Path, execution_inputs: dict[str, bytes]) -> dict:
+    module_from_verified_bytes(
+        "patch_closure_config", AB / "patch_closure_config.py",
+        execution_inputs["patch_closure_config"])
+    module_from_verified_bytes(
+        "shipped_screen_config", AB / "shipped_screen_config.py",
+        execution_inputs["shipped_screen_config"])
+    bld = module_from_verified_bytes(
+        "build_patch_closure", AB / "build_patch_closure.py", execution_inputs["source"])
+    bld._patches_bytes = lambda: execution_inputs["duck_patches"]
+    dry = module_from_verified_bytes("dry_run", AB / "dry_run.py", execution_inputs["dry_run"])
+    load_duck_patches_like_the_kernel = dry.load_duck_patches_like_the_kernel
 
     if arm == "shipped":
         # Clean-process anti-apply guard: the shipped arm must see virgin
@@ -566,14 +617,12 @@ def _setup_arm(arm: str, workdir: Path) -> dict:
     assert "sandbox-alive" in str(sbx.get("stdout", "")), f"sandbox DEAD: {sbx}"
     print("[wave] sandbox liveness: OK", flush=True)
 
-    import behav_probe
+    behav_probe = module_from_verified_bytes(
+        "behav_probe", RIG / "behav_probe.py", execution_inputs["behav_probe"])
     assert behav_probe.install(), "behavioural probe failed to install"
 
-    spec = importlib.util.spec_from_file_location("pc_driver", AB / "pc_driver.py")
-    drv = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(drv)
-
-    import build_patch_closure as bld
+    drv = module_from_verified_bytes(
+        "pc_driver", AB / "pc_driver.py", execution_inputs["driver"])
     bld.BASE_NB = resolve_checkout_path(
         REPO, _git_common_dir(REPO), Path("submission/_duck_base/duck-base.ipynb"))
     source_hash, patch_hash = bld._source_hashes()
@@ -586,10 +635,8 @@ def _setup_arm(arm: str, workdir: Path) -> dict:
         REPO, _git_common_dir(REPO), Path("scratchpad/taaf_scored_ref/benchmark_initial.pkl"))
     target_pickle = resolve_checkout_path(
         REPO, _git_common_dir(REPO), Path("scratchpad/taaf_scored_ref/deploy_target.pkl"))
-    with open(benchmark_pickle, "rb") as f:
-        bm = pickle.load(f)
-    with open(target_pickle, "rb") as f:
-        target = pickle.load(f)
+    bm = pickle.load(io.BytesIO(execution_inputs["harness_pickle"]))
+    target = pickle.load(io.BytesIO(execution_inputs["deploy_target_pickle"]))
     artifacts_dir = isolate_solver_artifacts(bm.solver, workdir)
     target.actual_run_as_submission = False   # kernel cell 10 with
     target.is_competition_rerun = False       # TRUE_SUBMISSION=False
@@ -601,7 +648,10 @@ def _setup_arm(arm: str, workdir: Path) -> dict:
     if arm == "shipped":
         # The notebook seam: the builder's EXACT prelude rebinds the two
         # driver helpers that would otherwise hard-assert a patch layer.
-        from build_shipped_screen import SHIPPED_PRELUDE
+        shipped = module_from_verified_bytes(
+            "build_shipped_screen", AB / "build_shipped_screen.py",
+            execution_inputs["build_shipped_screen"])
+        SHIPPED_PRELUDE = shipped.SHIPPED_PRELUDE
         exec(compile(SHIPPED_PRELUDE, "<shipped-prelude>", "exec"), drv.__dict__)  # noqa: S102
 
     return {"drv": drv, "behav_probe": behav_probe, "bm": bm, "target": target,
@@ -688,11 +738,23 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--base-url does not match immutable manifest endpoint")
     if not base_url.endswith("/v1"):
         parser.error(f"--base-url must end in /v1, got {args.base_url!r}")
+    identity_paths = identity_code_paths(Path(__file__).resolve())
+    execution_inputs = verified_execution_inputs(identity_paths)
+    bound_code_hashes = {
+        name: hashlib.sha256(content).hexdigest()
+        for name, content in execution_inputs.items()
+    }
 
     ts = time.strftime("%Y%m%d-%H%M%S")
     out_dir = result_dir(args.out, args.arm, ts)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    module_from_verified_bytes(
+        "patch_closure_config", AB / "patch_closure_config.py",
+        execution_inputs["patch_closure_config"])
+    module_from_verified_bytes(
+        "shipped_screen_config", AB / "shipped_screen_config.py",
+        execution_inputs["shipped_screen_config"])
     contract = arm_contract(args.arm)          # also puts AB on sys.path
     overrides = {}
     if args.analyzer_temperature is not None:
@@ -711,7 +773,7 @@ def main(argv: list[str] | None = None) -> int:
     environment_root = Path(os.environ["ARC_ENVIRONMENTS_DIR"])
     revision = toolkit_revision()
     provenance["actual_hashes"] = {
-        **identity_code_hashes(Path(__file__).resolve()),
+        **bound_code_hashes,
         "environment_manifest_sha256": environment_manifest_sha256(environment_root),
         "toolkit_revision_sha256": hashlib.sha256(revision.encode("utf-8")).hexdigest(),
     }
@@ -739,7 +801,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.skip_preflight and not args.host_check:
         _preflight(base_url, token, args.preflight_timeout)
 
-    state = _setup_arm(args.arm, out_dir)
+    state = _setup_arm(args.arm, out_dir, execution_inputs)
     if args.host_check:
         print("[wave] local host check: exact harness and scored artifacts OK", flush=True)
         return 0

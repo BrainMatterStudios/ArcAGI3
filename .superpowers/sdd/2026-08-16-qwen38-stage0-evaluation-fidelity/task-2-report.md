@@ -105,3 +105,50 @@ model aliases are not treated as proof of the deployed process.
 The protected pre-existing dirty paths `docs/submission-ledger.json`,
 `offkaggle/results/`, and `taaf_harness_artifacts/` were not staged or changed by
 this correction. The Kaggle notebook was not changed.
+
+## Fix round 2 — canonical identity and execution binding
+
+Status remains `DONE_WITH_CONCERNS`: the four new blocking findings are fixed,
+while endpoint-side runtime fields remain explicit non-consumable unknowns.
+
+- Endpoint fingerprints now canonicalize scheme/host case, default ports,
+  duplicate/trailing path separators, and dot path components. Quality-arm
+  uniqueness compares canonicalized endpoint URLs rather than raw spelling or
+  untrusted declared fingerprints. Effective serving and request URLs reject
+  malformed authorities, userinfo, query, fragment, whitespace, and unexpected
+  API paths before network use/evidence creation.
+- Request-recorder restorers now own a specific binding. Nested rebinding
+  restores the prior sink; the outer binding restores the original function.
+  The public `pc_main` wrapper restores from an unconditional `finally`, so
+  `KeyboardInterrupt`, cancellation, and other `BaseException` exits cannot
+  leave the process-global wrapper installed.
+- The direct execution allowlist now contains 28 explicit regular files,
+  including `build_shipped_screen.py`, `dry_run.py`, `behav_probe.py`, both
+  config modules, `duck_patches.py`, `deploy_target.pkl`, both scored pickles,
+  the directly imported inference/TAAF modules, and the prior runner/driver/
+  serving/toolkit inputs. Attestation rejects symlink ancestors. The runner
+  snapshots verified bytes once and executes/loads the setup modules, driver,
+  patch bytes, and pickles from that immutable snapshot, closing a
+  mutate-and-restore filesystem race for those execution inputs.
+- Configured retry/cancellation/cleanup policy is again manifest identity, but
+  is separated from observed policy evidence. Retry evidence is derived from
+  the live `ToolAgent.analyze` code object; cancellation from the actual
+  `soft_end_time` passed to the benchmark; cleanup from the started server API
+  object's callback state. The validator rejects each observed-policy drift.
+
+Fresh RED evidence covered canonical endpoint aliases/shared endpoints, unsafe
+effective request/serving URLs, nested recorder restoration, `KeyboardInterrupt`
+cleanup, symlink ancestors, omitted direct inputs, immutable-byte execution
+across mutate/restore, and all three policy mutations. After implementation:
+
+```text
+pytest -q offkaggle/test_qwen38_result_contract.py offkaggle/test_qwen38_screen.py
+110 passed in 0.90s
+
+live ToolAgent code-object policy probe
+context_overflow_trim_retry
+```
+
+The fresh prescribed three-file run reported `114 passed, 8 failed`; the eight
+failures are the unchanged banked-wave `ZeroDivisionError` cases described
+above.

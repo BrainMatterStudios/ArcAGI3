@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 from pathlib import Path
 import tempfile
 from typing import Any, Mapping
@@ -32,19 +33,29 @@ REMOTE_UNKNOWN_FIELDS = (
 
 def canonical_endpoint_fingerprint(url: str) -> dict[str, str]:
     """Return a credential-free endpoint identity suitable for immutable manifests."""
-    parsed = urlsplit(str(url))
+    raw = str(url)
+    if any(char.isspace() for char in raw):
+        raise ValueError("endpoint contains whitespace")
+    parsed = urlsplit(raw)
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
         raise ValueError("endpoint must be an absolute HTTP(S) URL")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("endpoint must not contain credentials")
     if parsed.query or parsed.fragment:
         raise ValueError("endpoint must not contain query or fragment data")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("endpoint has malformed authority") from exc
     authority = parsed.hostname.lower()
-    if parsed.port is not None:
-        authority = f"{authority}:{parsed.port}"
+    if port is not None and port != {"http": 80, "https": 443}[parsed.scheme.lower()]:
+        authority = f"{authority}:{port}"
+    path = "/" + posixpath.normpath("/" + parsed.path.lstrip("/")).lstrip("/")
+    while "//" in path:
+        path = path.replace("//", "/")
     return {
         "scheme": parsed.scheme.lower(),
-        "path": parsed.path.rstrip("/") or "/",
+        "path": path.rstrip("/") or "/",
         "authority_sha256": hashlib.sha256(authority.encode("utf-8")).hexdigest(),
     }
 
@@ -286,7 +297,9 @@ def _validate_effective_identity(
 ) -> list[str]:
     prefix = f"{arm.experimental_arm}: identity"
     violations: list[str] = []
-    for section in ("config", "serving", "request_sample", "runtime", "code", "environment"):
+    for section in (
+        "config", "policy", "serving", "request_sample", "runtime", "code", "environment"
+    ):
         if not isinstance(identity.get(section), Mapping):
             violations.append(f"{prefix}.{section} is missing")
 
@@ -329,7 +342,23 @@ def _validate_effective_identity(
                 f"{INELIGIBLE_PREFIX} {arm.experimental_arm}: mandatory remote identity is unknown")
 
     request = identity.get("request_sample")
-    config = dict(arm.config)
+    config = {key: value for key, value in arm.config.items() if key != "policy"}
+    policy = identity.get("policy")
+    expected_policy = arm.config.get("policy")
+    if isinstance(policy, Mapping):
+        if set(policy) != {"configured", "observed"}:
+            violations.append(f"{prefix}.policy schema is not exact")
+        configured = policy.get("configured")
+        observed = policy.get("observed")
+        if configured != expected_policy:
+            violations.append(f"{prefix}.policy.configured does not match manifest")
+        if not isinstance(observed, Mapping) or set(observed) != set(expected_policy or {}):
+            violations.append(f"{prefix}.policy.observed schema is not exact")
+        elif isinstance(expected_policy, Mapping):
+            for name, expected in expected_policy.items():
+                if observed.get(name) != expected:
+                    violations.append(
+                        f"{prefix}.policy.observed.{name} does not match configured policy")
     if isinstance(request, Mapping):
         if set(request) != {
             "endpoint", "authorization_present", "header_names", "payload", "images", "tokens"
@@ -427,8 +456,6 @@ def _validate_effective_identity(
 
     runtime = identity.get("runtime")
     if isinstance(runtime, Mapping):
-        if runtime.get("scorecard_cleanup_mode") != config.get("scorecard_cleanup_mode", runtime.get("scorecard_cleanup_mode")):
-            violations.append(f"{prefix}.runtime.scorecard_cleanup_mode does not match manifest")
         for phase, required_paths in (
             ("post_construction", ("outer_solver_root", "wave_benchmark_root", "wave_solver_root")),
             ("post_run", ("wave_benchmark_root", "wave_solver_root")),
@@ -506,7 +533,8 @@ def validate_arm_result(
     else:
         if identity.get("model") != arm.model:
             violations.append(f"{prefix} identity.model does not match manifest")
-        if identity.get("config") != dict(arm.config):
+        expected_config = {key: value for key, value in arm.config.items() if key != "policy"}
+        if identity.get("config") != expected_config:
             violations.append(f"{prefix} identity.config does not match manifest")
         violations.extend(_validate_effective_identity(arm, identity))
     if result.get("hashes") != dict(arm.mandatory_hashes):
@@ -591,6 +619,7 @@ def validate_block_results(
         violations.append("block has duplicate run IDs")
     block_root = block.block_root.resolve(strict=False)
     roots: list[tuple[ArmExpectation, Path]] = []
+    canonical_endpoints: list[tuple[tuple[str, str], ...]] = []
     for arm in block.arms:
         if arm.block_id != block.block_id:
             violations.append(
@@ -604,6 +633,7 @@ def validate_block_results(
         except ValueError:
             violations.append(f"{arm.experimental_arm}: manifest endpoint is unsafe or invalid")
         else:
+            canonical_endpoints.append(tuple(sorted(expected_endpoint.items())))
             if dict(arm.endpoint_fingerprint) != expected_endpoint:
                 violations.append(
                     f"{arm.experimental_arm}: endpoint_fingerprint differs from manifest endpoint")
@@ -630,11 +660,10 @@ def validate_block_results(
             if _same_root(left_root, right_root):
                 violations.append(
                     f"{left_arm.experimental_arm}/{right_arm.experimental_arm}: shared root or alias")
-    endpoints = [arm.endpoint for arm in block.arms]
     if block.purpose == "quality":
         if any(arm.endpoint_policy != "unique" for arm in block.arms):
             violations.append("quality block requires endpoint_policy='unique'")
-        if len(endpoints) != len(set(endpoints)):
+        if len(canonical_endpoints) != len(set(canonical_endpoints)):
             violations.append("quality block has shared endpoint")
         intervals: list[tuple[str, datetime, datetime]] = []
         for arm in block.arms:

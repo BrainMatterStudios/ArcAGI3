@@ -24,6 +24,7 @@ import hashlib as _pc_hashlib
 import json as _pc_json
 import os as _pc_os
 import pathlib as _pc_pathlib
+import posixpath as _pc_posixpath
 import secrets as _pc_secrets
 import struct as _pc_struct
 import sys as _pc_sys
@@ -317,14 +318,54 @@ def _pc_effective_config(tool_agent_module, solver, upscale):
     }
 
 
-def _pc_sanitized_endpoint(url):
-    parsed = _pc_urlparse.urlsplit(str(url))
+def _pc_code_names(code):
+    names = set(getattr(code, "co_names", ()))
+    for const in getattr(code, "co_consts", ()):
+        if hasattr(const, "co_names"):
+            names.update(_pc_code_names(const))
+    return names
+
+
+def _pc_observe_retry_policy(tool_agent_module):
+    analyze = getattr(getattr(tool_agent_module, "ToolAgent", None), "analyze", None)
+    names = _pc_code_names(getattr(analyze, "__code__", None))
+    if {"_is_context_length_error", "_trim_messages_for_context"}.issubset(names):
+        return "context_overflow_trim_retry"
+    return "unknown_local_retry_policy"
+
+
+def _pc_observe_cleanup_policy(server):
+    api = getattr(server, "_api", None)
+    if api is not None and getattr(api, "on_scorecard_close", None) is None:
+        return "local_server_no_cleanup_loop"
+    return "unknown_local_cleanup_policy"
+
+
+def _pc_sanitized_endpoint(url, expected_path=None):
+    raw = str(url)
+    if any(char.isspace() for char in raw):
+        raise ValueError("unsafe endpoint")
+    parsed = _pc_urlparse.urlsplit(raw)
+    if (parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment):
+        raise ValueError("unsafe endpoint")
     authority = (parsed.hostname or "").lower()
-    if parsed.port is not None:
-        authority = f"{authority}:{parsed.port}"
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("unsafe endpoint") from exc
+    if port is not None and port != {"http": 80, "https": 443}[parsed.scheme.lower()]:
+        authority = f"{authority}:{port}"
+    path = "/" + _pc_posixpath.normpath("/" + parsed.path.lstrip("/")).lstrip("/")
+    while "//" in path:
+        path = path.replace("//", "/")
+    path = path.rstrip("/") or "/"
+    if expected_path is not None and path != expected_path:
+        raise ValueError("unexpected endpoint path")
     return {
         "scheme": parsed.scheme.lower(),
-        "path": parsed.path.rstrip("/") or "/",
+        "path": path,
         "authority_sha256": _pc_hashlib.sha256(authority.encode()).hexdigest(),
     }
 
@@ -382,7 +423,7 @@ def _pc_sanitize_request_sample(url, headers, payload, usage):
     usage = usage if isinstance(usage, dict) else {}
     visual = usage.get("visual_tokens")
     return {
-        "endpoint": _pc_sanitized_endpoint(url),
+        "endpoint": _pc_sanitized_endpoint(url, "/v1/chat/completions"),
         "authorization_present": any(str(name).lower() == "authorization" for name in headers),
         "header_names": safe_headers,
         "payload": safe_payload,
@@ -403,8 +444,15 @@ def _pc_install_request_recorder(tool_agent_module, sink):
     original = tool_agent_module.requests.post
     if getattr(original, "_pc_identity_recorder", False):
         state = original._pc_identity_recorder_state
+        previous_sink = state["sink"]
         state["sink"] = sink
-        return lambda: None
+
+        def restore_binding():
+            if (tool_agent_module.requests.post is original
+                    and state.get("sink") is sink):
+                state["sink"] = previous_sink
+
+        return restore_binding
 
     state = {"sink": sink}
 
@@ -428,7 +476,11 @@ def _pc_install_request_recorder(tool_agent_module, sink):
     post._pc_identity_recorder = True
     post._pc_identity_recorder_state = state
     tool_agent_module.requests.post = post
-    return lambda: setattr(tool_agent_module.requests, "post", original)
+    def restore_wrapper():
+        if (tool_agent_module.requests.post is post and state.get("sink") is sink):
+            tool_agent_module.requests.post = original
+
+    return restore_wrapper
 
 
 def _pc_serving_probe():
@@ -440,6 +492,7 @@ def _pc_serving_probe():
     expected_id = _pc_os.environ.get("LOCAL_ANALYZER_MODEL_ID", "")
     if not base_url:
         raise RuntimeError("[pc] no analyzer base URL configured")
+    endpoint = _pc_sanitized_endpoint(base_url, "/v1")
     with _pc_urlreq.urlopen(base_url + "/models", timeout=30) as r:
         models = _pc_json.loads(r.read().decode()).get("data", [])
         ids = [m.get("id", "") for m in models]
@@ -449,7 +502,7 @@ def _pc_serving_probe():
         _pc_json.dumps(ids, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     ).hexdigest()
     return {
-        "endpoint": _pc_sanitized_endpoint(base_url),
+        "endpoint": endpoint,
         "configured": {"model": expected_id},
         "observed": {
             "expected_model_present": True,
@@ -732,11 +785,11 @@ def _pc_verified_attestation(callback, expected, phase):
     return observed
 
 
-async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
+async def _pc_main_impl(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
                   source_base_sha256, patch_sha256,
                   behav_report=None, behav_assert=None,
                   dry_run=False, dry_exercise=None, reading=None, provenance=None,
-                  identity_re_attest=None):
+                  identity_re_attest=None, _request_restore_holder=None):
     """Run ONE arm at the given geometry and write patch_closure_result.json.
 
     `dry_exercise(sessions)` is a dry-run-only seam invoked after the wave and
@@ -823,8 +876,19 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
         stage["s"] = "config_snapshot"
         from inference.agent import tool_agent as _ta
         from inference.agent import vision_context as _vision
+        configured_policy = dict((provenance.get("expected_config") or {}).get("policy") or {})
+        identity["policy"] = {
+            "configured": configured_policy,
+            "observed": {
+                "retry_policy": _pc_observe_retry_policy(_ta),
+                "cancellation_policy": None,
+                "scorecard_cleanup_mode": None,
+            },
+        }
         request_evidence = {"sample": None}
         request_restore = _pc_install_request_recorder(_ta, request_evidence)
+        if _request_restore_holder is not None:
+            _request_restore_holder["restore"] = request_restore
 
         stage["s"] = "serving_probe"
         identity["serving"] = _pc_serving_probe()
@@ -896,6 +960,8 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
             clones = list(srv.exposed_game_ids)
             if len(clones) != clones_n:
                 raise RuntimeError(f"expected {clones_n} clones, got {len(clones)}")
+            identity["policy"]["observed"]["scorecard_cleanup_mode"] = (
+                _pc_observe_cleanup_policy(srv))
             cmap = {}
             for ei in srv._arcade.available_environments:
                 src = None
@@ -925,7 +991,6 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
             arm_root = provenance.get("arm_root", working_dir)
             identity["runtime"] = {
                 "start_monotonic_s": monotonic_start,
-                "scorecard_cleanup_mode": "local_server_does_not_start_cleanup_loop",
                 "post_construction": {
                     "outer_solver_root": str(_pc_path_under(
                         getattr(bm.solver, "job_dir", None), arm_root, "outer solver")),
@@ -945,7 +1010,11 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
             print(f"[pc] arm {arm}: {len(games)} clones @ {geometry['per_game_s']}s "
                   f"concurrency={getattr(wave_bm.solver, 'concurrency', None)} "
                   f"arcade={srv.base_url}", flush=True)
-            await wave_bm.run(soft_end_time=None, runtime_environment=target,
+            soft_end_time = None
+            identity["policy"]["observed"]["cancellation_policy"] = (
+                "benchmark_no_soft_end_time" if soft_end_time is None
+                else "benchmark_soft_end_time")
+            await wave_bm.run(soft_end_time=soft_end_time, runtime_environment=target,
                               minimal_diagnostics=False)
 
             stage["s"] = "collect"
@@ -959,7 +1028,11 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
                 if effective_model:
                     identity["config"]["model"] = str(effective_model)
                     identity["model"] = str(effective_model)
-                if provenance and identity["config"] != provenance.get("expected_config"):
+                expected_config = {
+                    key: value for key, value in (provenance.get("expected_config") or {}).items()
+                    if key != "policy"
+                }
+                if provenance and identity["config"] != expected_config:
                     raise RuntimeError(
                         "[pc] effective imported runtime config drifted from immutable manifest")
             session_paths = _pc_attest_sessions(
@@ -1096,7 +1169,7 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
 
     result["ended_utc"] = _pc_time.strftime("%Y-%m-%dT%H:%M:%SZ", _pc_time.gmtime())
     result["ended_monotonic_s"] = _pc_time.monotonic()
-    if callable(request_restore):
+    if callable(request_restore) and _request_restore_holder is None:
         request_restore()
     dump()
     lvl = [r.get("levels_completed") or 0 for r in result["rows"]]
@@ -1108,3 +1181,14 @@ async def pc_main(bm, target, working_dir, arm, arm_env, hypothesis, geometry,
           f"stale_closes={(pd.get('watchdog') or {}).get('stall_kills')}", flush=True)
     print(f"[pc] DONE stage={stage['s']} in {round(_pc_time.time() - t0, 1)}s", flush=True)
     return result
+
+
+async def pc_main(*args, **kwargs):
+    """Ownership-safe public wrapper around the single-arm implementation."""
+    holder = {}
+    try:
+        return await _pc_main_impl(*args, **kwargs, _request_restore_holder=holder)
+    finally:
+        restore = holder.pop("restore", None)
+        if callable(restore):
+            restore()

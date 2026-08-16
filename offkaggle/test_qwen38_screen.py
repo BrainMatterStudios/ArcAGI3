@@ -325,7 +325,7 @@ def test_request_sample_is_actual_sanitized_and_accounts_for_image_and_tokens() 
     }
 
     sample = driver._pc_sanitize_request_sample(
-        "https://user:password@secret.example/v1/chat/completions?token=bad",
+        "https://secret.example/v1/chat/completions",
         {"Authorization": "Bearer super-secret", "Content-Type": "application/json"},
         payload,
         {"prompt_tokens": 123, "completion_tokens": 45, "total_tokens": 168},
@@ -479,6 +479,11 @@ def test_registered_identity_config_pins_request_runtime_and_serving_controls() 
         "per_game_s": 3600.0,
         "max_actions_per_game": None,
         "concurrency": 7,
+        "policy": {
+            "retry_policy": "context_overflow_trim_retry",
+            "cancellation_policy": "benchmark_no_soft_end_time",
+            "scorecard_cleanup_mode": "local_server_no_cleanup_loop",
+        },
     }
 
 
@@ -667,7 +672,7 @@ def test_request_recorder_observes_real_post_without_serializing_secrets() -> No
     driver._pc_install_request_recorder(effective_module, sink)
 
     response = effective_module.requests.post(
-        "https://user:password@secret.example/v1/chat/completions?token=nope",
+        "https://secret.example/v1/chat/completions",
         headers={"Authorization": "Bearer hidden", "Content-Type": "application/json",
                  "X-PRIVATE-PROMPT": "private header"},
         json={
@@ -720,6 +725,58 @@ def test_request_recorder_rebinds_sink_for_sequential_arms() -> None:
     assert second["sample"]["payload"]["seed"] == 2
 
 
+def test_request_recorder_restorers_restore_prior_sink_and_wrapper() -> None:
+    driver = load_pc_driver_module()
+
+    class Response:
+        def json(self):
+            return {"usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
+
+    original = lambda url, **kwargs: Response()
+    module = SimpleNamespace(requests=SimpleNamespace(post=original))
+    first, second = {"sample": None}, {"sample": None}
+    restore_first = driver._pc_install_request_recorder(module, first)
+    wrapper = module.requests.post
+    restore_second = driver._pc_install_request_recorder(module, second)
+    restore_second()
+    module.requests.post("https://example.test/v1/chat/completions", json={"seed": 1})
+    assert first["sample"]["payload"]["seed"] == 1
+    assert second["sample"] is None
+    assert module.requests.post is wrapper
+    restore_first()
+    assert module.requests.post is original
+
+
+@pytest.mark.parametrize("url", [
+    "https://user:secret@example.test/v1/chat/completions",
+    "https://example.test/v1/chat/completions?token=secret",
+    "https://example.test/v1/chat/completions#secret",
+    "https://example.test/v1/models",
+])
+def test_request_evidence_rejects_unsafe_or_unexpected_effective_url(url: str) -> None:
+    driver = load_pc_driver_module()
+
+    with pytest.raises(ValueError):
+        driver._pc_sanitize_request_sample(url, {}, {}, {})
+
+
+def test_serving_probe_rejects_unsafe_effective_url_before_network(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver = load_pc_driver_module()
+    called = {"network": False}
+    monkeypatch.setenv("LOCAL_ANALYZER_BASE_URL", "https://user:secret@example.test/v1")
+    monkeypatch.setattr(
+        driver._pc_urlreq, "urlopen",
+        lambda *args, **kwargs: called.__setitem__("network", True),
+    )
+
+    with pytest.raises(ValueError):
+        driver._pc_serving_probe()
+
+    assert called["network"] is False
+
+
 def test_pc_main_failure_artifact_uses_fixed_schema_without_exception_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -746,12 +803,77 @@ def test_pc_main_failure_artifact_uses_fixed_schema_without_exception_text(
         assert secret not in serialized
 
 
+def test_pc_main_restores_request_wrapper_on_base_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver = load_pc_driver_module()
+    original = lambda *args, **kwargs: None
+    tool_agent = types.ModuleType("inference.agent.tool_agent")
+    tool_agent.requests = SimpleNamespace(post=original)
+    vision = types.ModuleType("inference.agent.vision_context")
+    package = types.ModuleType("inference.agent")
+    package.tool_agent, package.vision_context = tool_agent, vision
+    monkeypatch.setitem(sys.modules, "inference.agent", package)
+    monkeypatch.setitem(sys.modules, "inference.agent.tool_agent", tool_agent)
+    monkeypatch.setitem(sys.modules, "inference.agent.vision_context", vision)
+    monkeypatch.setattr(driver, "_pc_verify_arm_env", lambda *args: {})
+    monkeypatch.setattr(driver, "_pc_patch_proof", lambda: {"complete": True})
+    monkeypatch.setattr(driver, "_pc_animation_probe", lambda *args: {"present": False})
+    monkeypatch.setattr(
+        driver, "_pc_serving_probe",
+        lambda: (_ for _ in ()).throw(KeyboardInterrupt("stop")),
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(driver.pc_main(
+            bm=SimpleNamespace(solver=SimpleNamespace()), target=None,
+            working_dir=tmp_path, arm="shipped", arm_env={}, hypothesis="test",
+            geometry={}, source_base_sha256="a", patch_sha256="b", dry_run=True,
+        ))
+
+    assert tool_agent.requests.post is original
+
+
 def test_post_check_identity_drift_is_rejected() -> None:
     driver = load_pc_driver_module()
 
     with pytest.raises(RuntimeError, match="post-run"):
         driver._pc_verified_attestation(
             lambda: {"driver": "changed"}, {"driver": "expected"}, "post-run")
+
+
+def test_identity_hash_rejects_symlink_ancestor(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "loaded.py").write_text("VALUE = 1\n", encoding="utf-8")
+    alias = tmp_path / "alias"
+    alias.symlink_to(real, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="symlink"):
+        run_wave._sha256_content(alias / "loaded.py")
+
+
+def test_identity_allowlist_covers_every_directly_loaded_setup_input() -> None:
+    paths = run_wave.identity_code_paths(run_wave.Path(run_wave.__file__))
+
+    assert {
+        "build_shipped_screen", "dry_run", "behav_probe", "deploy_target_pickle",
+        "patch_closure_config", "shipped_screen_config", "duck_patches",
+    }.issubset(paths)
+
+
+def test_verified_execution_bytes_are_used_despite_mutate_and_restore(
+    tmp_path: Path
+) -> None:
+    source = tmp_path / "executed.py"
+    source.write_text("VALUE = 'verified'\n", encoding="utf-8")
+    snapshot = run_wave.verified_execution_inputs({"executed": source})
+    source.write_text("VALUE = 'mutated'\n", encoding="utf-8")
+    module = run_wave.module_from_verified_bytes(
+        "bound_execution_test", source, snapshot["executed"])
+    source.write_text("VALUE = 'verified'\n", encoding="utf-8")
+
+    assert module.VALUE == "verified"
 
 
 def test_runner_rejects_endpoint_drift_before_creating_output_or_installing_env(
@@ -845,6 +967,9 @@ def test_zero_gpu_pc_main_json_is_ineligible_through_production_summary(
 
     tool_agent.requests = SimpleNamespace(post=lambda url, **kwargs: AnalyzerResponse())
     tool_agent._resolve_request_log_path = lambda state: state.parent / "requests.jsonl"
+    def fake_analyze(self):
+        return _is_context_length_error, self._trim_messages_for_context  # noqa: F821
+    tool_agent.ToolAgent = type("ToolAgent", (), {"analyze": fake_analyze})
     vision = types.ModuleType("inference.agent.vision_context")
     vision.current_grid_image_upscale = lambda: 4
     inference = types.ModuleType("inference")
@@ -923,6 +1048,7 @@ def test_zero_gpu_pc_main_json_is_ineligible_through_production_summary(
         _arcade = SimpleNamespace(available_environments=[SimpleNamespace(
             game_id="k000", private_tags=["taaf_source_game:ar25-0c556536"])])
         base_url = "http://local"
+        _api = SimpleNamespace(on_scorecard_close=None)
 
         def start(self):
             return self
@@ -1170,6 +1296,11 @@ def _contracted_block(screen, tmp_path: Path):
                 "model": screen.QWEN38_MODEL,
                 "temperature": 0.6,
                 "multimodal_upscale": 4,
+                "policy": {
+                    "retry_policy": "context_overflow_trim_retry",
+                    "cancellation_policy": "benchmark_no_soft_end_time",
+                    "scorecard_cleanup_mode": "local_server_no_cleanup_loop",
+                },
             },
             mandatory_hashes={
                 "driver": "a" * 64,
@@ -1246,7 +1377,11 @@ def _contracted_block(screen, tmp_path: Path):
             "geometry": dict(arm.geometry),
             "identity": {
                 "model": arm.model,
-                "config": dict(arm.config),
+                "config": {key: value for key, value in arm.config.items() if key != "policy"},
+                "policy": {
+                    "configured": dict(arm.config["policy"]),
+                    "observed": dict(arm.config["policy"]),
+                },
                 "serving": {
                     "endpoint": dict(arm.endpoint_fingerprint),
                     "configured": {"model": arm.model},
