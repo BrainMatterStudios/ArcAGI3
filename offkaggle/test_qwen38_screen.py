@@ -301,36 +301,25 @@ def _fake_result(screen, scores: list[float], levels: list[int]) -> dict:
     }
 
 
-def test_summarize_block_reports_paired_score_and_depth() -> None:
+def test_summarize_block_requires_external_contract_and_explicit_paths() -> None:
     screen = load_screen_module()
     control = _fake_result(screen, [1, 2, 3, 4, 5, 6, 7], [0, 1, 1, 2, 0, 1, 0])
     better = _fake_result(screen, [2, 3, 4, 5, 6, 7, 8], [1, 1, 2, 2, 0, 1, 0])
-    summary = screen.summarize_block(
-        {
+    with pytest.raises(TypeError):
+        screen.summarize_block({
             "control": control,
             "temp1": better,
             "vision8": control,
             "temp1_vision8": control,
-        }
-    )
-
-    assert summary["valid"] is True
-    assert summary["arms"]["control"]["mean_score"] == pytest.approx(4.0)
-    assert summary["arms"]["control"]["completed_levels"] == 5
-    assert summary["arms"]["control"]["games_l1"] == 4
-    assert summary["arms"]["control"]["games_l2"] == 1
-    assert summary["arms"]["temp1"]["generated_tokens"] == 700
-    assert summary["paired_vs_control"]["temp1"]["mean_score_delta"] == pytest.approx(1.0)
-    assert summary["paired_vs_control"]["temp1"]["completed_levels_delta"] == 2
+        })
 
 
-def test_summarize_block_rejects_missing_focus_game() -> None:
+def test_synthetic_metrics_helper_never_claims_contract_validity() -> None:
     screen = load_screen_module()
     control = _fake_result(screen, [1, 2, 3, 4, 5, 6, 7], [0, 1, 1, 2, 0, 1, 0])
-    control["rows_by_source"].pop(screen.FOCUS_GAMES[-1])
-    results = {
+    metrics = screen._summarize_metrics({
         name: control for name in ("control", "temp1", "vision8", "temp1_vision8")
-    }
-    summary = screen.summarize_block(results)
-    assert summary["valid"] is False
-    assert any("missing focus games" in reason for reason in summary["invalid_reasons"])
+    })
+
+    assert "valid" not in metrics
+    assert "promotion_ready" not in metrics

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,6 +20,36 @@ import time
 from typing import Any
 import urllib.error
 import urllib.request
+import uuid
+
+try:  # Direct execution puts offkaggle itself on sys.path.
+    from qwen38_result_contract import (  # type: ignore[import-not-found]
+        ArmExpectation,
+        BlockExpectation,
+        COMPLETE_VALID_STATUS,
+        atomic_write_json,
+        block_expectation_from_dict,
+        canonical_contract_sha256,
+        create_running_state,
+        expectation_to_dict,
+        validate_block_quarantine,
+        validate_block_results,
+        write_complete_valid_summary,
+    )
+except ModuleNotFoundError:  # Importlib tests load this file outside the package.
+    from offkaggle.qwen38_result_contract import (
+        ArmExpectation,
+        BlockExpectation,
+        COMPLETE_VALID_STATUS,
+        atomic_write_json,
+        block_expectation_from_dict,
+        canonical_contract_sha256,
+        create_running_state,
+        expectation_to_dict,
+        validate_block_quarantine,
+        validate_block_results,
+        write_complete_valid_summary,
+    )
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -49,6 +81,7 @@ class LaunchSpec:
     seed: int
     temperature: float
     upscale: int
+    endpoint: str = ""
 
 
 def validate_screen_budget(specs: list[LaunchSpec]) -> None:
@@ -119,6 +152,7 @@ def build_screen_commands(
                 seed=seed,
                 temperature=temperature,
                 upscale=upscale,
+                endpoint=base_url,
             )
         )
     validate_screen_budget(specs)
@@ -155,35 +189,19 @@ def _per_game(result: dict[str, Any]) -> dict[str, dict[str, float | int]]:
     }
 
 
-def summarize_block(results: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    invalid: list[str] = []
-    expected_arms = {name for name, _, _ in ARM_VALUES}
-    missing_arms = sorted(expected_arms - set(results))
-    if missing_arms:
-        invalid.append(f"missing arms: {missing_arms}")
-
+def _summarize_metrics(results: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Metrics only; intentionally cannot make a validity or promotion claim."""
     metrics: dict[str, dict[str, Any]] = {}
     per_game: dict[str, dict[str, dict[str, float | int]]] = {}
-    expected_games = set(FOCUS_GAMES)
-    for name in sorted(expected_arms & set(results)):
+    for name in sorted(results):
         result = results[name]
-        if result.get("stage") != "done" or result.get("error") is not None:
-            invalid.append(
-                f"{name}: stage={result.get('stage')!r} error={result.get('error')!r}")
-        actual_games = set(result.get("rows_by_source") or {})
-        missing = sorted(expected_games - actual_games)
-        extra = sorted(actual_games - expected_games)
-        if missing:
-            invalid.append(f"{name}: missing focus games {missing}")
-        if extra:
-            invalid.append(f"{name}: unexpected games {extra}")
         metrics[name] = _arm_metrics(result)
         per_game[name] = _per_game(result)
 
     paired: dict[str, dict[str, Any]] = {}
     control = per_game.get("control", {})
     if control:
-        for name in sorted(expected_arms - {"control"}):
+        for name in sorted(set(results) - {"control"}):
             candidate = per_game.get(name, {})
             common = sorted(set(control) & set(candidate))
             score_deltas = [
@@ -205,16 +223,107 @@ def summarize_block(results: dict[str, dict[str, Any]]) -> dict[str, Any]:
 
     return {
         "screen_type": "seven-game-subset-not-certification",
-        "valid": not invalid,
-        "invalid_reasons": invalid,
         "arms": metrics,
         "paired_vs_control": paired,
     }
 
 
-def manifest_for(specs: list[LaunchSpec]) -> dict[str, Any]:
+def summarize_block(
+    expectation: BlockExpectation, result_paths: dict[str, Path]
+) -> dict[str, Any]:
+    """Fail-closed production summary from an immutable manifest and paths."""
+    quarantine = validate_block_quarantine(expectation, result_paths)
+    if quarantine:
+        return {
+            "block_id": expectation.block_id,
+            "status": "invalid",
+            "promotion_ready": False,
+            "violations": quarantine,
+        }
+    results: dict[str, dict[str, Any]] = {}
+    read_errors: list[str] = []
+    for arm in expectation.arms:
+        path = result_paths.get(arm.experimental_arm)
+        if path is None:
+            read_errors.append(f"{arm.experimental_arm}: explicit result path is missing")
+            continue
+        try:
+            decoded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            read_errors.append(f"{arm.experimental_arm}: cannot read result: {exc}")
+            continue
+        results[arm.experimental_arm] = decoded
+    violations = [*read_errors, *validate_block_results(expectation, results, result_paths)]
+    if violations:
+        return {
+            "block_id": expectation.block_id,
+            "status": "invalid",
+            "promotion_ready": False,
+            "violations": violations,
+        }
     return {
-        "schema_version": 1,
+        "block_id": expectation.block_id,
+        "status": COMPLETE_VALID_STATUS,
+        "promotion_ready": False,
+        **_summarize_metrics(results),
+    }
+
+
+def build_block_expectation(
+    specs: list[LaunchSpec], *, block_id: str | None = None, created_utc: str | None = None,
+) -> BlockExpectation:
+    """Pre-register a non-promotion queue-stress block before any launch."""
+    created = created_utc or datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    created_dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
+    source_ids = tuple(f"environment/{game}" for game in FOCUS_GAMES)
+    immutable_block_id = block_id or f"qwen38-{uuid.uuid4()}"
+    arms: list[ArmExpectation] = []
+    for index, spec in enumerate(specs):
+        runner_path = Path(spec.argv[1])
+        if not runner_path.is_absolute():
+            runner_path = REPO / runner_path
+        runner_sha256 = hashlib.sha256(runner_path.read_bytes()).hexdigest()
+        start = created_dt + timedelta(seconds=index * MAX_INITIAL_PER_GAME_S)
+        end = start + timedelta(seconds=MAX_INITIAL_PER_GAME_S * 2)
+        arms.append(ArmExpectation(
+            experimental_arm=spec.name,
+            runner_arm="shipped",
+            block_id=immutable_block_id,
+            run_id=f"{immutable_block_id}-{spec.name}-{uuid.uuid4()}",
+            source_ids=source_ids,
+            clone_map=tuple((f"k{clone:03d}", source_id)
+                            for clone, source_id in enumerate(source_ids)),
+            geometry={"clones": spec.clones, "concurrency": spec.concurrency,
+                      "per_game_s": spec.per_game_s, "source_ids": list(source_ids)},
+            model=QWEN38_MODEL,
+            config={"temperature": spec.temperature, "upscale": spec.upscale,
+                    "seed": spec.seed},
+            mandatory_hashes={"runner_sha256": runner_sha256},
+            arm_root=spec.output_root,
+            result_root=spec.output_root,
+            endpoint=spec.endpoint,
+            endpoint_policy="shared_allowed",
+            run_start_utc=start.isoformat().replace("+00:00", "Z"),
+            run_end_utc=end.isoformat().replace("+00:00", "Z"),
+        ))
+    return BlockExpectation(
+        block_id=immutable_block_id,
+        purpose="queue_stress",
+        created_utc=created,
+        block_root=specs[0].output_root.parent if specs else Path("."),
+        arm_roots={arm.experimental_arm: arm.arm_root for arm in arms},
+        arms=tuple(arms),
+        allow_deadline_cancellation=False,
+        promotion_mode=False,
+    )
+
+
+def manifest_for(
+    specs: list[LaunchSpec], expectation: BlockExpectation | None = None
+) -> dict[str, Any]:
+    expectation = expectation or build_block_expectation(specs)
+    return {
+        "schema_version": 2,
         "screen_type": "seven-game-subset-not-certification",
         "model": QWEN38_MODEL,
         "aggregate_concurrency": sum(spec.concurrency for spec in specs),
@@ -228,14 +337,54 @@ def manifest_for(specs: list[LaunchSpec]) -> dict[str, Any]:
             }
             for spec in specs
         ],
+        "contract": expectation_to_dict(expectation),
+        "arm_contract_sha256": {
+            arm.experimental_arm: canonical_contract_sha256(arm) for arm in expectation.arms
+        },
     }
 
 
 def write_manifest(output_root: Path, specs: list[LaunchSpec]) -> Path:
     output_root.mkdir(parents=True, exist_ok=True)
     path = output_root / "screen_manifest.json"
-    path.write_text(json.dumps(manifest_for(specs), indent=2) + "\n", encoding="utf-8")
+    expectation = build_block_expectation(specs)
+    atomic_write_json(path, manifest_for(specs, expectation))
+    create_running_state(expectation, output_root / "screen_summary.json")
     return path
+
+
+def load_block_expectation(block_root: Path) -> BlockExpectation:
+    manifest_path = block_root / "screen_manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        contract = manifest["contract"]
+    except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"immutable contract manifest is unavailable: {exc}") from exc
+    try:
+        expectation = block_expectation_from_dict(contract)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"immutable contract manifest is malformed: {exc}") from exc
+    if expectation.block_root.resolve(strict=False) != block_root.resolve(strict=False):
+        raise RuntimeError("immutable contract block_root does not match --summarize root")
+    return expectation
+
+
+def parse_result_paths(raw_paths: list[str] | None, expectation: BlockExpectation) -> dict[str, Path]:
+    """Parse the explicit ARM=PATH CLI contract; no recursive result search."""
+    paths: dict[str, Path] = {}
+    for raw in raw_paths or []:
+        name, separator, raw_path = raw.partition("=")
+        if not separator or not name or not raw_path:
+            raise ValueError(f"--result must be ARM=PATH, got {raw!r}")
+        if name in paths:
+            raise ValueError(f"duplicate explicit result path for {name}")
+        paths[name] = Path(raw_path)
+    expected_names = {arm.experimental_arm for arm in expectation.arms}
+    if set(paths) != expected_names:
+        raise ValueError(
+            f"explicit result paths must match manifest arms; got={sorted(paths)} "
+            f"expected={sorted(expected_names)}")
+    return paths
 
 
 def preflight_qwen38(base_url: str, token: str, timeout_s: float = 3600) -> None:
@@ -373,6 +522,10 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--run-block", action="store_true")
     mode.add_argument("--summarize", type=Path, metavar="BLOCK_ROOT")
+    parser.add_argument(
+        "--result", action="append", metavar="ARM=PATH",
+        help="explicit result path for one manifest arm; required with --summarize",
+    )
     parser.add_argument("--base-url", default="")
     parser.add_argument("--output-root", type=Path)
     parser.add_argument("--seed", type=int, default=38101)
@@ -383,11 +536,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.summarize is not None:
-        summary = summarize_block(load_results(args.summarize))
-        path = args.summarize / "screen_summary.json"
-        path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        expectation = load_block_expectation(args.summarize)
+        try:
+            result_paths = parse_result_paths(args.result, expectation)
+        except ValueError as exc:
+            parser.error(str(exc))
+        summary = summarize_block(expectation, result_paths)
+        if summary["status"] == COMPLETE_VALID_STATUS:
+            write_complete_valid_summary(
+                args.summarize / "screen_summary.json", expectation.block_id, summary)
         print(json.dumps(summary, indent=2))
-        return 0 if summary["valid"] else 2
+        return 0 if summary["status"] == COMPLETE_VALID_STATUS else 2
 
     if not args.base_url:
         parser.error("--base-url is required for --dry-run/--run-block")
@@ -402,9 +561,10 @@ def main(argv: list[str] | None = None) -> int:
         per_game_s=args.per_game_s,
     )
     manifest_path = write_manifest(output_root, specs)
+    expectation = load_block_expectation(output_root)
     print(f"[screen] manifest: {manifest_path}")
     if args.dry_run:
-        print(json.dumps(manifest_for(specs), indent=2))
+        print(json.dumps(manifest_for(specs, expectation), indent=2))
         return 0
 
     token = os.environ.get("ARC3_VLLM_TOKEN", "")
@@ -416,11 +576,14 @@ def main(argv: list[str] | None = None) -> int:
     if any(status != 0 for status in statuses.values()):
         print(f"[screen] failed arm statuses: {statuses}", file=sys.stderr)
         return 2
-    summary = summarize_block(load_results(output_root))
-    summary_path = output_root / "screen_summary.json"
-    summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    result_paths = {
+        arm.experimental_arm: find_arm_result(arm.arm_root) for arm in expectation.arms
+    }
+    summary = summarize_block(expectation, result_paths)
+    if summary["status"] == COMPLETE_VALID_STATUS:
+        write_complete_valid_summary(output_root / "screen_summary.json", expectation.block_id, summary)
     print(json.dumps(summary, indent=2))
-    return 0 if summary["valid"] else 2
+    return 0 if summary["status"] == COMPLETE_VALID_STATUS else 2
 
 
 if __name__ == "__main__":

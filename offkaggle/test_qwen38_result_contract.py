@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+
+def load_contract_module():
+    path = Path(__file__).with_name("qwen38_result_contract.py")
+    assert path.is_file(), f"missing result contract: {path}"
+    spec = importlib.util.spec_from_file_location("qwen38_test_result_contract", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _expectations(contract, tmp_path: Path):
+    block_root = tmp_path / "block"
+    arms = []
+    for index, name in enumerate(("control", "candidate")):
+        arm_root = block_root / name
+        result_path = arm_root / "result.json"
+        arm_root.mkdir(parents=True)
+        arms.append(contract.ArmExpectation(
+            experimental_arm=name,
+            runner_arm="shipped",
+            block_id="block-20260816",
+            run_id=f"run-{index}",
+            source_ids=("full/ar25.json", "full/cd82.json"),
+            clone_map=((f"{name}-0", "full/ar25.json"), (f"{name}-1", "full/cd82.json")),
+            geometry={"clones": 2, "concurrency": 2, "per_game_s": 3600},
+            model="Qwen/Qwen3.8-27B-FP8",
+            config={"temperature": 0.6, "upscale": 4},
+            mandatory_hashes={"driver": "a" * 64, "environment": "b" * 64},
+            arm_root=arm_root,
+            result_root=arm_root,
+            endpoint=f"https://{name}.example/v1",
+            endpoint_policy="unique",
+            run_start_utc="2026-08-16T12:00:00Z",
+            run_end_utc="2026-08-16T13:00:00Z",
+        ))
+    return contract.BlockExpectation(
+        block_id="block-20260816",
+        purpose="quality",
+        created_utc="2026-08-16T11:59:00Z",
+        block_root=block_root,
+        arm_roots={arm.experimental_arm: arm.arm_root for arm in arms},
+        arms=tuple(arms),
+        allow_deadline_cancellation=False,
+        promotion_mode=False,
+    )
+
+
+def _result(contract, arm):
+    rows = [
+        {
+            "clone_id": clone_id,
+            "source_id": source_id,
+            "levels_completed": 1,
+            "levels_total": 2,
+            "actions_per_level": [3, 0],
+            "actions_total": 3,
+            "apl_sum_matches_history": True,
+            "action_count": 3,
+            "state": "completed",
+            "wallclock_s": 1.5,
+            "score": 12.5,
+        }
+        for clone_id, source_id in arm.clone_map
+    ]
+    return {
+        "schema_version": 2,
+        "block_id": arm.block_id,
+        "run_id": arm.run_id,
+        "experimental_arm": arm.experimental_arm,
+        "runner_arm": arm.runner_arm,
+        "contract_sha256": contract.canonical_contract_sha256(arm),
+        "started_utc": "2026-08-16T12:00:01Z",
+        "ended_utc": "2026-08-16T12:00:03Z",
+        "stage": "done",
+        "error": None,
+        "geometry": dict(arm.geometry),
+        "identity": {"model": arm.model, "config": dict(arm.config)},
+        "hashes": dict(arm.mandatory_hashes),
+        "rows": rows,
+        "rows_by_source": {
+            "full/ar25.json": {"levels": 1, "levels_total": 2, "n_clones": 1,
+                               "actions_total": 3, "clone_ids": [arm.clone_map[0][0]]},
+            "full/cd82.json": {"levels": 1, "levels_total": 2, "n_clones": 1,
+                               "actions_total": 3, "clone_ids": [arm.clone_map[1][0]]},
+        },
+        "adoption": {"actions_total": 6},
+    }
+
+
+def _write(path: Path, result: dict) -> None:
+    path.write_text(json.dumps(result), encoding="utf-8")
+
+
+@pytest.mark.parametrize("field,value", [
+    ("block_id", "old-block"),
+    ("run_id", "old-run"),
+    ("contract_sha256", "0" * 64),
+])
+def test_arm_contract_rejects_copied_or_changed_immutable_ids(
+    tmp_path: Path, field: str, value: str
+) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    arm = expectation.arms[0]
+    result = _result(contract, arm)
+    result[field] = value
+
+    violations = contract.validate_arm_result(expectation, arm, result, arm.result_root / "result.json")
+
+    assert any(field in violation for violation in violations)
+
+
+@pytest.mark.parametrize("score", [None, float("nan"), float("inf"), -0.1, 100.1])
+def test_arm_contract_rejects_missing_nonfinite_or_out_of_range_scores(
+    tmp_path: Path, score: float | None
+) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    arm = expectation.arms[0]
+    result = _result(contract, arm)
+    result["rows"][0]["score"] = score
+
+    violations = contract.validate_arm_result(expectation, arm, result, arm.result_root / "result.json")
+
+    assert any("score" in violation for violation in violations)
+
+
+@pytest.mark.parametrize("mutate,fragment", [
+    (lambda result: result.update({"schema_version": 1}), "schema_version"),
+    (lambda result: result.update({"stage": "crashed"}), "stage"),
+    (lambda result: result.update({"error": "boom"}), "error"),
+    (lambda result: result.update({"ended_utc": "2026-08-16T11:58:59Z"}), "created_utc"),
+])
+def test_arm_contract_rejects_bad_run_status_and_time(
+    tmp_path: Path, mutate, fragment: str
+) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    arm = expectation.arms[0]
+    result = _result(contract, arm)
+    mutate(result)
+
+    violations = contract.validate_arm_result(expectation, arm, result, arm.result_root / "result.json")
+
+    assert any(fragment in violation for violation in violations)
+
+
+def test_arm_contract_reconciles_exact_clone_source_rows_and_aggregates(tmp_path: Path) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    arm = expectation.arms[0]
+    result = _result(contract, arm)
+    result["rows"].append(copy.deepcopy(result["rows"][0]))
+    result["rows_by_source"]["full/ar25.json"]["n_clones"] = 2
+
+    violations = contract.validate_arm_result(expectation, arm, result, arm.result_root / "result.json")
+
+    assert any("clone_id" in violation for violation in violations)
+    assert any("rows_by_source" in violation for violation in violations)
+
+
+def test_arm_contract_rejects_bad_action_accounting_and_deadline_cancellation(tmp_path: Path) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    arm = expectation.arms[0]
+    result = _result(contract, arm)
+    result["rows"][0].update({
+        "actions_per_level": [3], "actions_total": 4,
+        "apl_sum_matches_history": 1, "state": "cancelled",
+    })
+
+    violations = contract.validate_arm_result(expectation, arm, result, arm.result_root / "result.json")
+
+    assert any("actions_per_level" in violation for violation in violations)
+    assert any("apl_sum_matches_history" in violation for violation in violations)
+    assert any("cancelled" in violation for violation in violations)
+
+
+def test_block_contract_rejects_root_alias_overlap_and_quarantine(tmp_path: Path) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    first, second = expectation.arms
+    result_paths = {arm.experimental_arm: arm.result_root / "result.json" for arm in expectation.arms}
+    results = {arm.experimental_arm: _result(contract, arm) for arm in expectation.arms}
+    first.arm_root.joinpath("INVALID.md").write_text("quarantine", encoding="utf-8")
+    results[second.experimental_arm]["started_utc"] = "2026-08-16T12:30:00Z"
+    results[second.experimental_arm]["ended_utc"] = "2026-08-16T12:45:00Z"
+
+    violations = contract.validate_block_results(expectation, results, result_paths)
+
+    assert any("INVALID.md" in violation for violation in violations)
+    assert any("overlap" in violation for violation in violations)
+
+
+def test_block_contract_rejects_shared_or_symlinked_arm_roots(tmp_path: Path) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    first, second = expectation.arms
+    alias = expectation.block_root / "alias"
+    alias.symlink_to(first.arm_root, target_is_directory=True)
+    second.arm_root.rmdir()
+    object.__setattr__(second, "arm_root", alias)
+    object.__setattr__(second, "result_root", alias)
+    result_paths = {arm.experimental_arm: arm.result_root / "result.json" for arm in expectation.arms}
+    results = {arm.experimental_arm: _result(contract, arm) for arm in expectation.arms}
+
+    violations = contract.validate_block_results(expectation, results, result_paths)
+
+    assert any("shared" in violation or "alias" in violation for violation in violations)
+
+
+def test_quarantine_stops_at_block_root(tmp_path: Path) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    expectation.block_root.parent.joinpath("INVALID.md").write_text("outside", encoding="utf-8")
+    arm = expectation.arms[0]
+
+    violations = contract.validate_arm_result(expectation, arm, _result(contract, arm), arm.result_root / "result.json")
+
+    assert not any("INVALID.md" in violation for violation in violations)
+
+
+def test_lifecycle_prevents_stale_success_and_only_consumes_matching_complete_state(tmp_path: Path) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    state_path = expectation.block_root / "screen_summary.json"
+    state_path.parent.mkdir(exist_ok=True)
+    state_path.write_text(json.dumps({"block_id": "old", "status": "complete_valid"}), encoding="utf-8")
+
+    contract.create_running_state(expectation, state_path)
+    running = json.loads(state_path.read_text(encoding="utf-8"))
+    assert running == {"block_id": expectation.block_id, "status": "running/incomplete"}
+    assert contract.is_consumable_summary(state_path, expectation.block_id) is False
+
+    contract.write_complete_valid_summary(state_path, expectation.block_id, {"arms": {}})
+    complete = json.loads(state_path.read_text(encoding="utf-8"))
+    assert complete["status"] == "complete_valid"
+    assert contract.is_consumable_summary(state_path, expectation.block_id) is True
+    assert contract.is_consumable_summary(state_path, "other-block") is False
