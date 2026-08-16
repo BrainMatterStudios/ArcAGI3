@@ -240,23 +240,23 @@
 - The local parity test starts the real cleanup loop or invokes its real cleanup
   primitive against a backdated scorecard.
 
-- [ ] **Step 1: Write RED fake-clock tests for cycle admission and timeout capping**
+- [x] **Step 1: Write RED fake-clock tests for cycle admission and timeout capping**
 
-- [ ] **Step 2: Implement the pure deadline budget and verify GREEN**
+- [x] **Step 2: Implement the pure deadline budget and verify GREEN**
 
-- [ ] **Step 3: Write RED tests for 110-game fair initial launch and starvation accounting**
+- [x] **Step 3: Write RED tests for 110-game fair initial launch and starvation accounting**
 
-- [ ] **Step 4: Add local-runner instrumentation without changing the Kaggle notebook; verify GREEN**
+- [x] **Step 4: Add local-runner instrumentation without changing the Kaggle notebook; verify GREEN**
 
   This stage measures candidate policy. It does not silently promote a deadline
   behavior change into the scored notebook.
 
-- [ ] **Step 5: Write and run the real scorecard cleanup parity test**
+- [x] **Step 5: Write and run the real scorecard cleanup parity test**
 
   Backdate activity, invoke the toolkit cleanup path, and prove stale closure is
   observable locally. Record toolkit version/hash.
 
-- [ ] **Step 6: Run focused tests and commit Task 4**
+- [x] **Step 6: Run focused tests and commit Task 4**
 
 ### Task 5: Deterministic Runtime Geometry and Telemetry Contract
 
