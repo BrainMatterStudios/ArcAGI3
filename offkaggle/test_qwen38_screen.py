@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import importlib
@@ -298,6 +299,7 @@ def test_effective_config_reads_imported_runtime_constants() -> None:
         "max_actions_per_game": None,
         "concurrency": 7,
         "model": "effective-model",
+        "tool_schema_sha256": "0e9b0d2e2767a0e9e599c59853bc42f453e939048c986d927cec3d4859dd92e8",
     }
 
 
@@ -345,6 +347,7 @@ def test_request_sample_is_actual_sanitized_and_accounts_for_image_and_tokens() 
         "tool_choice": "required",
         "message_roles": ["user"],
         "tool_names": ["python"],
+        "tool_schema_sha256": "c1bbbd0ddb9727a8feb07e375ff4a7397c771fa581ce5de5e3e0590e89215244",
     }
     assert sample["endpoint"] == {
         "scheme": "https",
@@ -464,6 +467,7 @@ def test_registered_identity_config_pins_request_runtime_and_serving_controls() 
         temperature=0.6, seed=38101, upscale=4, per_game_s=3600, concurrency=7
     ) == {
         "model": "Qwen/Qwen3.8-27B-FP8",
+        "tool_schema_sha256": "0e9b0d2e2767a0e9e599c59853bc42f453e939048c986d927cec3d4859dd92e8",
         "temperature": 0.6,
         "top_p": 0.95,
         "top_k": 20,
@@ -634,7 +638,12 @@ def test_runner_loads_ids_and_contract_hash_from_external_manifest(tmp_path: Pat
     )
     manifest = tmp_path / "block/screen_manifest.json"
     manifest.write_text(
-        json.dumps({"contract": screen.expectation_to_dict(block)}), encoding="utf-8"
+        json.dumps({
+            "schema_version": 2,
+            "block_contract_schema_version": 1,
+            "block_contract_sha256": screen.canonical_block_contract_sha256(block),
+            "contract": screen.expectation_to_dict(block),
+        }), encoding="utf-8"
     )
 
     observed = run_wave.load_arm_provenance(manifest, "control")
@@ -642,6 +651,7 @@ def test_runner_loads_ids_and_contract_hash_from_external_manifest(tmp_path: Pat
     assert observed == {
         "schema_version": 2,
         "block_id": "block-effective",
+        "block_contract_sha256": screen.canonical_block_contract_sha256(block),
         "run_id": "run-control-unique",
         "experimental_arm": "control",
         "runner_arm": "shipped",
@@ -771,6 +781,147 @@ def test_request_recorder_rejects_unsafe_url_before_wrapped_http_call() -> None:
     with pytest.raises(ValueError):
         module.requests.post("https://user:secret@example.test/v1/chat/completions")
     assert called["http"] is False
+
+
+@pytest.mark.parametrize("field,value", [
+    ("model", "wrong-model"), ("seed", 99), ("temperature", 1.0), ("top_p", 0.5),
+    ("tools", [{"type": "function", "function": {"name": "other"}}]),
+])
+def test_request_recorder_validates_every_request_before_send_and_hashes_log(
+    tmp_path: Path, field: str, value: object,
+) -> None:
+    driver = load_pc_driver_module()
+    sent = []
+
+    class Response:
+        def json(self):
+            return {"usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
+
+    def real_post(url, **kwargs):
+        sent.append(kwargs["json"]["model"])
+        return Response()
+
+    module = SimpleNamespace(requests=SimpleNamespace(post=real_post))
+    log_path = tmp_path / "request-attestation.jsonl"
+    sink = {
+        "sample": None,
+        "log_path": log_path,
+        "expected": {
+            "endpoint": driver._pc_sanitized_endpoint(
+                "https://example.test/v1/chat/completions"),
+            "model": "effective-model", "temperature": 0.6, "top_p": 0.95,
+            "top_k": 20, "seed": 38101, "max_tokens": None,
+                "thinking": True, "request_timeout_s": 900.0,
+                "tool_names": ["python"],
+                "tool_schema_sha256": "c1bbbd0ddb9727a8feb07e375ff4a7397c771fa581ce5de5e3e0590e89215244",
+        },
+    }
+    driver._pc_install_request_recorder(module, sink)
+    base_payload = {
+        "model": "effective-model",
+        "messages": [{"role": "user", "content": "private"}],
+        "temperature": 0.6, "top_p": 0.95, "top_k": 20, "seed": 38101,
+        "max_tokens": None, "stream": False,
+        "chat_template_kwargs": {"enable_thinking": True},
+        "tools": [{"type": "function", "function": {"name": "python"}}],
+        "tool_choice": "auto",
+    }
+    module.requests.post(
+        "https://example.test/v1/chat/completions",
+        headers={"Authorization": "Bearer hidden", "Content-Type": "application/json"},
+        json=base_payload, timeout=900.0,
+    )
+    wrong = dict(base_payload)
+    wrong[field] = value
+    with pytest.raises(RuntimeError, match="immutable request contract"):
+        module.requests.post(
+            "https://example.test/v1/chat/completions",
+            headers={"Authorization": "Bearer hidden", "Content-Type": "application/json"},
+            json=wrong, timeout=900.0,
+        )
+
+    assert sent == ["effective-model"]
+    assert sink["count"] == 1
+    assert len(sink["rolling_sha256"]) == 64
+    assert len(sink["log_sha256"]) == 64
+    assert hashlib.sha256(log_path.read_bytes()).hexdigest() == sink["log_sha256"]
+    serialized = log_path.read_text(encoding="utf-8")
+    assert "hidden" not in serialized
+    assert "private" not in serialized
+
+
+@pytest.mark.parametrize("mutation", ["mutate", "delete", "replace_same_bytes"])
+def test_request_evidence_log_mutation_or_deletion_invalidates_result(
+    tmp_path: Path, mutation: str,
+) -> None:
+    screen = load_screen_module()
+    expectation, paths = _contracted_block(screen, tmp_path)
+    arm = expectation.arms[0]
+    result = json.loads(paths[arm.experimental_arm].read_text(encoding="utf-8"))
+    evidence = result["identity"]["requests"]
+    log_path = Path(evidence["log_path"])
+
+    original = log_path.read_bytes()
+    if mutation == "mutate":
+        log_path.write_bytes(original + b"{}\n")
+    elif mutation == "delete":
+        log_path.unlink()
+    else:
+        replacement = log_path.with_suffix(".replacement")
+        replacement.write_bytes(original)
+        replacement.replace(log_path)
+    violations = screen.validate_block_results(expectation, {
+        name: json.loads(path.read_text(encoding="utf-8")) for name, path in paths.items()
+    }, paths)
+    assert any("request" in item and (
+        "missing" in item or "digest" in item or "inode" in item
+    ) for item in violations), violations
+
+
+def test_request_recorder_serializes_concurrent_append_only_records(tmp_path: Path) -> None:
+    driver = load_pc_driver_module()
+
+    class Response:
+        def json(self):
+            return {"usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
+
+    module = SimpleNamespace(requests=SimpleNamespace(post=lambda *args, **kwargs: Response()))
+    url = "https://example.test/v1/chat/completions"
+    log_path = tmp_path / "requests.jsonl"
+    sink = {
+        "sample": None, "log_path": log_path,
+        "expected": {
+            "endpoint": driver._pc_sanitized_endpoint(url),
+            "model": "effective-model", "temperature": 0.6, "top_p": 0.95,
+            "top_k": 20, "seed": 38101, "max_tokens": None,
+            "thinking": True, "request_timeout_s": 900.0,
+            "tool_names": ["python"],
+            "tool_schema_sha256": "c1bbbd0ddb9727a8feb07e375ff4a7397c771fa581ce5de5e3e0590e89215244",
+        },
+    }
+    driver._pc_install_request_recorder(module, sink)
+    payload = {
+        "model": "effective-model", "messages": [{"role": "user", "content": "private"}],
+        "temperature": 0.6, "top_p": 0.95, "top_k": 20, "seed": 38101,
+        "max_tokens": None, "stream": False,
+        "chat_template_kwargs": {"enable_thinking": True},
+        "tools": [{"type": "function", "function": {"name": "python"}}],
+        "tool_choice": "auto",
+    }
+
+    def send(_index: int) -> None:
+        module.requests.post(
+            url, headers={"Authorization": "Bearer hidden", "Content-Type": "application/json"},
+            json=payload, timeout=900.0,
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(send, range(32)))
+
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert [record["sequence"] for record in records] == list(range(32))
+    assert sink["count"] == 32
+    assert hashlib.sha256(log_path.read_bytes()).hexdigest() == sink["rolling_sha256"]
 
 
 def test_cli_endpoint_validation_accepts_canonical_alias() -> None:
@@ -1192,6 +1343,7 @@ def test_zero_gpu_pc_main_json_is_ineligible_through_production_summary(
             tool_agent.requests.post(
                 endpoint + "/chat/completions",
                 headers={"Authorization": "Bearer secret", "Content-Type": "application/json"},
+                timeout=900.0,
                 json={
                     "model": model, "stream": True, "temperature": 0.6,
                     "top_p": 0.95, "top_k": 20, "seed": 38101,
@@ -1202,7 +1354,17 @@ def test_zero_gpu_pc_main_json_is_ineligible_through_production_summary(
                             {"type": "image_url", "image_url": {"url": image_url}},
                         ],
                     }],
-                    "tools": [{"function": {"name": "python"}}],
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "python",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"code": {"type": "string"}},
+                                "required": ["code"],
+                            },
+                        },
+                    }],
                 },
             )
             driver.PC_SESSIONS.append((driver._PC_RUN["token"], session))
@@ -1268,16 +1430,24 @@ def test_zero_gpu_pc_main_json_is_ineligible_through_production_summary(
     driver.PC_SESSIONS[:] = []
     provenance = {
         "schema_version": 2, "block_id": arm.block_id, "run_id": arm.run_id,
+        "block_contract_sha256": screen.canonical_block_contract_sha256(block),
         "experimental_arm": arm.experimental_arm, "runner_arm": arm.runner_arm,
         "contract_sha256": screen.canonical_contract_sha256(arm),
         "arm_root": str(arm_root), "expected_model": model,
         "expected_config": config, "expected_hashes": hashes,
         "actual_hashes": hashes,
+        "endpoint_fingerprint": dict(arm.endpoint_fingerprint),
         "actual_environment": {
             "manifest_sha256": hashes["environment_manifest_sha256"],
             "toolkit_revision": "toolkit-rev", "full_game_ids": list(all_ids),
         },
     }
+    (block.block_root / "screen_manifest.json").write_text(json.dumps({
+        "schema_version": 2,
+        "block_contract_schema_version": 1,
+        "block_contract_sha256": screen.canonical_block_contract_sha256(block),
+        "contract": screen.expectation_to_dict(block),
+    }), encoding="utf-8")
 
     result = asyncio.run(driver.pc_main(
         bm=SimpleNamespace(solver=solver), target=None, working_dir=workdir,
@@ -1464,8 +1634,10 @@ def _contracted_block(screen, tmp_path: Path):
             model=screen.QWEN38_MODEL,
             config={
                 "model": screen.QWEN38_MODEL,
+                "tool_schema_sha256": "0e9b0d2e2767a0e9e599c59853bc42f453e939048c986d927cec3d4859dd92e8",
                 "temperature": 0.6,
                 "multimodal_upscale": 4,
+                "thinking": False,
                 "policy": {
                     "retry_policy": "context_overflow_trim_retry",
                     "cancellation_policy": "benchmark_no_soft_end_time",
@@ -1496,6 +1668,12 @@ def _contracted_block(screen, tmp_path: Path):
         environment_ids=("full/ar25.json", "full/cd82.json", "full/zz99.json"),
         arms=tuple(arms),
     )
+    (block_root / "screen_manifest.json").write_text(json.dumps({
+        "schema_version": 2,
+        "block_contract_schema_version": 1,
+        "block_contract_sha256": screen.canonical_block_contract_sha256(expectation),
+        "contract": screen.expectation_to_dict(expectation),
+    }), encoding="utf-8")
     for index, arm in enumerate(arms):
         nonce_paths = []
         sessions = []
@@ -1504,12 +1682,22 @@ def _contracted_block(screen, tmp_path: Path):
             nonce = f"nonce-{arm.experimental_arm}-{session_index}"
             nonce_path.write_text(nonce, encoding="ascii")
             nonce_paths.append(nonce_path)
+            state_path = arm.arm_root / f"artifacts/state-{session_index}.json"
+            transcript_path = arm.arm_root / f"transcripts/{session_index}.txt"
+            viewer_path = arm.arm_root / f"artifacts/viewer-{session_index}.json"
+            request_log_path = arm.arm_root / f"requests-{session_index}.jsonl"
+            for file_path, content in (
+                (state_path, "{}"), (transcript_path, "transcript"),
+                (viewer_path, "{}"), (request_log_path, "{}\n"),
+            ):
+                file_path.parent.mkdir(parents=True, exist_ok=True)
+                file_path.write_text(content, encoding="utf-8")
             sessions.append({
                 "played_solver_root": str(arm.arm_root / "artifacts"),
-                "runtime_state_path": str(arm.arm_root / f"artifacts/state-{session_index}.json"),
-                "transcript_path": str(arm.arm_root / f"transcripts/{session_index}.txt"),
-                "viewer_path": str(arm.arm_root / f"artifacts/viewer-{session_index}.json"),
-                "request_log_path": str(arm.arm_root / f"requests-{session_index}.jsonl"),
+                "runtime_state_path": str(state_path),
+                "transcript_path": str(transcript_path),
+                "viewer_path": str(viewer_path),
+                "request_log_path": str(request_log_path),
                 "nonce_path": str(nonce_path),
                 "nonce": nonce,
                 "nonce_reread": True,
@@ -1531,9 +1719,33 @@ def _contracted_block(screen, tmp_path: Path):
             }
             for clone_id, source_id in arm.clone_map
         ]
+        request_payload = {
+            "model": arm.model, "temperature": 0.6, "stream": True,
+            "top_p": None, "top_k": None, "seed": None, "max_tokens": None,
+            "thinking": False, "tool_choice": "auto",
+            "message_roles": ["system", "user"], "tool_names": ["python"],
+            "tool_schema_sha256": arm.config["tool_schema_sha256"],
+        }
+        request_record = {
+            "endpoint": screen.canonical_endpoint_fingerprint(
+                arm.endpoint + "/chat/completions"),
+            "authorization_present": True, "header_names": ["Content-Type"],
+            "payload": request_payload,
+            "images": [{"width": 12, "height": 8, "png_bytes": 71}],
+            "request_timeout_s": None,
+        }
+        request_line = (json.dumps(
+            {"request": request_record, "sequence": 0}, sort_keys=True,
+            separators=(",", ":"), ensure_ascii=True,
+        ) + "\n").encode("ascii")
+        attestation_path = arm.arm_root / "request-attestation.jsonl"
+        attestation_path.write_bytes(request_line)
+        request_digest = hashlib.sha256(request_line).hexdigest()
+        request_stat = attestation_path.stat()
         result = {
             "schema_version": 2,
             "block_id": arm.block_id,
+            "block_contract_sha256": screen.canonical_block_contract_sha256(expectation),
             "run_id": arm.run_id,
             "experimental_arm": arm.experimental_arm,
             "runner_arm": arm.runner_arm,
@@ -1575,16 +1787,16 @@ def _contracted_block(screen, tmp_path: Path):
                     "endpoint": screen.canonical_endpoint_fingerprint(
                         arm.endpoint + "/chat/completions"),
                     "authorization_present": True,
-                    "payload": {
-                        "model": arm.model, "temperature": 0.6,
-                        "stream": True, "top_p": None, "top_k": None, "seed": None,
-                        "max_tokens": None, "thinking": False, "tool_choice": "auto",
-                        "message_roles": ["system", "user"], "tool_names": ["python"],
-                    },
+                    "payload": request_payload,
                     "images": [{"width": 12, "height": 8, "png_bytes": 71}],
                     "tokens": {"input": 10, "visual": None, "output": 2, "total": 12,
                                "visual_status": "unknown_not_reported_by_endpoint"},
                     "header_names": ["Content-Type"],
+                },
+                "requests": {
+                    "count": 1, "rolling_sha256": request_digest,
+                    "log_path": str(attestation_path), "log_sha256": request_digest,
+                    "log_device": request_stat.st_dev, "log_inode": request_stat.st_ino,
                 },
                 "runtime": {
                     "scorecard_cleanup_mode": "local_server_does_not_start_cleanup_loop",
@@ -1638,6 +1850,38 @@ def test_production_summarize_block_marks_unknown_remote_identity_ineligible(tmp
     assert any(item.startswith("INELIGIBLE:") for item in summary["violations"])
 
 
+@pytest.mark.parametrize("mutation", [
+    "promotion_mode", "purpose", "deadline_cancellation", "created_utc",
+    "declared_root", "arm_set",
+])
+def test_summarize_reopens_manifest_and_rejects_block_contract_mutation(
+    tmp_path: Path, mutation: str,
+) -> None:
+    screen = load_screen_module()
+    expectation, paths = _contracted_block(screen, tmp_path)
+    manifest_path = expectation.block_root / "screen_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    contract_payload = manifest["contract"]
+    if mutation == "promotion_mode":
+        contract_payload["promotion_mode"] = True
+    elif mutation == "purpose":
+        contract_payload["purpose"] = "queue_stress"
+    elif mutation == "deadline_cancellation":
+        contract_payload["allow_deadline_cancellation"] = True
+    elif mutation == "created_utc":
+        contract_payload["created_utc"] = "2026-08-16T11:58:00Z"
+    elif mutation == "declared_root":
+        contract_payload["block_root"] += "-other"
+    else:
+        contract_payload["arms"].reverse()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    summary = screen.summarize_block(expectation, paths)
+
+    assert summary["status"] == "invalid"
+    assert any("manifest" in item for item in summary["violations"]), summary
+
+
 def test_promotion_mode_fails_closed_without_explicit_complete_replay_sidecars(
     tmp_path: Path,
 ) -> None:
@@ -1661,16 +1905,26 @@ def test_complete_replay_gate_never_sets_overall_promotion_ready_and_uses_bound_
     screen = load_screen_module()
     expectation, paths = _contracted_block(screen, tmp_path)
     object.__setattr__(expectation, "promotion_mode", True)
-    bound_results = {
-        arm.experimental_arm: json.loads(paths[arm.experimental_arm].read_text(encoding="utf-8"))
-        for arm in expectation.arms
-    }
     replay_paths = {}
     for arm in expectation.arms:
         arm.config["seed"] = 38101
         replay_path = arm.arm_root / "explicit-replay.json"
         replay_path.write_text("{}", encoding="utf-8")
         replay_paths[arm.experimental_arm] = replay_path
+    block_digest = screen.canonical_block_contract_sha256(expectation)
+    bound_results = {}
+    for arm in expectation.arms:
+        payload = json.loads(paths[arm.experimental_arm].read_text(encoding="utf-8"))
+        payload["block_contract_sha256"] = block_digest
+        payload["contract_sha256"] = screen.canonical_contract_sha256(arm)
+        paths[arm.experimental_arm].write_text(json.dumps(payload), encoding="utf-8")
+        bound_results[arm.experimental_arm] = payload
+    (expectation.block_root / "screen_manifest.json").write_text(json.dumps({
+        "schema_version": 2,
+        "block_contract_schema_version": 1,
+        "block_contract_sha256": block_digest,
+        "contract": screen.expectation_to_dict(expectation),
+    }), encoding="utf-8")
     observed: dict[str, object] = {}
 
     def fake_revalidate(**kwargs: object):

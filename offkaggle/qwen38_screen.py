@@ -32,12 +32,15 @@ try:  # Direct execution puts offkaggle itself on sys.path.
         INELIGIBLE_STATUS,
         atomic_write_json,
         block_expectation_from_dict,
+        build_summary_provenance,
+        canonical_block_contract_sha256,
         canonical_contract_sha256,
         canonical_endpoint_fingerprint,
         create_running_state,
         expectation_to_dict,
         validate_block_quarantine,
         validate_block_results,
+        validate_manifest_contract,
         write_complete_valid_summary,
     )
 except ModuleNotFoundError:  # Importlib tests load this file outside the package.
@@ -49,12 +52,15 @@ except ModuleNotFoundError:  # Importlib tests load this file outside the packag
         INELIGIBLE_STATUS,
         atomic_write_json,
         block_expectation_from_dict,
+        build_summary_provenance,
+        canonical_block_contract_sha256,
         canonical_contract_sha256,
         canonical_endpoint_fingerprint,
         create_running_state,
         expectation_to_dict,
         validate_block_quarantine,
         validate_block_results,
+        validate_manifest_contract,
         write_complete_valid_summary,
     )
 
@@ -289,7 +295,8 @@ def summarize_block(
     """Fail-closed production summary from an immutable manifest and paths."""
     replay_status = "not_run"
     replay_violations: list[str] = []
-    global_violations: list[str] = []
+    global_violations: list[str] = validate_manifest_contract(
+        expectation, expectation.block_root / "screen_manifest.json")
     replay_results: dict[str, Mapping[str, Any]] = {}
     replay_digests: dict[str, str] = {}
     if expectation.promotion_mode:
@@ -398,6 +405,24 @@ def summarize_block(
             "remaining_global_gates": list(REMAINING_GLOBAL_GATES),
             "violations": violations,
         }
+    try:
+        provenance = build_summary_provenance(
+            expectation,
+            manifest_path=expectation.block_root / "screen_manifest.json",
+            result_paths=result_paths,
+            replay_paths=replay_paths,
+            results=results,
+        )
+    except (OSError, TypeError, ValueError) as exc:
+        return {
+            "block_id": expectation.block_id,
+            "status": "invalid",
+            "promotion_ready": False,
+            "replay_status": replay_status,
+            "replay_sidecar_sha256": dict(sorted(replay_digests.items())),
+            "remaining_global_gates": list(REMAINING_GLOBAL_GATES),
+            "violations": [f"summary provenance failed:{type(exc).__name__}"],
+        }
     return {
         "block_id": expectation.block_id,
         "status": COMPLETE_VALID_STATUS,
@@ -405,6 +430,7 @@ def summarize_block(
         "replay_status": replay_status,
         "replay_sidecar_sha256": dict(sorted(replay_digests.items())),
         "remaining_global_gates": list(REMAINING_GLOBAL_GATES),
+        "provenance": provenance,
         **_summarize_metrics(results),
     }
 
@@ -504,6 +530,8 @@ def manifest_for(
             for spec in specs
         ],
         "contract": expectation_to_dict(expectation),
+        "block_contract_schema_version": 1,
+        "block_contract_sha256": canonical_block_contract_sha256(expectation),
         "arm_contract_sha256": {
             arm.experimental_arm: canonical_contract_sha256(arm) for arm in expectation.arms
         },
@@ -530,6 +558,13 @@ def load_block_expectation(block_root: Path) -> BlockExpectation:
         expectation = block_expectation_from_dict(contract)
     except (KeyError, TypeError, ValueError) as exc:
         raise RuntimeError(f"immutable contract manifest is malformed: {exc}") from exc
+    expected_digest = canonical_block_contract_sha256(expectation)
+    if manifest.get("schema_version") != 2:
+        raise RuntimeError("immutable manifest schema version is invalid")
+    if manifest.get("block_contract_schema_version") != 1:
+        raise RuntimeError("immutable block contract schema version is invalid")
+    if manifest.get("block_contract_sha256") != expected_digest:
+        raise RuntimeError("immutable block contract digest does not match contract payload")
     if expectation.block_root.resolve(strict=False) != block_root.resolve(strict=False):
         raise RuntimeError("immutable contract block_root does not match --summarize root")
     return expectation

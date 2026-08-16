@@ -13,6 +13,7 @@ import json
 import math
 import os
 import posixpath
+import stat as stat_module
 from pathlib import Path
 import tempfile
 from typing import Any, Mapping
@@ -20,6 +21,8 @@ from urllib.parse import urlsplit
 
 
 RESULT_SCHEMA_VERSION = 2
+BLOCK_CONTRACT_SCHEMA_VERSION = 1
+SUMMARY_PROVENANCE_SCHEMA_VERSION = 1
 RUNNING_STATUS = "running/incomplete"
 COMPLETE_VALID_STATUS = "complete_valid"
 INELIGIBLE_STATUS = "ineligible"
@@ -153,6 +156,46 @@ def canonical_contract_sha256(expectation: ArmExpectation) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def block_contract_digest_payload(expectation: BlockExpectation) -> dict[str, Any]:
+    """Return the explicit non-recursive payload for the immutable block digest."""
+    return {
+        "block_contract_schema_version": BLOCK_CONTRACT_SCHEMA_VERSION,
+        "manifest_schema_version": 2,
+        "result_schema_version": RESULT_SCHEMA_VERSION,
+        "block_id": expectation.block_id,
+        "purpose": expectation.purpose,
+        "created_utc": expectation.created_utc,
+        "block_root": str(expectation.block_root),
+        "arm_roots": [
+            [name, str(root)] for name, root in expectation.arm_roots.items()
+        ],
+        "environment_ids": list(expectation.environment_ids),
+        "allow_deadline_cancellation": expectation.allow_deadline_cancellation,
+        "promotion_mode": expectation.promotion_mode,
+        "arms": [
+            {
+                "arm_contract_schema_version": 1,
+                "arm_contract_sha256": canonical_contract_sha256(arm),
+                "expectation": expectation_to_dict(arm),
+            }
+            for arm in expectation.arms
+        ],
+    }
+
+
+def canonical_block_contract_sha256(expectation: BlockExpectation) -> str:
+    payload = json.dumps(
+        block_contract_digest_payload(expectation), sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True, allow_nan=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _is_digest(value: Any) -> bool:
+    return (isinstance(value, str) and len(value) == 64
+            and all(char in "0123456789abcdef" for char in value))
+
+
 def _utc(value: Any, label: str, violations: list[str]) -> datetime | None:
     if not isinstance(value, str):
         violations.append(f"{label} must be an RFC3339 UTC string")
@@ -182,6 +225,22 @@ def _under(path: Path, root: Path) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _path_has_symlink(path: Path, root: Path) -> bool:
+    """Inspect the lexical path from the declared root; resolution alone hides aliases."""
+    try:
+        relative = path.absolute().relative_to(root.absolute())
+    except ValueError:
+        return True
+    current = root.absolute()
+    if current.is_symlink():
+        return True
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
 
 
 def _quarantine_violations(block: BlockExpectation, arm: ArmExpectation, result_path: Path) -> list[str]:
@@ -298,7 +357,8 @@ def _validate_effective_identity(
     prefix = f"{arm.experimental_arm}: identity"
     violations: list[str] = []
     for section in (
-        "config", "policy", "serving", "request_sample", "runtime", "code", "environment"
+        "config", "policy", "serving", "request_sample", "requests", "runtime", "code",
+        "environment"
     ):
         if not isinstance(identity.get(section), Mapping):
             violations.append(f"{prefix}.{section} is missing")
@@ -377,7 +437,8 @@ def _validate_effective_identity(
         else:
             if set(payload) != {
                 "model", "stream", "temperature", "top_p", "top_k", "seed", "max_tokens",
-                "thinking", "tool_choice", "message_roles", "tool_names"
+                "thinking", "tool_choice", "message_roles", "tool_names",
+                "tool_schema_sha256",
             }:
                 violations.append(f"{prefix}.request_sample.payload schema is not exact")
             request_to_config = {
@@ -396,6 +457,9 @@ def _validate_effective_identity(
             names = payload.get("tool_names")
             if not isinstance(names, list) or any(name != "python" for name in names):
                 violations.append(f"{prefix}.request_sample.payload.tool_names is invalid")
+            if payload.get("tool_schema_sha256") != arm.config.get("tool_schema_sha256"):
+                violations.append(
+                    f"{prefix}.request_sample.payload.tool_schema_sha256 does not match manifest")
             if payload.get("stream") not in {True, False}:
                 violations.append(f"{prefix}.request_sample.payload.stream is invalid")
             if payload.get("tool_choice") not in {None, "auto", "none", "required"}:
@@ -429,6 +493,127 @@ def _validate_effective_identity(
         header_names = request.get("header_names")
         if header_names != ["Content-Type"]:
             violations.append(f"{prefix}.request_sample.header_names is not the exact allowlist")
+
+    requests = identity.get("requests")
+    if isinstance(requests, Mapping):
+        expected_keys = {
+            "count", "rolling_sha256", "log_path", "log_sha256", "log_device",
+            "log_inode",
+        }
+        if set(requests) != expected_keys:
+            violations.append(f"{prefix}.requests schema is not exact")
+        count = requests.get("count")
+        log_path_raw = requests.get("log_path")
+        log_path = Path(log_path_raw) if isinstance(log_path_raw, str) else None
+        if not _integer(count) or count < 1:
+            violations.append(f"{prefix}.requests.count must be a positive integer")
+        if (log_path is None or not _under(log_path, arm.arm_root)
+                or _path_has_symlink(log_path, arm.arm_root)):
+            violations.append(f"{prefix}.requests.log_path is unsafe or escapes arm root")
+        log_digest = requests.get("log_sha256")
+        rolling_digest = requests.get("rolling_sha256")
+        if not _is_digest(log_digest) or not _is_digest(rolling_digest):
+            violations.append(f"{prefix}.requests digest is invalid")
+        raw_lines: list[bytes] = []
+        if log_path is not None:
+            try:
+                raw = log_path.read_bytes()
+                raw_lines = raw.splitlines(keepends=True)
+                actual_digest = hashlib.sha256(raw).hexdigest()
+                log_stat = log_path.stat()
+            except OSError:
+                actual_digest = None
+                log_stat = None
+            if actual_digest is None:
+                violations.append(f"{prefix}.requests log is missing")
+            elif actual_digest != log_digest or actual_digest != rolling_digest:
+                violations.append(f"{prefix}.requests log digest differs")
+            if (log_stat is not None
+                    and (requests.get("log_device"), requests.get("log_inode"))
+                    != (log_stat.st_dev, log_stat.st_ino)):
+                violations.append(f"{prefix}.requests log inode differs")
+        if _integer(count) and len(raw_lines) != count:
+            violations.append(f"{prefix}.requests.count differs from request log")
+        for index, raw_line in enumerate(raw_lines):
+            try:
+                record = json.loads(raw_line)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                violations.append(f"{prefix}.requests[{index}] is not canonical JSON")
+                continue
+            if not isinstance(record, Mapping) or set(record) != {"request", "sequence"}:
+                violations.append(f"{prefix}.requests[{index}] schema is not exact")
+                continue
+            canonical_line = (json.dumps(
+                record, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                allow_nan=False,
+            ) + "\n").encode("ascii")
+            if canonical_line != raw_line:
+                violations.append(f"{prefix}.requests[{index}] is not canonical JSONL")
+            if record.get("sequence") != index:
+                violations.append(f"{prefix}.requests[{index}].sequence is invalid")
+            request_record = record.get("request")
+            if not isinstance(request_record, Mapping):
+                violations.append(f"{prefix}.requests[{index}].request is invalid")
+                continue
+            expected_record_keys = {
+                "endpoint", "authorization_present", "header_names", "payload", "images",
+                "request_timeout_s",
+            }
+            if set(request_record) != expected_record_keys:
+                violations.append(f"{prefix}.requests[{index}].request schema is not exact")
+            expected_endpoint = dict(arm.endpoint_fingerprint)
+            expected_endpoint["path"] = expected_endpoint["path"].rstrip("/") + "/chat/completions"
+            if request_record.get("endpoint") != expected_endpoint:
+                violations.append(f"{prefix}.requests[{index}].endpoint does not match manifest")
+            if request_record.get("authorization_present") is not True:
+                violations.append(f"{prefix}.requests[{index}].authorization is missing")
+            if request_record.get("header_names") != ["Content-Type"]:
+                violations.append(f"{prefix}.requests[{index}].header_names is invalid")
+            if request_record.get("request_timeout_s") != arm.config.get("request_timeout_s"):
+                violations.append(f"{prefix}.requests[{index}].request_timeout_s does not match")
+            payload = request_record.get("payload")
+            if not isinstance(payload, Mapping):
+                violations.append(f"{prefix}.requests[{index}].payload is missing")
+                continue
+            expected_payload_keys = {
+                "model", "stream", "temperature", "top_p", "top_k", "seed",
+                "max_tokens", "thinking", "tool_choice", "message_roles", "tool_names",
+                "tool_schema_sha256",
+            }
+            if set(payload) != expected_payload_keys:
+                violations.append(f"{prefix}.requests[{index}].payload schema is not exact")
+            for request_key, config_key in {
+                "model": "model", "temperature": "temperature", "top_p": "top_p",
+                "top_k": "top_k", "seed": "seed", "max_tokens": "max_output_tokens",
+                "thinking": "thinking",
+            }.items():
+                if payload.get(request_key) != arm.config.get(config_key):
+                    violations.append(
+                        f"{prefix}.requests[{index}].payload.{request_key} does not match")
+            if payload.get("tool_names") != ["python"]:
+                violations.append(f"{prefix}.requests[{index}].payload.tool_names is invalid")
+            if payload.get("tool_schema_sha256") != arm.config.get("tool_schema_sha256"):
+                violations.append(
+                    f"{prefix}.requests[{index}].payload.tool_schema_sha256 does not match")
+            if payload.get("stream") not in {True, False}:
+                violations.append(f"{prefix}.requests[{index}].payload.stream is invalid")
+            if payload.get("tool_choice") not in {None, "auto", "none", "required"}:
+                violations.append(f"{prefix}.requests[{index}].payload.tool_choice is invalid")
+            roles = payload.get("message_roles")
+            if (not isinstance(roles, list) or not roles
+                    or any(role not in {"system", "user", "assistant", "tool"}
+                           for role in roles)):
+                violations.append(f"{prefix}.requests[{index}].payload.message_roles is invalid")
+            images = request_record.get("images")
+            if not isinstance(images, list) or not images:
+                violations.append(f"{prefix}.requests[{index}].images has no evidence")
+            elif any(
+                not isinstance(image, Mapping) or set(image) != {"width", "height", "png_bytes"}
+                or any(not _integer(image.get(key)) or image[key] <= 0
+                       for key in ("width", "height", "png_bytes"))
+                for image in images
+            ):
+                violations.append(f"{prefix}.requests[{index}].images is invalid")
 
     code = identity.get("code")
     if isinstance(code, Mapping):
@@ -468,6 +653,12 @@ def _validate_effective_identity(
                 raw_path = snapshot.get(key)
                 if not isinstance(raw_path, str) or not _under(Path(raw_path), arm.arm_root):
                     violations.append(f"{prefix}.runtime.{phase}.{key} escapes arm root")
+                else:
+                    evidence_root = Path(raw_path)
+                    if (not evidence_root.is_dir() or evidence_root.is_symlink()
+                            or _path_has_symlink(evidence_root, arm.arm_root)):
+                        violations.append(
+                            f"{prefix}.runtime.{phase}.{key} is not a safe existing directory")
         post_run = runtime.get("post_run")
         sessions = post_run.get("sessions") if isinstance(post_run, Mapping) else None
         if not isinstance(sessions, list) or len(sessions) != arm.geometry.get("clones"):
@@ -484,6 +675,18 @@ def _validate_effective_identity(
                     if not isinstance(raw_path, str) or not _under(Path(raw_path), arm.arm_root):
                         violations.append(
                             f"{prefix}.runtime.post_run.sessions[{index}].{key} escapes arm root")
+                        continue
+                    evidence_path = Path(raw_path)
+                    expected_kind = "directory" if key == "played_solver_root" else "file"
+                    exists_as_expected = (
+                        evidence_path.is_dir() if expected_kind == "directory"
+                        else evidence_path.is_file()
+                    )
+                    if (not exists_as_expected or evidence_path.is_symlink()
+                            or _path_has_symlink(evidence_path, arm.arm_root)):
+                        violations.append(
+                            f"{prefix}.runtime.post_run.sessions[{index}].{key} "
+                            f"is not a safe existing {expected_kind}")
                 nonce = session.get("nonce")
                 nonce_path = session.get("nonce_path")
                 if not isinstance(nonce, str) or not nonce:
@@ -516,6 +719,7 @@ def validate_arm_result(
     required = {
         "schema_version": RESULT_SCHEMA_VERSION,
         "block_id": arm.block_id,
+        "block_contract_sha256": canonical_block_contract_sha256(block),
         "run_id": arm.run_id,
         "experimental_arm": arm.experimental_arm,
         "runner_arm": arm.runner_arm,
@@ -604,6 +808,84 @@ def _same_root(left: Path, right: Path) -> bool:
         return left.resolve(strict=False) == right.resolve(strict=False)
 
 
+def _arm_evidence_paths(
+    arm: ArmExpectation, result: Any, result_path: Path,
+) -> list[tuple[str, Path]]:
+    paths: list[tuple[str, Path]] = [
+        ("arm_root", arm.arm_root), ("result_root", arm.result_root),
+        ("result", result_path),
+    ]
+    if not isinstance(result, Mapping):
+        return paths
+    identity = result.get("identity")
+    if not isinstance(identity, Mapping):
+        return paths
+    runtime = identity.get("runtime")
+    if isinstance(runtime, Mapping):
+        for phase in ("post_construction", "post_run"):
+            snapshot = runtime.get(phase)
+            if not isinstance(snapshot, Mapping):
+                continue
+            for key in ("outer_solver_root", "wave_benchmark_root", "wave_solver_root"):
+                raw = snapshot.get(key)
+                if isinstance(raw, str):
+                    paths.append((f"runtime.{phase}.{key}", Path(raw)))
+        post_run = runtime.get("post_run")
+        sessions = post_run.get("sessions") if isinstance(post_run, Mapping) else None
+        if isinstance(sessions, list):
+            for index, session in enumerate(sessions):
+                if not isinstance(session, Mapping):
+                    continue
+                for key in (
+                    "played_solver_root", "runtime_state_path", "transcript_path",
+                    "viewer_path", "request_log_path", "nonce_path",
+                ):
+                    raw = session.get(key)
+                    if isinstance(raw, str):
+                        paths.append((f"session[{index}].{key}", Path(raw)))
+    requests = identity.get("requests")
+    if isinstance(requests, Mapping) and isinstance(requests.get("log_path"), str):
+        paths.append(("requests.log_path", Path(requests["log_path"])))
+    return paths
+
+
+def _cross_arm_artifact_violations(
+    block: BlockExpectation, results: Mapping[str, Any], result_paths: Mapping[str, Path],
+) -> list[str]:
+    violations: list[str] = []
+    owners_by_path: dict[Path, tuple[str, str]] = {}
+    owners_by_inode: dict[tuple[int, int], tuple[str, str, Path]] = {}
+    for arm in block.arms:
+        arm_name = arm.experimental_arm
+        path = result_paths.get(arm_name, arm.result_root / "result.json")
+        for role, candidate in _arm_evidence_paths(arm, results.get(arm_name), path):
+            if not _under(candidate, arm.arm_root):
+                violations.append(f"{arm_name}: artifact {role} escapes exact arm root")
+                continue
+            if _path_has_symlink(candidate, arm.arm_root):
+                violations.append(f"{arm_name}: artifact {role} uses a symlink")
+            resolved = candidate.resolve(strict=False)
+            prior = owners_by_path.get(resolved)
+            if prior is not None and prior[0] != arm_name:
+                violations.append(
+                    f"{prior[0]}/{arm_name}: artifact alias {prior[1]}/{role} shares {resolved}")
+            else:
+                owners_by_path.setdefault(resolved, (arm_name, role))
+            try:
+                stat = candidate.stat()
+            except OSError:
+                continue
+            inode = (stat.st_dev, stat.st_ino)
+            prior_inode = owners_by_inode.get(inode)
+            if prior_inode is not None and prior_inode[0] != arm_name:
+                violations.append(
+                    f"{prior_inode[0]}/{arm_name}: artifact inode/hard link alias "
+                    f"{prior_inode[1]}/{role}")
+            else:
+                owners_by_inode.setdefault(inode, (arm_name, role, resolved))
+    return violations
+
+
 def validate_block_results(
     block: BlockExpectation,
     results: Mapping[str, Any],
@@ -660,6 +942,24 @@ def validate_block_results(
             if _same_root(left_root, right_root):
                 violations.append(
                     f"{left_arm.experimental_arm}/{right_arm.experimental_arm}: shared root or alias")
+                continue
+            left_resolved = left_root.resolve(strict=False)
+            right_resolved = right_root.resolve(strict=False)
+            try:
+                right_resolved.relative_to(left_resolved)
+            except ValueError:
+                pass
+            else:
+                violations.append(
+                    f"{left_arm.experimental_arm}/{right_arm.experimental_arm}: nested arm roots")
+            try:
+                left_resolved.relative_to(right_resolved)
+            except ValueError:
+                pass
+            else:
+                violations.append(
+                    f"{left_arm.experimental_arm}/{right_arm.experimental_arm}: nested arm roots")
+    violations.extend(_cross_arm_artifact_violations(block, results, result_paths))
     if block.purpose == "quality":
         if any(arm.endpoint_policy != "unique" for arm in block.arms):
             violations.append("quality block requires endpoint_policy='unique'")
@@ -696,6 +996,35 @@ def validate_block_quarantine(
     return violations
 
 
+def validate_manifest_contract(
+    block: BlockExpectation, manifest_path: Path,
+) -> list[str]:
+    """Re-open the external manifest and bind the caller's block to its exact bytes."""
+    expected_path = block.block_root / "screen_manifest.json"
+    if manifest_path.resolve(strict=False) != expected_path.resolve(strict=False):
+        return ["manifest path is not the declared block manifest"]
+    if manifest_path.is_symlink() or _path_has_symlink(manifest_path, block.block_root):
+        return ["manifest path uses a symlink"]
+    try:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        loaded = block_expectation_from_dict(payload["contract"])
+    except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        return [f"manifest cannot be revalidated:{type(exc).__name__}"]
+    expected_digest = canonical_block_contract_sha256(loaded)
+    violations: list[str] = []
+    if payload.get("schema_version") != 2:
+        violations.append("manifest schema version is invalid")
+    if payload.get("block_contract_schema_version") != BLOCK_CONTRACT_SCHEMA_VERSION:
+        violations.append("manifest block contract schema version is invalid")
+    if payload.get("block_contract_sha256") != expected_digest:
+        violations.append("manifest block contract digest differs from payload")
+    if expectation_to_dict(loaded) != expectation_to_dict(block):
+        violations.append("manifest block contract differs from supplied expectation")
+    if canonical_block_contract_sha256(block) != expected_digest:
+        violations.append("supplied block contract digest differs from manifest")
+    return violations
+
+
 def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
@@ -713,6 +1042,117 @@ def create_running_state(block: BlockExpectation, state_path: Path) -> None:
     atomic_write_json(state_path, {"block_id": block.block_id, "status": RUNNING_STATUS})
 
 
+def _stable_file_identity(path: Path) -> tuple[bytes, dict[str, Any]]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        before = os.fstat(descriptor)
+        if not stat_module.S_ISREG(before.st_mode):
+            raise OSError(f"evidence path is not a regular file: {path}")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        after = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+    current = path.lstat()
+    if path.is_symlink() or (before.st_dev, before.st_ino, before.st_size) != (
+        after.st_dev, after.st_ino, after.st_size
+    ) or (after.st_dev, after.st_ino) != (current.st_dev, current.st_ino):
+        raise OSError(f"evidence path changed during read: {path}")
+    raw = b"".join(chunks)
+    if len(raw) != after.st_size:
+        raise OSError(f"evidence size changed during read: {path}")
+    return raw, {
+        "path": str(path.resolve(strict=True)),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "device": after.st_dev,
+        "inode": after.st_ino,
+    }
+
+
+def _file_identity(path: Path) -> dict[str, Any]:
+    return _stable_file_identity(path)[1]
+
+
+def build_summary_provenance(
+    block: BlockExpectation,
+    *,
+    manifest_path: Path,
+    result_paths: Mapping[str, Path],
+    replay_paths: Mapping[str, Path] | None,
+    results: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Bind the exact re-openable evidence graph consumed after summarization."""
+    expected_names = {arm.experimental_arm for arm in block.arms}
+    if set(result_paths) != expected_names:
+        raise ValueError("result path set is not exact")
+    if replay_paths is not None and set(replay_paths) != expected_names:
+        raise ValueError("replay path set is not exact")
+    if manifest_path.resolve(strict=False) != (block.block_root / "screen_manifest.json").resolve(
+        strict=False
+    ):
+        raise ValueError("manifest path is not the declared block manifest")
+    if _path_has_symlink(manifest_path, block.block_root):
+        raise ValueError("manifest path uses a symlink")
+    if validate_manifest_contract(block, manifest_path):
+        raise ValueError("manifest no longer matches supplied block")
+    arm_results: dict[str, dict[str, Any]] = {}
+    for name in sorted(expected_names):
+        raw_result, identity = _stable_file_identity(result_paths[name])
+        try:
+            decoded = json.loads(raw_result)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("result file is not valid JSON") from exc
+        if decoded != results.get(name):
+            raise ValueError("result file differs from validated result payload")
+        arm_results[name] = identity
+    replay_sidecars = ({
+        name: _file_identity(replay_paths[name]) for name in sorted(expected_names)
+    } if replay_paths is not None else {})
+    artifacts: dict[str, list[dict[str, Any]]] = {}
+    for arm in block.arms:
+        entries: list[dict[str, Any]] = []
+        for role, path in _arm_evidence_paths(
+            arm, results.get(arm.experimental_arm), result_paths[arm.experimental_arm]
+        ):
+            if role in {"arm_root", "result_root"} or not path.is_file():
+                continue
+            identity = _file_identity(path)
+            entries.append({"role": role, **identity})
+        artifacts[arm.experimental_arm] = sorted(
+            entries, key=lambda item: (item["role"], item["path"])
+        )
+    path_owners: dict[str, str] = {}
+    inode_owners: dict[tuple[int, int], str] = {}
+    for arm_name in sorted(expected_names):
+        owned = [arm_results[arm_name], *artifacts[arm_name]]
+        if arm_name in replay_sidecars:
+            owned.append(replay_sidecars[arm_name])
+        for item in owned:
+            prior_path = path_owners.get(item["path"])
+            if prior_path is not None and prior_path != arm_name:
+                raise ValueError("cross-arm provenance path alias")
+            path_owners.setdefault(item["path"], arm_name)
+            inode = (item["device"], item["inode"])
+            prior_inode = inode_owners.get(inode)
+            if prior_inode is not None and prior_inode != arm_name:
+                raise ValueError("cross-arm provenance inode alias")
+            inode_owners.setdefault(inode, arm_name)
+    return {
+        "schema_version": SUMMARY_PROVENANCE_SCHEMA_VERSION,
+        "block_contract_sha256": canonical_block_contract_sha256(block),
+        "manifest": _file_identity(manifest_path),
+        "arm_results": arm_results,
+        "replay_sidecars": replay_sidecars,
+        "artifacts": dict(sorted(artifacts.items())),
+        "quarantine": "clear_at_summary",
+    }
+
+
 def write_complete_valid_summary(
     state_path: Path, block_id: str, summary: Mapping[str, Any]
 ) -> None:
@@ -725,10 +1165,76 @@ def write_complete_valid_summary(
     atomic_write_json(state_path, payload)
 
 
-def is_consumable_summary(state_path: Path, block_id: str) -> bool:
+def is_consumable_summary(
+    state_path: Path,
+    block_id: str,
+    *,
+    manifest_path: Path | None = None,
+    result_paths: Mapping[str, Path] | None = None,
+    replay_paths: Mapping[str, Path] | None = None,
+) -> bool:
+    if manifest_path is None or result_paths is None:
+        return False
+    if state_path.is_symlink() or not state_path.is_file():
+        return False
     try:
         summary = json.loads(state_path.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return False
-    return (isinstance(summary, Mapping) and summary.get("block_id") == block_id
-            and summary.get("status") == COMPLETE_VALID_STATUS)
+    if (not isinstance(summary, Mapping) or summary.get("block_id") != block_id
+            or summary.get("status") != COMPLETE_VALID_STATUS
+            or summary.get("promotion_ready") is not False
+            or not isinstance(summary.get("provenance"), Mapping)):
+        return False
+    try:
+        if manifest_path.is_symlink():
+            return False
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        block = block_expectation_from_dict(manifest["contract"])
+        if block.block_id != block_id:
+            return False
+        if manifest.get("schema_version") != 2:
+            return False
+        digest = canonical_block_contract_sha256(block)
+        if manifest.get("block_contract_schema_version") != BLOCK_CONTRACT_SCHEMA_VERSION:
+            return False
+        if manifest.get("block_contract_sha256") != digest:
+            return False
+        names = {arm.experimental_arm for arm in block.arms}
+        if set(result_paths) != names:
+            return False
+        results: dict[str, Any] = {}
+        for name in names:
+            path = result_paths[name]
+            if path.is_symlink():
+                return False
+            results[name] = json.loads(path.read_text(encoding="utf-8"))
+        if validate_block_quarantine(block, result_paths):
+            return False
+        if validate_block_results(block, results, result_paths):
+            return False
+        recorded_replays = summary["provenance"].get("replay_sidecars")
+        if not isinstance(recorded_replays, Mapping):
+            return False
+        if bool(recorded_replays) != (replay_paths is not None):
+            return False
+        current = build_summary_provenance(
+            block,
+            manifest_path=manifest_path,
+            result_paths=result_paths,
+            replay_paths=replay_paths,
+            results=results,
+        )
+    except (
+        KeyError, OSError, TypeError, ValueError, json.JSONDecodeError,
+    ):
+        return False
+    if current != summary["provenance"]:
+        return False
+    top_replay_digests = summary.get("replay_sidecar_sha256")
+    if not isinstance(top_replay_digests, Mapping):
+        return False
+    return dict(top_replay_digests) == {
+        name: identity["sha256"]
+        for name, identity in current["replay_sidecars"].items()
+    }

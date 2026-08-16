@@ -576,6 +576,7 @@ def registered_identity_config(
     """Immutable expectations later checked against effective runtime evidence."""
     return {
         "model": QWEN38_MODEL_NAME,
+        "tool_schema_sha256": registered_tool_schema_sha256(),
         "temperature": float(temperature),
         "top_p": 0.95,
         "top_k": 20,
@@ -599,6 +600,24 @@ def registered_identity_config(
             "scorecard_cleanup_mode": "local_server_no_cleanup_loop",
         },
     }
+
+
+def registered_tool_schema_sha256() -> str:
+    """Hash the immutable functional Python-tool schema (human descriptions excluded)."""
+    schema = [{
+        "type": "function",
+        "function": {
+            "name": "python",
+            "parameters": {
+                "type": "object",
+                "properties": {"code": {"type": "string"}},
+                "required": ["code"],
+            },
+        },
+    }]
+    return hashlib.sha256(json.dumps(
+        schema, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode("utf-8")).hexdigest()
 
 
 _DEADLINE_OBSERVER_GUARD = threading.Lock()
@@ -830,12 +849,21 @@ def load_arm_provenance(manifest_path: Path, experimental_arm: str) -> dict[str,
     """Load immutable IDs and expectations; CLI arguments never supply them."""
     try:
         from qwen38_result_contract import (  # type: ignore[import-not-found]
-            block_expectation_from_dict, canonical_contract_sha256)
+            block_expectation_from_dict, canonical_block_contract_sha256,
+            canonical_contract_sha256)
     except ModuleNotFoundError:
         from offkaggle.qwen38_result_contract import (
-            block_expectation_from_dict, canonical_contract_sha256)
+            block_expectation_from_dict, canonical_block_contract_sha256,
+            canonical_contract_sha256)
     payload = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     block = block_expectation_from_dict(payload["contract"])
+    block_digest = canonical_block_contract_sha256(block)
+    if payload.get("schema_version") != 2:
+        raise RuntimeError("manifest schema version is invalid")
+    if payload.get("block_contract_schema_version") != 1:
+        raise RuntimeError("block contract schema version is invalid")
+    if payload.get("block_contract_sha256") != block_digest:
+        raise RuntimeError("block contract digest does not match manifest payload")
     matches = [arm for arm in block.arms if arm.experimental_arm == experimental_arm]
     if len(matches) != 1:
         raise RuntimeError(
@@ -844,6 +872,7 @@ def load_arm_provenance(manifest_path: Path, experimental_arm: str) -> dict[str,
     return {
         "schema_version": 2,
         "block_id": arm.block_id,
+        "block_contract_sha256": block_digest,
         "run_id": arm.run_id,
         "experimental_arm": arm.experimental_arm,
         "runner_arm": arm.runner_arm,

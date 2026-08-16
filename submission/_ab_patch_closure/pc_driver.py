@@ -28,6 +28,7 @@ import posixpath as _pc_posixpath
 import secrets as _pc_secrets
 import struct as _pc_struct
 import sys as _pc_sys
+import threading as _pc_threading
 import time as _pc_time
 import urllib.request as _pc_urlreq
 import urllib.parse as _pc_urlparse
@@ -315,6 +316,7 @@ def _pc_effective_config(tool_agent_module, solver, upscale):
         "max_actions_per_game": getattr(solver, "max_actions_per_game"),
         "concurrency": int(getattr(solver, "concurrency")),
         "model": model,
+        "tool_schema_sha256": _pc_expected_tool_schema_sha256(),
     }
 
 
@@ -381,6 +383,36 @@ def _pc_png_dimensions(data_url):
     return {"width": width, "height": height, "png_bytes": len(raw)}
 
 
+def _pc_without_descriptions(value):
+    if isinstance(value, dict):
+        return {key: _pc_without_descriptions(item) for key, item in value.items()
+                if key != "description"}
+    if isinstance(value, list):
+        return [_pc_without_descriptions(item) for item in value]
+    return value
+
+
+def _pc_tool_schema_sha256(tools):
+    functional = _pc_without_descriptions(tools)
+    return _pc_hashlib.sha256(_pc_json.dumps(
+        functional, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode("utf-8")).hexdigest()
+
+
+def _pc_expected_tool_schema_sha256():
+    return _pc_tool_schema_sha256([{
+        "type": "function",
+        "function": {
+            "name": "python",
+            "parameters": {
+                "type": "object",
+                "properties": {"code": {"type": "string"}},
+                "required": ["code"],
+            },
+        },
+    }])
+
+
 def _pc_sanitize_request_sample(url, headers, payload, usage):
     """Retain request controls and accounting while dropping all secret/content data."""
     images = []
@@ -419,6 +451,7 @@ def _pc_sanitize_request_sample(url, headers, payload, usage):
             for tool in tools
             if isinstance(tool, dict)
         ],
+        "tool_schema_sha256": _pc_tool_schema_sha256(tools),
     }
     usage = usage if isinstance(usage, dict) else {}
     visual = usage.get("visual_tokens")
@@ -439,8 +472,68 @@ def _pc_sanitize_request_sample(url, headers, payload, usage):
     }
 
 
+def _pc_request_contract_record(url, headers, payload, timeout):
+    sample = _pc_sanitize_request_sample(url, headers, payload, {})
+    return {
+        "endpoint": sample["endpoint"],
+        "authorization_present": sample["authorization_present"],
+        "header_names": sample["header_names"],
+        "payload": sample["payload"],
+        "images": sample["images"],
+        "request_timeout_s": timeout,
+    }
+
+
+def _pc_validate_request_contract(observed, expected):
+    mismatches = []
+    if observed.get("endpoint") != expected.get("endpoint"):
+        mismatches.append("endpoint")
+    if observed.get("authorization_present") is not True:
+        mismatches.append("authorization")
+    if observed.get("header_names") != ["Content-Type"]:
+        mismatches.append("headers")
+    if observed.get("request_timeout_s") != expected.get("request_timeout_s"):
+        mismatches.append("request_timeout_s")
+    payload = observed.get("payload") or {}
+    for name in (
+        "model", "temperature", "top_p", "top_k", "seed", "max_tokens", "thinking",
+        "tool_names", "tool_schema_sha256",
+    ):
+        if name in expected and payload.get(name) != expected.get(name):
+            mismatches.append(name)
+    if mismatches:
+        raise RuntimeError(
+            "[pc] immutable request contract drifted: " + ",".join(sorted(mismatches)))
+
+
+def _pc_append_request_record(sink, request):
+    with sink["lock"]:
+        sequence = int(sink.get("count", 0))
+        record = {"request": request, "sequence": sequence}
+        line = (_pc_json.dumps(
+            record, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        ) + "\n").encode("ascii")
+        path = _pc_pathlib.Path(sink["log_path"])
+        with path.open("ab") as handle:
+            handle.write(line)
+            handle.flush()
+            _pc_os.fsync(handle.fileno())
+        digest = _pc_hashlib.sha256(path.read_bytes()).hexdigest()
+        sink["count"] = sequence + 1
+        sink["rolling_sha256"] = digest
+        sink["log_sha256"] = digest
+
+
 def _pc_install_request_recorder(tool_agent_module, sink):
-    """Wrap the effective requests object and retain only the first safe sample."""
+    """Validate and attest every analyzer request while retaining no content/secret data."""
+    if "log_path" in sink:
+        log_path = _pc_pathlib.Path(sink["log_path"])
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("xb"):
+            pass
+        empty_digest = _pc_hashlib.sha256(b"").hexdigest()
+        sink.update({"count": 0, "rolling_sha256": empty_digest,
+                     "log_sha256": empty_digest, "lock": _pc_threading.Lock()})
     original = tool_agent_module.requests.post
     if getattr(original, "_pc_identity_recorder", False):
         state = original._pc_identity_recorder_state
@@ -457,7 +550,14 @@ def _pc_install_request_recorder(tool_agent_module, sink):
     state = {"sink": sink}
 
     def post(url, *args, **kwargs):
-        _pc_sanitized_endpoint(url, "/v1/chat/completions")
+        observed_request = _pc_request_contract_record(
+            url, kwargs.get("headers") or {}, kwargs.get("json") or {},
+            kwargs.get("timeout"),
+        )
+        if isinstance(state["sink"].get("expected"), dict):
+            _pc_validate_request_contract(observed_request, state["sink"]["expected"])
+        if "log_path" in state["sink"]:
+            _pc_append_request_record(state["sink"], observed_request)
         response = original(url, *args, **kwargs)
         current_sink = state["sink"]
         if current_sink.get("sample") is None:
@@ -815,6 +915,7 @@ async def _pc_main_impl(bm, target, working_dir, arm, arm_env, hypothesis, geome
     result = {
         "schema_version": provenance.get("schema_version", 1),
         "block_id": provenance.get("block_id"),
+        "block_contract_sha256": provenance.get("block_contract_sha256"),
         "run_id": provenance.get("run_id"),
         "experimental_arm": provenance.get("experimental_arm"),
         "runner_arm": provenance.get("runner_arm", arm),
@@ -886,7 +987,27 @@ async def _pc_main_impl(bm, target, working_dir, arm, arm_env, hypothesis, geome
                 "scorecard_cleanup_mode": None,
             },
         }
-        request_evidence = {"sample": None}
+        expected_config = dict(provenance.get("expected_config") or {})
+        expected_endpoint = dict(provenance.get("endpoint_fingerprint") or {})
+        expected_endpoint["path"] = expected_endpoint.get("path", "").rstrip(
+            "/") + "/chat/completions"
+        request_evidence = {
+            "sample": None,
+            "log_path": working_dir / "request-attestation.jsonl",
+            "expected": {
+                "endpoint": expected_endpoint,
+                "model": expected_config.get("model"),
+                "temperature": expected_config.get("temperature"),
+                "top_p": expected_config.get("top_p"),
+                "top_k": expected_config.get("top_k"),
+                "seed": expected_config.get("seed"),
+                "max_tokens": expected_config.get("max_output_tokens"),
+                "thinking": expected_config.get("thinking"),
+                "request_timeout_s": expected_config.get("request_timeout_s"),
+                "tool_names": ["python"],
+                "tool_schema_sha256": expected_config.get("tool_schema_sha256"),
+            },
+        }
         request_restore = _pc_install_request_recorder(_ta, request_evidence)
         if _request_restore_holder is not None:
             _request_restore_holder["restore"] = request_restore
@@ -1049,6 +1170,16 @@ async def _pc_main_impl(bm, target, working_dir, arm, arm_env, hypothesis, geome
             if request_evidence["sample"] is None:
                 raise RuntimeError("[pc] no analyzer request was observed for identity sampling")
             identity["request_sample"] = request_evidence["sample"]
+            request_log_path = _pc_pathlib.Path(request_evidence["log_path"]).resolve()
+            request_log_stat = request_log_path.stat()
+            identity["requests"] = {
+                "count": request_evidence["count"],
+                "rolling_sha256": request_evidence["rolling_sha256"],
+                "log_path": str(request_log_path),
+                "log_sha256": request_evidence["log_sha256"],
+                "log_device": request_log_stat.st_dev,
+                "log_inode": request_log_stat.st_ino,
+            }
             if callable(identity_re_attest):
                 identity["code"]["post_run"] = _pc_verified_attestation(
                     identity_re_attest, provenance.get("expected_hashes"), "post-run")
