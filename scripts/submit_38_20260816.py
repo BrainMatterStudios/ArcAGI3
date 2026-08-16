@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """submit_38_20260816.py — one-shot armed runner for the 2026-08-16 00:01 UTC slot.
 
-Submits duck-38 v1 — the SINGLE-VARIABLE Qwen3.6 → Qwen3.8 served-brain
-swap — through the sanctioned gated path.
+Submits duck-38 v2 — the SINGLE-VARIABLE Qwen3.6 → Qwen3.8 served-brain
+swap — through the sanctioned gated path. Version 2 has byte-identical
+notebook code to v1 and repairs only the scored-runtime accelerator binding:
+P100 → RTX Pro 6000.
 
-WHAT duck-38 v1 IS
+WHAT duck-38 v2 IS
   Shipped duck-base v2 bytes + exactly TWO commit-machinery cells and ONE
   behavioral delta:
     * probe-both mount cells (install + environment_files), ported verbatim
@@ -18,14 +20,14 @@ WHAT duck-38 v1 IS
   Rationale (measured): the exact-geometry off-Kaggle screen produced a
   leaderboard-aligned per-game-max mean of 2.7215 versus 1.6638 for Qwen3.6.
 
-IDENTITY EVIDENCE (established 2026-08-15, this session)
-  * v1 commit reached COMPLETE, mounted the public Qwen3.8 dataset, and
+IDENTITY EVIDENCE (updated 2026-08-16 after the P100 scored-run failure)
+  * v2 commit reached COMPLETE on RTX Pro 6000, mounted the public Qwen3.8 dataset, and
     produced the CPU-safe commit artifact. A COMPLETE commit proves wiring,
     never scored serving (TRUE_SUBMISSION is false during commits).
-  * /api/v1/kernels/pull?...&version_label=v1 code cells hash (ledger
+  * /api/v1/kernels/pull?...&version_label=v2 code cells hash (ledger
     canonical method) to 417c1eedb7e3cfae... == the tracked local notebook.
-  * /api/v1/kernels/output?version_label=v1 storage URLs embed /kf/342585879/
-    — Kaggle's own record that VERSION 1 IS scriptVersionId 342585879.
+  * /api/v1/kernels/output?version_label=v2 storage URLs embed /kf/342687393/
+    — Kaggle's own record that VERSION 2 IS scriptVersionId 342687393.
 
 READING RULE (pre-registered, binding)
   Base band 0.69-1.30 (identical-bytes control, n=11, mean ~0.973 sd ~0.20).
@@ -35,8 +37,8 @@ READING RULE (pre-registered, binding)
 
 Hard guards, in order, all fatal on failure:
   1. ONE-SHOT WINDOW — refuses to run outside 2026-08-16 00:01-02:00 UTC.
-  2. IDENTITY RE-ATTEST — version_label=v1 pull must hash to 417c1eed... and
-     report version 1; output listing must bind /kf/342585879/; the local
+  2. IDENTITY RE-ATTEST — version_label=v2 pull must hash to 417c1eed... and
+     report version 2; output listing must bind /kf/342687393/; the local
      tracked notebook must hash identically; the Qwen3.8 hook markers must be
      present in the remote bytes; kernel status COMPLETE.
   3. SLOT RACE — aborts if any submission already exists in the new UTC day.
@@ -66,8 +68,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 KERNEL = "ahmedmobasher86/arc-agi-3-duck-38"
-EXPECTED_VERSION = 1
-EXPECTED_SCRIPT_VERSION_ID = "342585879"
+EXPECTED_VERSION = 2
+EXPECTED_SCRIPT_VERSION_ID = "342687393"
 # sha256 over "\n".join(code-cell sources) — submission-ledger canonical method.
 EXPECTED_HASH = "417c1eedb7e3cfaec97f5870f99124d101251f899a4d0b3428a4c356b88277f2"
 LOCAL_NOTEBOOK = REPO / "submission/_duck_38/duck-38.ipynb"
@@ -93,12 +95,14 @@ FORBIDDEN_MARKERS = (
 )
 
 MESSAGE = (
-    "Brain-swap arm duck-38 [duck-38-v1-417c1eed]: shipped duck-base v2 bytes "
-    "(scriptVersionId 342585879) with exactly ONE behavioural change - the "
+    "Brain-swap arm duck-38 [duck-38-v2-417c1eed]: shipped duck-base v2 bytes "
+    "(scriptVersionId 342687393) with exactly ONE behavioural change - the "
     "served model swapped vrfai/Qwen3.6-27B-FP8 -> Qwen/Qwen3.8-27B-FP8 "
     "(official FP8, published 2026-08-14; snapshot dataset verified against "
     "the official HF copy: identical crc32 manifest, all 81 files exact "
-    "sizes, shard hashes match). Swap is an asserted rewrite of the setup "
+    "sizes, shard hashes match). Version 2 has byte-identical notebook code "
+    "to v1 and only repairs the scored runtime binding from P100 to the "
+    "required RTX Pro 6000. Swap is an asserted rewrite of the setup "
     "command text; a silent no-op aborts the run. HYPOTHESIS, pre-registered: "
     "the off-Kaggle A/B at exact eval geometry measured 3.8 mean 2.5291 vs "
     "3.6 shipped 1.4872 (+1.042, ~4x the 0.2712 one-wave bar; 21 vs 17 "

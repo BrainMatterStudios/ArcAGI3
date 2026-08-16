@@ -49,13 +49,23 @@ def test_runner_identity_constants_match_the_built_notebook() -> None:
     runner = load_runner()
     notebook = json.loads(NOTEBOOK.read_text())
 
-    assert runner.EXPECTED_VERSION == 1
-    assert runner.EXPECTED_SCRIPT_VERSION_ID == "342585879"
+    assert runner.EXPECTED_VERSION == 2
+    assert runner.EXPECTED_SCRIPT_VERSION_ID == "342687393"
     assert runner.canonical_code_hash(notebook) == runner.EXPECTED_HASH
     source = runner.code_source(notebook)
     assert all(marker in source for marker in runner.REQUIRED_MARKERS)
     assert not any(marker in source for marker in runner.FORBIDDEN_MARKERS)
     assert check_builder_honesty(runner.MESSAGE, NOTEBOOK) == []
+
+
+def test_runner_message_records_the_rtx_repair() -> None:
+    runner = load_runner()
+
+    assert "duck-38-v2-417c1eed" in runner.MESSAGE
+    assert "scriptVersionId 342687393" in runner.MESSAGE
+    assert "RTX Pro 6000" in runner.MESSAGE
+    assert "P100" in runner.MESSAGE
+    assert "342585879" not in runner.MESSAGE
 
 
 def test_reattest_accepts_exact_remote_bytes_and_svid(monkeypatch) -> None:
