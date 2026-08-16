@@ -189,39 +189,39 @@
   interval, tie tolerance, minimum useful effect, leave-one-game-out stability,
   maximum single-game share, breadth/depth, and normalized reliability rates.
 
-- [ ] **Step 1: Audit current panel files and write RED split/blinding tests**
+- [x] **Step 1: Audit current panel files and write RED split/blinding tests**
 
   Require no family in both ARC-Interactive folds, stable hashes, one-use final
   access, aggregate-only intermediate output, and retirement after unblinding.
 
-- [ ] **Step 2: Implement immutable split/access behavior and verify GREEN**
+- [x] **Step 2: Implement immutable split/access behavior and verify GREEN**
 
   If 13 games are too few for useful family-separated development and final
   folds, report `insufficient_panel` and keep the final fold unopened; do not
   weaken grouping.
 
-- [ ] **Step 3: Write RED statistical tests with hand-derived paired fixtures**
+- [x] **Step 3: Write RED statistical tests with hand-derived paired fixtures**
 
   Cover exact-score wins/losses/ties, candidate effect floor, interval sign,
   one-game concentration, leave-one-out reversal, reliability rates per 100
   opportunities, and ARC-Interactive noninferiority rather than positive veto.
 
-- [ ] **Step 4: Implement deterministic resampling with explicit seed and verify GREEN**
+- [x] **Step 4: Implement deterministic resampling with explicit seed and verify GREEN**
 
-- [ ] **Step 5: Encode blocked-replication semantics**
+- [x] **Step 5: Encode blocked-replication semantics**
 
   Per-request deterministic seeds may be called paired. Otherwise require fresh
   server restarts and randomized/ABBA order and label inference blocked, not
   paired.
 
-- [ ] **Step 6: Add a leaderboard-transfer report interface**
+- [x] **Step 6: Add a leaderboard-transfer report interface**
 
   Consume historical submitted variants, control/candidate metrics, 110-game
   coverage, and current leader score. Emit calibrated uplift uncertainty and
   leader-plus-margin probability; never fabricate calibration when history is
   insufficient.
 
-- [ ] **Step 7: Run focused tests and commit Task 3**
+- [x] **Step 7: Run focused tests and commit Task 3**
 
 ### Task 4: Monotonic Deadline Policy and Gateway Cleanup Parity
 
