@@ -150,9 +150,10 @@ class AuthorityState:
         self.observations: dict[str, tuple[dict[str, Any], str]] = {}
         self.run_records: dict[str, tuple[dict[str, Any], str]] = {}
         self.replications: dict[str, tuple[dict[str, Any], str]] = {}
-        self.randomizations: dict[str, tuple[dict[str, Any], str]] = {}
+        self.randomizations: dict[str, dict[str, Any]] = {}
         self.completions: dict[str, dict[str, Any]] = {}
         self.faults: dict[str, str] = {}
+        self.fail_randomization_plan_at: int | None = None
 
     def tag(self, body: Any) -> str:
         return hmac.new(self.key, _canonical(body), hashlib.sha256).hexdigest()
@@ -216,16 +217,73 @@ class AuthorityState:
         reference = "permit_" + secrets.token_urlsafe(18)
         body = {"reference": reference, "request": asdict(request), "spec": canonical_spec}
         tag = self.tag(body)
+        prepared_randomizations, randomization_plans = (
+            self._prepare_randomization_plans(request, spec)
+        )
         with self.lock:
             if panel_key in self.registrations:
                 raise ValueError("protected candidate budget is exhausted")
             self.registrations.add(panel_key)
-            self.append("authorize_evaluation", permit_reference=reference)
             self.permits[reference] = {"body": body, "tag": tag, "state": "authorized"}
+            for randomization_reference, randomization in prepared_randomizations:
+                self.randomizations[randomization_reference] = randomization
+            self.append("authorize_evaluation", permit_reference=reference)
+            for randomization_reference, randomization in prepared_randomizations:
+                self.append(
+                    "issue_randomization_plan", reference=randomization_reference,
+                    request_sha256=hashlib.sha256(
+                        _canonical(asdict(request))
+                    ).hexdigest(),
+                    group_index=randomization["plan_body"]["group_index"],
+                )
         return {
             "request": asdict(request),
             "permit": {"opaque_reference": reference, "authorization_tag": tag},
+            "randomization_plans": randomization_plans,
         }
+
+    def _prepare_randomization_plans(
+        self, request: decision.ProtectedEvaluationRequest, spec: decision.DecisionSpec,
+    ) -> tuple[list[tuple[str, dict[str, Any]]], list[dict[str, Any]]]:
+        if "randomized" not in spec.allowed_block_orders:
+            return [], []
+        prepared: list[tuple[str, dict[str, Any]]] = []
+        public: list[dict[str, Any]] = []
+        for group_index in range(request.expected_game_count):
+            if self.fail_randomization_plan_at == group_index:
+                self.fail_randomization_plan_at = None
+                raise RuntimeError("synthetic randomization plan failure")
+            arms = ["control", "control", "candidate", "candidate"]
+            for upper in range(len(arms) - 1, 0, -1):
+                selected = secrets.randbelow(upper + 1)
+                arms[upper], arms[selected] = arms[selected], arms[upper]
+            reference = "randomization_" + secrets.token_urlsafe(18)
+            schedule = "schedule_" + secrets.token_urlsafe(18)
+            plan_body = {
+                "reference": reference, "request": asdict(request),
+                "group_index": group_index, "schedule": schedule, "arms": arms,
+            }
+            randomization = {
+                "plan_body": plan_body, "plan_tag": self.tag(plan_body),
+                "state": "issued", "binding": None, "receipt_tag": None,
+            }
+            prepared.append((reference, randomization))
+            public.append({
+                "group_index": group_index, "schedule": schedule,
+                "arms": list(arms), "opaque_reference": reference,
+            })
+        return prepared, public
+
+    def fail_next_randomization_plan(self, payload: dict[str, Any]) -> bool:
+        item = _exact(payload, {"group_index"}, "randomization plan fault")
+        group_index = item["group_index"]
+        if (
+            isinstance(group_index, bool) or not isinstance(group_index, int)
+            or group_index < 0 or group_index > 10_000
+        ):
+            raise ValueError("invalid randomization plan fault")
+        self.fail_randomization_plan_at = group_index
+        return True
 
     def seal_observations(self, payload: dict[str, Any]) -> dict[str, str]:
         item = _exact(
@@ -260,7 +318,73 @@ class AuthorityState:
         body = {"reference": reference, "request": asdict(request), "payload": rows}
         tag = self.tag(body)
         self.observations[reference] = (body, tag)
+        for randomization in self.randomizations.values():
+            plan_body = randomization["plan_body"]
+            group_index = plan_body["group_index"]
+            if (
+                randomization["state"] == "issued"
+                and plan_body["request"] == asdict(request)
+                and group_index < len(rows)
+            ):
+                if not hmac.compare_digest(
+                    randomization["plan_tag"], self.tag(plan_body)
+                ):
+                    raise ValueError("protected evaluation rejected")
+                binding = {
+                    "reference": plan_body["reference"],
+                    "plan_tag": randomization["plan_tag"],
+                    "request": asdict(request),
+                    "observation_reference": reference,
+                    "game_token": rows[group_index]["game_id"],
+                    "seed": rows[group_index]["seed"],
+                    "schedule": plan_body["schedule"],
+                    "arms": plan_body["arms"],
+                }
+                randomization["binding"] = binding
+                randomization["receipt_tag"] = self.tag(
+                    {"randomization_receipt": binding}
+                )
+                randomization["state"] = "bound"
+                self.append(
+                    "bind_randomization_plan", reference=plan_body["reference"],
+                    observation_reference=reference,
+                )
         return {"opaque_reference": reference, "authorization_tag": tag}
+
+    def bound_randomizations(self, payload: dict[str, Any]) -> dict[str, Any]:
+        item = _exact(payload, {"request", "observation"}, "randomization query")
+        request = _request(item["request"])
+        observation = _opaque(
+            item["observation"], decision.ObservationReceipt, "observation receipt"
+        )
+        self._stored_observation(request, observation)
+        matches = sorted(
+            (
+                value for value in self.randomizations.values()
+                if value["plan_body"]["request"] == asdict(request)
+            ),
+            key=lambda value: value["plan_body"]["group_index"],
+        )
+        if len(matches) != request.expected_game_count or any(
+            value["state"] != "bound"
+            or value["binding"]["observation_reference"] != observation.opaque_reference
+            or value["binding"]["plan_tag"] != value["plan_tag"]
+            or not hmac.compare_digest(
+                value["plan_tag"], self.tag(value["plan_body"])
+            )
+            for value in matches
+        ):
+            raise ValueError("protected evaluation rejected")
+        return {"randomizations": [
+            {
+                "schedule": value["plan_body"]["schedule"],
+                "receipt": {
+                    "opaque_reference": value["plan_body"]["reference"],
+                    "authorization_tag": value["receipt_tag"],
+                },
+            }
+            for value in matches
+        ]}
 
     def _stored_observation(
         self, request: decision.ProtectedEvaluationRequest,
@@ -305,6 +429,36 @@ class AuthorityState:
             record.attestation, self.tag({"run_record": body})
         )
 
+    def _bound_plan_for_group(
+        self, *, request: decision.ProtectedEvaluationRequest,
+        observation: decision.ObservationReceipt, group_index: int,
+        game_token: str, seed: int,
+    ) -> dict[str, Any]:
+        matches = [
+            value for value in self.randomizations.values()
+            if (
+                value["plan_body"]["request"] == asdict(request)
+                and value["plan_body"]["group_index"] == group_index
+            )
+        ]
+        if len(matches) != 1:
+            raise ValueError("protected evaluation rejected")
+        randomization = matches[0]
+        binding = randomization["binding"]
+        if (
+            randomization["state"] != "bound" or type(binding) is not dict
+            or not hmac.compare_digest(
+                randomization["plan_tag"], self.tag(randomization["plan_body"])
+            )
+            or binding["plan_tag"] != randomization["plan_tag"]
+            or binding["observation_reference"] != observation.opaque_reference
+            or binding["game_token"] != game_token or binding["seed"] != seed
+            or binding["schedule"] != randomization["plan_body"]["schedule"]
+            or binding["arms"] != randomization["plan_body"]["arms"]
+        ):
+            raise ValueError("protected evaluation rejected")
+        return randomization
+
     def issue_test_records(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Mint opaque child-owned run records for integration tests only."""
         item = _exact(payload, {
@@ -323,21 +477,35 @@ class AuthorityState:
             mode not in {"paired", "blocked"}
             or variant not in {
                 "valid", "forged", "wrong_seed", "confounded", "wrong_order",
+                "missing_randomization_reference", "schedule_substitution",
+                "arm_substitution",
             }
             or order_scheme not in {"ABBA", "randomized"}
         ):
             raise ValueError("invalid test record payload")
         records: list[decision.RunRecord] = []
         for game_index, row in enumerate(observation_body["payload"]):
+            randomization = None
             if mode == "paired":
                 arms = ("control", "candidate")
             elif order_scheme == "randomized":
-                arms = ("candidate", "control", "candidate", "control")
+                randomization = self._bound_plan_for_group(
+                    request=request, observation=observation, group_index=game_index,
+                    game_token=row["game_id"], seed=row["seed"],
+                )
+                arms = tuple(randomization["plan_body"]["arms"])
+                if variant == "arm_substitution":
+                    arms = arms[1:] + arms[:1]
             elif variant == "wrong_order":
                 arms = ("control", "candidate", "control", "candidate")
             else:
                 arms = ("control", "candidate", "candidate", "control")
-            schedule_id = f"schedule-{game_index}"
+            schedule_id = (
+                randomization["plan_body"]["schedule"]
+                if randomization is not None else f"schedule-{game_index}"
+            )
+            if variant == "schedule_substitution":
+                schedule_id += "-substituted"
             for position, arm in enumerate(arms):
                 endpoint_id = f"endpoint-{game_index}-{position}-{secrets.token_hex(8)}"
                 if variant == "confounded":
@@ -355,7 +523,12 @@ class AuthorityState:
                         "request": asdict(request), "game_index": game_index,
                         "position": position, "arm": arm,
                     })).hexdigest(),
-                    "randomization_receipt": None,
+                    "randomization_receipt": (
+                        None
+                        if randomization is None
+                        or variant == "missing_randomization_reference"
+                        else randomization["plan_body"]["reference"]
+                    ),
                 }
                 if variant == "wrong_seed" and not records:
                     values["server_seed_echo"] = row["seed"] + 1
@@ -377,6 +550,23 @@ class AuthorityState:
             self.run_records[reference] = (body, tag)
             receipts.append({"opaque_reference": reference, "authorization_tag": tag})
         return {"records": receipts}
+
+    def test_record_randomization_references(
+        self, payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        item = _exact(
+            payload, {"request", "observation", "records"},
+            "test randomization reference query",
+        )
+        request = _request(item["request"])
+        observation = _opaque(
+            item["observation"], decision.ObservationReceipt, "observation receipt"
+        )
+        self._stored_observation(request, observation)
+        records = self._resolve_records(
+            item["records"], request=request, observation=observation,
+        )
+        return {"references": [record.randomization_receipt for record in records]}
 
     def _resolve_records(
         self, values: Any, *, request: decision.ProtectedEvaluationRequest,
@@ -445,14 +635,18 @@ class AuthorityState:
         }
         if set(randomizations) != expected_randomization_schedules:
             raise ValueError("protected evaluation rejected")
+        randomization_entries = self._validate_randomization_bindings(
+            request=request, observation=observation, records=records,
+            receipts=randomizations,
+        )
         mode, observations = decision._validate_replication_records(
             records, required_mode=spec.replication_requirement,
             allowed_block_orders=spec.allowed_block_orders,
             verify_attestation=self._verify_record_attestation,
             randomization_receipts=randomizations,
-            verify_randomization=lambda receipt, schedule, arms: self.verify_randomization({
-                "receipt": asdict(receipt), "schedule": schedule, "arms": list(arms),
-            }),
+            verify_randomization=lambda receipt, schedule, arms: (
+                self._randomization_matches(receipt, schedule, arms)
+            ),
         )
         expected_observations = tuple(sorted(
             (row["game_id"], row["seed"]) for row in observation_body["payload"]
@@ -467,32 +661,83 @@ class AuthorityState:
             "evidence": secrets.token_hex(32),
         }
         tag = self.tag(body)
+        for randomization in randomization_entries:
+            randomization["state"] = "consumed"
+            randomization["replication_reference"] = reference
+            self.append(
+                "consume_randomization_plan",
+                reference=randomization["plan_body"]["reference"],
+                replication_reference=reference,
+            )
         self.replications[reference] = (body, tag)
         return {"opaque_reference": reference, "authorization_tag": tag}
 
-    def issue_randomization(self, payload: dict[str, Any]) -> dict[str, str]:
-        item = _exact(payload, {"schedule", "arms"}, "randomization payload")
-        if not isinstance(item["schedule"], str) or not isinstance(item["arms"], list):
-            raise ValueError("invalid randomization payload")
-        reference = "randomization_" + secrets.token_urlsafe(18)
-        body = {"reference": reference, "schedule": item["schedule"], "arms": item["arms"]}
-        tag = self.tag(body)
-        self.randomizations[reference] = (body, tag)
-        return {"opaque_reference": reference, "authorization_tag": tag}
-
-    def verify_randomization(self, payload: dict[str, Any]) -> bool:
-        item = _exact(payload, {"receipt", "schedule", "arms"}, "randomization check")
-        receipt = _opaque(
-            item["receipt"], decision.RandomizationReceipt, "randomization receipt"
-        )
-        body = {
-            "reference": receipt.opaque_reference,
-            "schedule": item["schedule"], "arms": item["arms"],
-        }
+    def _randomization_matches(
+        self, receipt: decision.RandomizationReceipt,
+        schedule: str, arms: tuple[str, ...],
+    ) -> bool:
         stored = self.randomizations.get(receipt.opaque_reference)
-        return stored == (body, self.tag(body)) and hmac.compare_digest(
-            receipt.authorization_tag, self.tag(body)
+        if stored is None or stored["state"] != "bound":
+            return False
+        binding = stored["binding"]
+        return (
+            binding["schedule"] == schedule
+            and tuple(binding["arms"]) == arms
+            and binding["plan_tag"] == stored["plan_tag"]
+            and hmac.compare_digest(
+                stored["plan_tag"], self.tag(stored["plan_body"])
+            )
+            and hmac.compare_digest(receipt.authorization_tag, stored["receipt_tag"])
+            and hmac.compare_digest(
+                stored["receipt_tag"], self.tag({"randomization_receipt": binding})
+            )
         )
+
+    def _validate_randomization_bindings(
+        self, *, request: decision.ProtectedEvaluationRequest,
+        observation: decision.ObservationReceipt,
+        records: tuple[decision.RunRecord, ...],
+        receipts: dict[str, decision.RandomizationReceipt],
+    ) -> tuple[dict[str, Any], ...]:
+        grouped: dict[tuple[str, int, str], list[decision.RunRecord]] = {}
+        for record in records:
+            if record.order_scheme == "randomized":
+                grouped.setdefault(
+                    (record.game_token, record.seed, record.schedule_id), []
+                ).append(record)
+        resolved: list[dict[str, Any]] = []
+        seen_references: set[str] = set()
+        for (game_token, seed, schedule), group in grouped.items():
+            receipt = receipts.get(schedule)
+            if receipt is None or receipt.opaque_reference in seen_references:
+                raise ValueError("protected evaluation rejected")
+            seen_references.add(receipt.opaque_reference)
+            stored = self.randomizations.get(receipt.opaque_reference)
+            if stored is None or stored["state"] != "bound":
+                raise ValueError("protected evaluation rejected")
+            plan = stored["plan_body"]
+            binding = stored["binding"]
+            ordered = sorted(group, key=lambda record: record.order_position)
+            arms = tuple(record.arm for record in ordered)
+            if (
+                plan["request"] != asdict(request)
+                or binding["request"] != asdict(request)
+                or binding["plan_tag"] != stored["plan_tag"]
+                or not hmac.compare_digest(stored["plan_tag"], self.tag(plan))
+                or binding["observation_reference"] != observation.opaque_reference
+                or binding["game_token"] != game_token or binding["seed"] != seed
+                or binding["schedule"] != schedule or tuple(binding["arms"]) != arms
+                or any(
+                    record.randomization_receipt != receipt.opaque_reference
+                    for record in ordered
+                )
+                or not self._randomization_matches(receipt, schedule, arms)
+            ):
+                raise ValueError("protected evaluation rejected")
+            resolved.append(stored)
+        if len(resolved) != len(receipts):
+            raise ValueError("protected evaluation rejected")
+        return tuple(resolved)
 
     def evaluate(self, payload: dict[str, Any]) -> dict[str, str]:
         item = _exact(
@@ -686,10 +931,13 @@ class Server:
             ),
             "preregister": self.state.preregister,
             "seal_observations": self.state.seal_observations,
+            "bound_randomizations": self.state.bound_randomizations,
             "issue_test_records": self.state.issue_test_records,
+            "test_record_randomization_references": (
+                self.state.test_record_randomization_references
+            ),
+            "fail_next_randomization_plan": self.state.fail_next_randomization_plan,
             "issue_replication": self.state.issue_replication,
-            "issue_randomization": self.state.issue_randomization,
-            "verify_randomization": self.state.verify_randomization,
             "unrelated_event": lambda item: (
                 _exact(item, set(), "unrelated event"),
                 self.state.append("unrelated_panel_event", reference=secrets.token_urlsafe(8)),

@@ -275,6 +275,7 @@ class _ExternalAuthorityFixture:
         credentials = self._admin("credentials", {})
         self._evaluation_auth = credentials["evaluation_auth"]
         self._validator_auth = credentials["validator_auth"]
+        self._randomization_plans = {}
         self._process = process
         self._finalizer = weakref.finalize(
             self, _terminate_fixture, process, temporary_directory
@@ -315,6 +316,10 @@ class _ExternalAuthorityFixture:
         request_payload["reliability_metric_names"] = tuple(
             request_payload["reliability_metric_names"]
         )
+        request_key = _canonical(request_payload)
+        self._randomization_plans[request_key] = tuple(
+            result.get("randomization_plans", ())
+        )
         return (
             decision.ProtectedEvaluationRequest(**request_payload),
             decision.EvaluationPermit(**result["permit"]),
@@ -336,17 +341,23 @@ class _ExternalAuthorityFixture:
         )
         return decision.ObservationReceipt(**result)
 
-    def issue_randomization(self, schedule: str, arms: tuple[str, ...]):
-        result = self._admin(
-            "issue_randomization", {"schedule": schedule, "arms": list(arms)}
-        )
-        return decision.RandomizationReceipt(**result)
+    def randomization_plans(self, request):
+        return self._randomization_plans.get(_canonical(_wire(request)), ())
 
-    def _verify_randomization(self, receipt, schedule, arms):
+    def bound_randomizations(self, request, observation):
         return self._admin(
-            "verify_randomization",
-            {"receipt": _wire(receipt), "schedule": schedule, "arms": list(arms)},
-        )
+            "bound_randomizations",
+            {"request": _wire(request), "observation": _wire(observation)},
+        )["randomizations"]
+
+    def test_record_randomization_references(self, request, observation, records):
+        return self._admin(
+            "test_record_randomization_references",
+            {
+                "request": _wire(request), "observation": _wire(observation),
+                "records": records,
+            },
+        )["references"]
 
     def issue_replication(
         self, request, observation, *, mode: str = "paired",
@@ -387,6 +398,11 @@ class _ExternalAuthorityFixture:
 
     def unrelated_panel_event(self):
         return self._admin("unrelated_event", {})
+
+    def fail_next_randomization_plan(self, group_index: int):
+        return self._admin(
+            "fail_next_randomization_plan", {"group_index": group_index}
+        )
 
     def verify_completion(self, request, receipt):
         return self.validator().verify(request, receipt)
@@ -1163,8 +1179,8 @@ def test_blocked_replication_requires_distinct_restarts_endpoints_and_realized_o
 
 
 def test_randomized_block_order_requires_independent_attestation() -> None:
-    authority = _ExternalAuthorityFixture()
     arms = ("candidate", "control", "candidate", "control")
+    order_receipt = decision.RandomizationReceipt("randomization-local", "tag-local")
     records = tuple(
         _attested_record(
             run_id=f"random-{index}", game_token="block-game", seed=9, arm=arm,
@@ -1172,7 +1188,7 @@ def test_randomized_block_order_requires_independent_attestation() -> None:
             schedule_id="random-schedule", order_position=index,
             order_scheme="randomized", requested_seed=None, server_seed_echo=None,
             request_payload_sha256=hashlib.sha256(str(index).encode()).hexdigest(),
-            randomization_receipt=None,
+            randomization_receipt=order_receipt.opaque_reference,
         )
         for index, arm in enumerate(arms)
     )
@@ -1181,19 +1197,36 @@ def test_randomized_block_order_requires_independent_attestation() -> None:
             records, required_mode="blocked", allowed_block_orders=("randomized",),
             verify_attestation=_valid_attestation,
         )
-    order_receipt = authority.issue_randomization("random-schedule", arms)
     assert decision._validate_replication_records(
         records, required_mode="blocked", allowed_block_orders=("randomized",),
         verify_attestation=_valid_attestation,
         randomization_receipts={"random-schedule": order_receipt},
-        verify_randomization=authority._verify_randomization,
+        verify_randomization=lambda receipt, schedule, realized: (
+            receipt == order_receipt and schedule == "random-schedule" and realized == arms
+        ),
     )[0] == "blocked"
+    with pytest.raises(ValueError, match="randomization receipt"):
+        decision._validate_replication_records(
+            (replace(records[0], randomization_receipt=None), *records[1:]),
+            required_mode="blocked", allowed_block_orders=("randomized",),
+            verify_attestation=lambda unused: True,
+            randomization_receipts={"random-schedule": order_receipt},
+            verify_randomization=lambda receipt, schedule, realized: True,
+        )
+    with pytest.raises(ValueError, match="randomization receipt"):
+        decision._validate_replication_records(
+            (replace(records[0], randomization_receipt="other-plan"), *records[1:]),
+            required_mode="blocked", allowed_block_orders=("randomized",),
+            verify_attestation=lambda unused: True,
+            randomization_receipts={"random-schedule": order_receipt},
+            verify_randomization=lambda receipt, schedule, realized: True,
+        )
     with pytest.raises(ValueError, match="frozen block order"):
         decision._validate_replication_records(
             records, required_mode="blocked", allowed_block_orders=("ABBA",),
             verify_attestation=_valid_attestation,
             randomization_receipts={"random-schedule": order_receipt},
-            verify_randomization=authority._verify_randomization,
+            verify_randomization=lambda receipt, schedule, realized: True,
         )
 
 
@@ -1274,42 +1307,45 @@ def test_protected_replication_record_boundary_is_exact_bounded_and_observation_
 
 
 def test_protected_replication_randomization_boundary_is_exact() -> None:
-    workflow = _workflow()
-    records = workflow["authority"].issue_test_records(
-        workflow["request"], workflow["observation"], mode="blocked",
-        order_scheme="randomized",
-    )
-    receipt = workflow["authority"].issue_randomization(
-        "schedule-0", ("candidate", "control", "candidate", "control"),
-    )
+    workflow = _randomized_workflow()
+    records = workflow["records"]
+    receipt_entry = workflow["randomizations"][0]
     with pytest.raises(ValueError):
         workflow["authority"].issue_replication_from_records(
             workflow["request"], workflow["observation"], records,
             randomization_receipts=[{
-                "schedule": "schedule-0", "receipt": _wire(receipt),
+                "schedule": receipt_entry["schedule"],
+                "receipt": receipt_entry["receipt"],
                 "unexpected": True,
             }],
         )
 
 
 def test_protected_randomized_block_rejects_missing_randomization_receipts() -> None:
-    workflow = _workflow(
-        spec=_spec(
-            candidate_budget=1, replication_requirement="paired",
-            allowed_block_orders=("randomized",),
-        )
-    )
-    records = workflow["authority"].issue_test_records(
-        workflow["request"], workflow["observation"], mode="blocked",
-        order_scheme="randomized",
-    )
+    workflow = _randomized_workflow()
     with pytest.raises(ValueError):
         workflow["authority"].issue_replication_from_records(
-            workflow["request"], workflow["observation"], records,
+            workflow["request"], workflow["observation"], workflow["records"],
         )
 
 
 def test_protected_randomized_block_validates_complete_child_attestation_set() -> None:
+    workflow = _randomized_workflow()
+    replication = workflow["authority"].issue_replication_from_records(
+        workflow["request"], workflow["observation"], workflow["records"],
+        randomization_receipts=workflow["randomizations"],
+    )
+    receipt = evaluate_blocked_delta(
+        workflow["request"], workflow["permit"], workflow["observation"],
+        replication, service=workflow["authority"].client(),
+    )
+    report = decision.validate_aggregate_decision(
+        workflow["request"], receipt, validator=workflow["authority"].validator(),
+    )
+    assert report["replication"] == {"mode": "blocked", "verified": True}
+
+
+def _randomized_workflow():
     authority = _ExternalAuthorityFixture()
     pairs = _official_pairs()
     handle = authority.register_panel(
@@ -1323,28 +1359,174 @@ def test_protected_randomized_block_validates_complete_child_attestation_set() -
         handle, role="official_validation", candidate_id="candidate-randomized",
         control_id="control", spec_payload=spec.to_canonical_payload(),
     )
+    plans = authority.randomization_plans(request)
+    assert len(plans) == len(pairs)
     observation = authority.seal_observations(request, pairs)
+    randomizations = authority.bound_randomizations(request, observation)
     records = authority.issue_test_records(
         request, observation, mode="blocked", order_scheme="randomized",
     )
-    arms = ("candidate", "control", "candidate", "control")
-    randomizations = [
-        {
-            "schedule": f"schedule-{index}",
-            "receipt": _wire(authority.issue_randomization(f"schedule-{index}", arms)),
+    return {
+        "authority": authority, "pairs": pairs, "request": request, "permit": permit,
+        "plans": plans, "observation": observation,
+        "randomizations": randomizations, "records": records,
+    }
+
+
+def test_randomization_is_child_chosen_and_preregistered_before_observation() -> None:
+    workflow = _randomized_workflow()
+    plans = workflow["plans"]
+    assert all(set(plan) == {"group_index", "schedule", "arms", "opaque_reference"}
+               for plan in plans)
+    assert all(
+        tuple(plan["arms"]).count("control") == 2
+        and tuple(plan["arms"]).count("candidate") == 2
+        for plan in plans
+    )
+    assert len({plan["schedule"] for plan in plans}) == len(plans)
+    plan_bindings = {
+        plan["schedule"]: plan["opaque_reference"] for plan in plans
+    }
+    assert {
+        item["schedule"]: item["receipt"]["opaque_reference"]
+        for item in workflow["randomizations"]
+    } == plan_bindings
+    with pytest.raises(ValueError):
+        workflow["authority"]._admin(
+            "issue_randomization",
+            {"schedule": "caller-schedule", "arms": ["control"] * 4},
+        )
+
+
+def test_failed_plan_generation_does_not_consume_preregistered_finalist_slot() -> None:
+    authority = _ExternalAuthorityFixture()
+    pairs = _official_pairs()
+    handle = authority.register_panel(
+        "official_validation", tuple(pair.game_id for pair in pairs)
+    )
+    spec = _spec(
+        candidate_budget=1, replication_requirement="blocked",
+        allowed_block_orders=("randomized",),
+    )
+    authority.fail_next_randomization_plan(5)
+    with pytest.raises(RuntimeError, match="synthetic randomization plan failure"):
+        authority.preregister(
+            handle, role="official_validation", candidate_id="candidate-failed",
+            control_id="control", spec_payload=spec.to_canonical_payload(),
+        )
+    request, unused = authority.preregister(
+        handle, role="official_validation", candidate_id="candidate-retry",
+        control_id="control", spec_payload=spec.to_canonical_payload(),
+    )
+    assert len(authority.randomization_plans(request)) == len(pairs)
+
+
+def test_randomization_reference_is_in_every_attested_run_record() -> None:
+    workflow = _randomized_workflow()
+    references = workflow["authority"].test_record_randomization_references(
+        workflow["request"], workflow["observation"], workflow["records"],
+    )
+    expected = {
+        item["receipt"]["opaque_reference"] for item in workflow["randomizations"]
+    }
+    assert len(references) == len(workflow["pairs"]) * 4
+    assert set(references) == expected
+    assert all(reference in expected for reference in references)
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["missing_randomization_reference", "schedule_substitution", "arm_substitution"],
+)
+def test_randomization_binding_rejects_missing_schedule_or_arm_substitution(variant) -> None:
+    workflow = _randomized_workflow()
+    records = workflow["authority"].issue_test_records(
+        workflow["request"], workflow["observation"], mode="blocked",
+        order_scheme="randomized", variant=variant,
+    )
+    with pytest.raises(ValueError, match="protected evaluation rejected"):
+        workflow["authority"].issue_replication_from_records(
+            workflow["request"], workflow["observation"], records,
+            randomization_receipts=workflow["randomizations"],
+        )
+
+
+def test_randomization_receipts_reject_cross_request_and_cross_observation() -> None:
+    authority = _ExternalAuthorityFixture()
+
+    def setup(candidate_id):
+        pairs = _official_pairs()
+        handle = authority.register_panel(
+            "official_validation", tuple(pair.game_id for pair in pairs)
+        )
+        spec = _spec(
+            candidate_budget=1, replication_requirement="blocked",
+            allowed_block_orders=("randomized",),
+        )
+        request, unused = authority.preregister(
+            handle, role="official_validation", candidate_id=candidate_id,
+            control_id="control", spec_payload=spec.to_canonical_payload(),
+        )
+        observation = authority.seal_observations(request, pairs)
+        randomizations = authority.bound_randomizations(request, observation)
+        records = authority.issue_test_records(
+            request, observation, mode="blocked", order_scheme="randomized",
+        )
+        return {
+            "authority": authority, "pairs": pairs, "request": request,
+            "observation": observation, "randomizations": randomizations,
+            "records": records,
         }
-        for index in range(len(pairs))
+
+    first = setup("candidate-first")
+    second = setup("candidate-second")
+    cross_request_receipts = [
+        {"schedule": target["schedule"], "receipt": source["receipt"]}
+        for source, target in zip(first["randomizations"], second["randomizations"])
     ]
-    replication = authority.issue_replication_from_records(
-        request, observation, records, randomization_receipts=randomizations,
+    with pytest.raises(ValueError, match="protected evaluation rejected"):
+        authority.issue_replication_from_records(
+            second["request"], second["observation"], second["records"],
+            randomization_receipts=cross_request_receipts,
+        )
+    second_observation = authority.seal_observations(
+        second["request"], second["pairs"],
     )
-    receipt = evaluate_blocked_delta(
-        request, permit, observation, replication, service=authority.client(),
-    )
-    report = decision.validate_aggregate_decision(
-        request, receipt, validator=authority.validator(),
-    )
-    assert report["replication"] == {"mode": "blocked", "verified": True}
+    with pytest.raises(ValueError, match="protected evaluation rejected"):
+        authority.issue_replication_from_records(
+            second["request"], second_observation, second["records"],
+            randomization_receipts=second["randomizations"],
+        )
+
+
+def test_randomization_receipts_are_atomically_consumed_once() -> None:
+    workflow = _randomized_workflow()
+    barrier = threading.Barrier(3)
+    outcomes = []
+
+    def mint_replication():
+        barrier.wait()
+        try:
+            result = workflow["authority"].issue_replication_from_records(
+                workflow["request"], workflow["observation"], workflow["records"],
+                randomization_receipts=workflow["randomizations"],
+            )
+            outcomes.append(("ok", result.opaque_reference))
+        except ValueError:
+            outcomes.append(("rejected", None))
+
+    threads = [threading.Thread(target=mint_replication) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    barrier.wait()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert sorted(outcome for outcome, unused in outcomes) == ["ok", "rejected"]
+    with pytest.raises(ValueError, match="protected evaluation rejected"):
+        workflow["authority"].issue_replication_from_records(
+            workflow["request"], workflow["observation"], workflow["records"],
+            randomization_receipts=workflow["randomizations"],
+        )
 
 
 def test_protected_replication_enforces_frozen_mode_and_reports_validated_mode() -> None:

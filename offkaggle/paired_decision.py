@@ -744,9 +744,16 @@ def _validate_replication_records(
                 if (
                     receipt is None
                     or verify_randomization is None
+                    or any(
+                        item.randomization_receipt != receipt.opaque_reference
+                        for item in ordered
+                    )
                     or not verify_randomization(receipt, schedule, arms)
                 ):
-                    raise ValueError("independent randomized order attestation is missing")
+                    raise ValueError(
+                        "independent randomized order attestation or run "
+                        "randomization receipt is missing"
+                    )
                 if arms.count("control") != 2 or arms.count("candidate") != 2:
                     raise ValueError("realized randomized order is unbalanced")
             else:
