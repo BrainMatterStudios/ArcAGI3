@@ -6,7 +6,10 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from offkaggle.runtime_geometry import (
+    ClientTelemetry,
+    EndpointTelemetry,
     JobDuration,
+    RuntimeTelemetryReport,
     TelemetryComponent,
     Timestamp,
     build_runtime_telemetry,
@@ -362,7 +365,10 @@ def test_same_clock_timestamps_can_derive_a_duration() -> None:
     )
 
     assert component == TelemetryComponent(
-        2.5, "derived_same_clock", "request/response timestamps"
+        2.5,
+        "derived_same_clock",
+        "request/response timestamps",
+        "client.round_trip",
     )
 
 
@@ -440,7 +446,10 @@ def test_runtime_builder_separates_harness_delay_from_endpoint_queue() -> None:
     )
 
     assert report.harness.slot_delay == TelemetryComponent(
-        3, "derived_same_clock", "harness wait-start to slot-launch timestamps"
+        3,
+        "derived_same_clock",
+        "harness wait-start to slot-launch timestamps",
+        "harness.slot_delay",
     )
     assert report.endpoint.queue.status == "unknown_missing_timestamp"
     assert report.endpoint.queue.value_s is None
@@ -522,6 +531,66 @@ def test_runtime_telemetry_report_is_frozen() -> None:
 
     with pytest.raises(FrozenInstanceError):
         report.endpoint = report.endpoint  # type: ignore[misc]
+
+
+def test_client_round_trip_cannot_be_relabelled_as_endpoint_queue() -> None:
+    client_report = build_runtime_telemetry(
+        client_request_start=Timestamp(
+            1, "client-clock", "client", "client_request_start", "request"
+        ),
+        client_response=Timestamp(
+            4, "client-clock", "client", "client_response", "response"
+        ),
+    )
+    empty = build_runtime_telemetry()
+
+    with pytest.raises(ValueError, match="endpoint.queue"):
+        EndpointTelemetry(
+            queue=client_report.client.round_trip,
+            model_service=empty.endpoint.model_service,
+            generation=empty.endpoint.generation,
+        )
+
+
+def test_observed_component_cannot_move_between_client_fields() -> None:
+    report = build_runtime_telemetry(
+        client_request_start=Timestamp(
+            1, "client-clock", "client", "client_request_start", "request"
+        ),
+        client_response=Timestamp(
+            4, "client-clock", "client", "client_response", "response"
+        ),
+    )
+
+    with pytest.raises(ValueError, match="client.request_start"):
+        ClientTelemetry(
+            request_start=report.client.response,
+            response=report.client.response,
+            round_trip=report.client.round_trip,
+        )
+
+
+def test_unknown_component_cannot_move_between_semantic_domains() -> None:
+    empty = build_runtime_telemetry()
+
+    with pytest.raises(ValueError, match="endpoint.queue"):
+        EndpointTelemetry(
+            queue=empty.client.round_trip,
+            model_service=empty.endpoint.model_service,
+            generation=empty.endpoint.generation,
+        )
+
+
+def test_runtime_report_rejects_wrong_nested_container_type() -> None:
+    empty = build_runtime_telemetry()
+
+    with pytest.raises(TypeError, match="endpoint"):
+        RuntimeTelemetryReport(
+            harness=empty.harness,
+            client=empty.client,
+            endpoint=empty.client,  # type: ignore[arg-type]
+            game=empty.game,
+        )
 
 
 @pytest.mark.parametrize(

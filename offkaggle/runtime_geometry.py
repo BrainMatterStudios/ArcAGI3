@@ -93,10 +93,42 @@ class DurationSensitivity:
 TelemetryStatus = Literal[
     "observed", "derived_same_clock", "unknown_missing_timestamp"
 ]
+TelemetrySemantic = Literal[
+    "harness.slot_launch",
+    "harness.slot_completion",
+    "harness.slot_delay",
+    "harness.slot_active",
+    "client.request_start",
+    "client.response",
+    "client.round_trip",
+    "endpoint.queue",
+    "endpoint.model_service",
+    "endpoint.generation",
+    "game.lifecycle_start",
+    "game.lifecycle_end",
+    "game.end_to_end",
+    "unbound",
+]
 _TELEMETRY_STATUSES = {
     "observed",
     "derived_same_clock",
     "unknown_missing_timestamp",
+}
+_TELEMETRY_SEMANTICS = {
+    "harness.slot_launch",
+    "harness.slot_completion",
+    "harness.slot_delay",
+    "harness.slot_active",
+    "client.request_start",
+    "client.response",
+    "client.round_trip",
+    "endpoint.queue",
+    "endpoint.model_service",
+    "endpoint.generation",
+    "game.lifecycle_start",
+    "game.lifecycle_end",
+    "game.end_to_end",
+    "unbound",
 }
 
 
@@ -113,11 +145,14 @@ class TelemetryComponent:
     value_s: float | None
     status: TelemetryStatus
     provenance: str
+    semantic: TelemetrySemantic = "unbound"
 
     def __post_init__(self) -> None:
         _nonblank_string(self.provenance, "provenance")
         if self.status not in _TELEMETRY_STATUSES:
             raise ValueError(f"unsupported telemetry status: {self.status!r}")
+        if self.semantic not in _TELEMETRY_SEMANTICS:
+            raise ValueError(f"unsupported telemetry semantic: {self.semantic!r}")
         if self.status == "unknown_missing_timestamp":
             if self.value_s is not None:
                 raise ValueError("unknown telemetry must not carry a value")
@@ -188,17 +223,45 @@ _TIMESTAMP_KINDS_BY_DOMAIN: dict[str, frozenset[str]] = {
     ),
     "game": frozenset({"game_lifecycle_start", "game_lifecycle_end"}),
 }
-_AUTHORIZED_DURATION_PAIRS: frozenset[tuple[str, str, str]] = frozenset(
-    {
-        ("harness", "harness_wait_start", "harness_slot_launch"),
-        ("harness", "harness_slot_launch", "harness_slot_completion"),
-        ("client", "client_request_start", "client_response"),
-        ("endpoint", "endpoint_request_received", "endpoint_service_start"),
-        ("endpoint", "endpoint_service_start", "endpoint_service_end"),
-        ("endpoint", "endpoint_generation_start", "endpoint_generation_end"),
-        ("game", "game_lifecycle_start", "game_lifecycle_end"),
-    }
-)
+_AUTHORIZED_DURATION_PAIRS: dict[tuple[str, str, str], TelemetrySemantic] = {
+    ("harness", "harness_wait_start", "harness_slot_launch"): "harness.slot_delay",
+    (
+        "harness",
+        "harness_slot_launch",
+        "harness_slot_completion",
+    ): "harness.slot_active",
+    ("client", "client_request_start", "client_response"): "client.round_trip",
+    (
+        "endpoint",
+        "endpoint_request_received",
+        "endpoint_service_start",
+    ): "endpoint.queue",
+    (
+        "endpoint",
+        "endpoint_service_start",
+        "endpoint_service_end",
+    ): "endpoint.model_service",
+    (
+        "endpoint",
+        "endpoint_generation_start",
+        "endpoint_generation_end",
+    ): "endpoint.generation",
+    ("game", "game_lifecycle_start", "game_lifecycle_end"): "game.end_to_end",
+}
+
+
+def _require_component(
+    value: object,
+    expected_semantic: TelemetrySemantic,
+    field_name: str,
+) -> None:
+    if not isinstance(value, TelemetryComponent):
+        raise TypeError(f"{field_name} must be a TelemetryComponent")
+    if value.semantic != expected_semantic:
+        raise ValueError(
+            f"{field_name} requires semantic {expected_semantic!r}, got "
+            f"{value.semantic!r}"
+        )
 
 
 @dataclass(frozen=True)
@@ -208,12 +271,39 @@ class HarnessTelemetry:
     slot_delay: TelemetryComponent
     slot_active: TelemetryComponent
 
+    def __post_init__(self) -> None:
+        _require_component(
+            self.slot_launch,
+            "harness.slot_launch",
+            "harness.slot_launch",
+        )
+        _require_component(
+            self.slot_completion,
+            "harness.slot_completion",
+            "harness.slot_completion",
+        )
+        _require_component(self.slot_delay, "harness.slot_delay", "harness.slot_delay")
+        _require_component(
+            self.slot_active,
+            "harness.slot_active",
+            "harness.slot_active",
+        )
+
 
 @dataclass(frozen=True)
 class ClientTelemetry:
     request_start: TelemetryComponent
     response: TelemetryComponent
     round_trip: TelemetryComponent
+
+    def __post_init__(self) -> None:
+        _require_component(
+            self.request_start,
+            "client.request_start",
+            "client.request_start",
+        )
+        _require_component(self.response, "client.response", "client.response")
+        _require_component(self.round_trip, "client.round_trip", "client.round_trip")
 
 
 @dataclass(frozen=True)
@@ -222,12 +312,38 @@ class EndpointTelemetry:
     model_service: TelemetryComponent
     generation: TelemetryComponent
 
+    def __post_init__(self) -> None:
+        _require_component(self.queue, "endpoint.queue", "endpoint.queue")
+        _require_component(
+            self.model_service,
+            "endpoint.model_service",
+            "endpoint.model_service",
+        )
+        _require_component(
+            self.generation,
+            "endpoint.generation",
+            "endpoint.generation",
+        )
+
 
 @dataclass(frozen=True)
 class GameTelemetry:
     lifecycle_start: TelemetryComponent
     lifecycle_end: TelemetryComponent
     end_to_end: TelemetryComponent
+
+    def __post_init__(self) -> None:
+        _require_component(
+            self.lifecycle_start,
+            "game.lifecycle_start",
+            "game.lifecycle_start",
+        )
+        _require_component(
+            self.lifecycle_end,
+            "game.lifecycle_end",
+            "game.lifecycle_end",
+        )
+        _require_component(self.end_to_end, "game.end_to_end", "game.end_to_end")
 
 
 @dataclass(frozen=True)
@@ -236,6 +352,18 @@ class RuntimeTelemetryReport:
     client: ClientTelemetry
     endpoint: EndpointTelemetry
     game: GameTelemetry
+
+    def __post_init__(self) -> None:
+        for field_name, value, expected_type in (
+            ("harness", self.harness, HarnessTelemetry),
+            ("client", self.client, ClientTelemetry),
+            ("endpoint", self.endpoint, EndpointTelemetry),
+            ("game", self.game, GameTelemetry),
+        ):
+            if not isinstance(value, expected_type):
+                raise TypeError(
+                    f"{field_name} must be a {expected_type.__name__} container"
+                )
 
 
 def nearest_rank(observations: Iterable[float], percentile: float) -> float:
@@ -340,6 +468,7 @@ def derive_same_clock_duration(
         end.value_s - start.value_s,
         "derived_same_clock",
         provenance,
+        _AUTHORIZED_DURATION_PAIRS[pair],
     )
 
 
@@ -348,18 +477,19 @@ def _unknown_component(name: str) -> TelemetryComponent:
         None,
         "unknown_missing_timestamp",
         f"missing typed timestamp for {name}",
+        name,
     )
 
 
-def _timestamp_component(
+def _validate_typed_timestamp(
     timestamp: Timestamp | None,
     *,
     expected_domain: TimestampDomain,
     expected_kind: TimestampKind,
     name: str,
-) -> TelemetryComponent:
+) -> None:
     if timestamp is None:
-        return _unknown_component(name)
+        return
     if not isinstance(timestamp, Timestamp):
         raise TypeError(f"{name} must be a Timestamp or None")
     if timestamp.domain != expected_domain:
@@ -372,7 +502,29 @@ def _timestamp_component(
             f"{name} must have timestamp kind {expected_kind!r}, got "
             f"{timestamp.kind!r}"
         )
-    return TelemetryComponent(timestamp.value_s, "observed", timestamp.provenance)
+
+
+def _timestamp_component(
+    timestamp: Timestamp | None,
+    *,
+    expected_domain: TimestampDomain,
+    expected_kind: TimestampKind,
+    name: str,
+) -> TelemetryComponent:
+    _validate_typed_timestamp(
+        timestamp,
+        expected_domain=expected_domain,
+        expected_kind=expected_kind,
+        name=name,
+    )
+    if timestamp is None:
+        return _unknown_component(name)
+    return TelemetryComponent(
+        timestamp.value_s,
+        "observed",
+        timestamp.provenance,
+        name,
+    )
 
 
 def _paired_duration(
@@ -385,13 +537,13 @@ def _paired_duration(
     name: str,
     provenance: str,
 ) -> TelemetryComponent:
-    _timestamp_component(
+    _validate_typed_timestamp(
         start,
         expected_domain=expected_domain,
         expected_kind=expected_start_kind,
         name=f"{name}.start",
     )
-    _timestamp_component(
+    _validate_typed_timestamp(
         end,
         expected_domain=expected_domain,
         expected_kind=expected_end_kind,
@@ -475,6 +627,7 @@ def build_runtime_telemetry(
             observed_game_end_to_end_s,
             "observed",
             observed_game_end_to_end_provenance,
+            "game.end_to_end",
         )
     else:
         if observed_game_end_to_end_provenance is not None:
