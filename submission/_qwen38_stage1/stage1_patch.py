@@ -191,34 +191,47 @@ def prepare_tool_calls(
 
     if type(message) is not dict:
         return PreparedToolCalls((), "none", True, ("response message is not an object",))
-    raw_calls = message.get("tool_calls")
-    source = "native"
-    reasoning = message.get("reasoning")
-    if reasoning in (None, ""):
-        reasoning = message.get("reasoning_content", "")
-    markup_text = "\n".join(
-        (_message_text(reasoning), _message_text(message.get("content", "")))
-    )
-    markup_update_mentions = len(
-        re.findall(r"<parameter\s*=\s*state_update\s*>", markup_text, flags=re.IGNORECASE)
-    )
-    markup_calls, markup_errors = _markup_calls(markup_text)
-    if raw_calls and markup_calls:
+    native = message.get("tool_calls", [])
+    markup_calls: list[dict[str, Any]] = []
+    markup_errors: list[str] = []
+    markup_update_mentions = 0
+    for channel in ("reasoning", "reasoning_content", "content"):
+        text = _message_text(message.get(channel, ""))
+        markup_update_mentions += len(
+            re.findall(
+                r"<parameter\s*=\s*state_update\s*>", text, flags=re.IGNORECASE
+            )
+        )
+        channel_calls, channel_errors = _markup_calls(text)
+        markup_calls.extend(channel_calls)
+        markup_errors.extend(f"{channel}: {error}" for error in channel_errors)
+
+    native_errors: list[str] = []
+    if type(native) is not list:
+        native_errors.append("native tool_calls must be an exact list")
+        native_calls: list[object] = []
+    else:
+        native_calls = native
+    if native_calls and markup_calls:
         markup_errors.append("native and markup calls coexist")
-    if not raw_calls:
+    if native_calls:
+        source = "native"
+        raw_calls = native_calls
+    elif markup_calls:
         source = "markup"
         raw_calls = markup_calls
-    if (type(raw_calls) is not list or not raw_calls) and markup_errors:
+    elif native_errors or markup_errors:
+        source = "native" if native_errors else "markup"
         raw_calls = [{
-            "id": "stage1-malformed-markup",
+            "id": "stage1-malformed-response",
             "type": "function",
             "function": {"name": "python", "arguments": '{"code":""}'},
         }]
-    if type(raw_calls) is not list or not raw_calls:
+    else:
         return PreparedToolCalls((), "none", False)
 
     normalized: list[dict[str, Any]] = []
-    errors = list(markup_errors)
+    errors = [*native_errors, *markup_errors]
     update_count = 0
     for index, raw_call in enumerate(raw_calls):
         if type(raw_call) is not dict or type(raw_call.get("function")) is not dict:
@@ -229,6 +242,8 @@ def prepare_tool_calls(
         if type(name) is not str or not name.strip():
             errors.append(f"call {index} has no exact tool name")
             name = "unknown"
+        elif name.strip() != "python":
+            errors.append(f"call {index} has unknown tool: {name.strip()}")
         counted_update = False
         try:
             raw_arguments = function.get("arguments", "{}")
@@ -243,8 +258,12 @@ def prepare_tool_calls(
             if name.strip() == "python":
                 if set(arguments) - {"code", "state_update"} or "code" not in arguments:
                     raise ValueError("python arguments have missing or unknown keys")
-                if type(arguments["code"]) is not str:
-                    raise ValueError("python code must be an exact string")
+                if type(arguments["code"]) is not str or not arguments["code"].rstrip():
+                    raise ValueError("python code must be a non-empty exact string")
+                try:
+                    compile(arguments["code"].rstrip(), "<python_tool>", "exec")
+                except SyntaxError as error:
+                    raise ValueError(f"invalid Python: {error}") from error
                 if "state_update" in arguments:
                     update_count += 1
                     counted_update = True
@@ -265,7 +284,7 @@ def prepare_tool_calls(
                 },
             }
         )
-    if source == "markup" and update_count == 0 and markup_update_mentions:
+    if source == "markup" and markup_update_mentions > update_count:
         update_count = markup_update_mentions
     elif source == "native" and markup_update_mentions:
         update_count += markup_update_mentions
@@ -305,12 +324,14 @@ class _SessionState:
     game_id: str = "game-unbound"
     next_turn_id: int = 0
     current_turn: dict[str, Any] | None = field(default=None, repr=False)
+    pending_terminal_turn: dict[str, Any] | None = field(default=None, repr=False)
     finalized_turns: list[dict[str, Any]] = field(default_factory=list, repr=False)
     query_receipts: list[dict[str, Any]] = field(default_factory=list, repr=False)
     action_outcomes: list[dict[str, Any]] = field(default_factory=list, repr=False)
     engine_events: list[dict[str, Any]] = field(default_factory=list, repr=False)
     last_terminal: bool = False
     transition_count: int = 0
+    model_action_transition: int = -1
     event_count: int = 0
     initialized: bool = False
     invalid: bool = False
@@ -323,6 +344,7 @@ class _Context:
         self.lock = threading.RLock()
         self.sessions: dict[Path, _SessionState] = {}
         self.sequence = 0
+        self.event_sequence = 0
 
     def session(self, state_path: Path) -> _SessionState:
         key = Path(state_path).resolve(strict=False)
@@ -340,10 +362,10 @@ class _Context:
         if state.event_path is None:
             raise RuntimeError("Stage 1 session artifacts are not initialized")
         with self.lock:
-            self.sequence += 1
+            self.event_sequence += 1
             event = {
                 "schema_version": 1,
-                "sequence": self.sequence,
+                "sequence": self.event_sequence,
                 "session_id": state.session_id,
                 "event_type": event_type,
                 "payload": payload,
@@ -358,7 +380,7 @@ class _Context:
                 0o600,
             )
             try:
-                os.write(descriptor, encoded)
+                _write_all(descriptor, encoded)
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
@@ -372,10 +394,48 @@ class _Context:
             return self.sequence
 
 
+@dataclass(slots=True)
+class _ContextHolder:
+    context: _Context
+
+    def session(self, state_path: Path) -> _SessionState:
+        return self.context.session(state_path)
+
+    def append_event(
+        self, state: _SessionState, event_type: str, payload: dict[str, Any]
+    ) -> None:
+        self.context.append_event(state, event_type, payload)
+
+    def reserve_sequence(self) -> int:
+        return self.context.reserve_sequence()
+
+    @property
+    def artifact_root(self) -> Path | None:
+        return self.context.artifact_root
+
+
 def _json_bytes(value: object) -> bytes:
     return json.dumps(
         value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
+
+
+def _write_all(descriptor: int, data: bytes) -> None:
+    view = memoryview(data)
+    offset = 0
+    while offset < len(view):
+        written = os.write(descriptor, view[offset:])
+        if written <= 0:
+            raise OSError("artifact write made zero progress")
+        offset += written
+
+
+def _fsync_parent(path: Path) -> None:
+    descriptor = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def _digest(value: object) -> str:
@@ -386,9 +446,7 @@ def _append_jsonl(path: Path, value: object) -> None:
     encoded = _json_bytes(value) + b"\n"
     descriptor = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
     try:
-        written = os.write(descriptor, encoded)
-        if written != len(encoded):
-            raise OSError("short append-only artifact write")
+        _write_all(descriptor, encoded)
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
@@ -399,13 +457,12 @@ def _publish_json(path: Path, value: object) -> None:
     descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
         encoded = _json_bytes(value)
-        written = os.write(descriptor, encoded)
-        if written != len(encoded):
-            raise OSError("short canonical artifact write")
+        _write_all(descriptor, encoded)
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
     os.replace(temporary, path)
+    _fsync_parent(path)
 
 
 def _publish_jsonl(path: Path, values: list[dict[str, Any]]) -> None:
@@ -413,13 +470,92 @@ def _publish_jsonl(path: Path, values: list[dict[str, Any]]) -> None:
     descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
         encoded = b"".join(_json_bytes(value) + b"\n" for value in values)
-        written = os.write(descriptor, encoded)
-        if written != len(encoded):
-            raise OSError("short canonical JSONL write")
+        _write_all(descriptor, encoded)
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
     os.replace(temporary, path)
+    _fsync_parent(path)
+
+
+def _artifact_record(path: Path, *, count: int | None = None) -> dict[str, object]:
+    raw = path.read_bytes()
+    record: dict[str, object] = {
+        "path": path.name,
+        "size": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    if count is not None:
+        record["count"] = count
+    return record
+
+
+def _publish_invalid_marker(root: Path, phase: str) -> None:
+    marker = root / "INVALID"
+    if marker.exists():
+        return
+    try:
+        _publish_json(marker, {"schema_version": 1, "status": "invalid", "phase": phase})
+    except Exception:
+        pass
+
+
+def load_sealed_adoption_artifacts(root: Path) -> dict[str, object]:
+    """Load only a digest-bound immutable sealed artifact set."""
+
+    artifact_root = Path(root)
+    if (artifact_root / "INVALID").exists():
+        raise ValueError("sealed artifact has an invalid marker")
+    manifest_path = artifact_root / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as error:
+        raise ValueError("sealed manifest is unavailable") from error
+    if type(manifest) is not dict or manifest.get("status") != "sealed":
+        raise ValueError("artifact is not sealed valid")
+    adoption = manifest.get("adoption")
+    expected = {
+        "attempts": "attempts.jsonl",
+        "turns": "turns.jsonl",
+        "registry": "issued_receipt_registry.json",
+        "evidence_owners": "evidence_owners.json",
+    }
+    if type(adoption) is not dict or set(adoption) != set(expected):
+        raise ValueError("sealed adoption manifest schema is invalid")
+    loaded: dict[str, object] = {}
+    for name, filename in expected.items():
+        authority = adoption[name]
+        if type(authority) is not dict or authority.get("path") != filename:
+            raise ValueError("sealed adoption path binding is invalid")
+        path = artifact_root / filename
+        raw = path.read_bytes()
+        if (
+            authority.get("size") != len(raw)
+            or authority.get("sha256") != hashlib.sha256(raw).hexdigest()
+        ):
+            raise ValueError("sealed adoption size or digest mismatch")
+        if name in {"attempts", "turns"}:
+            lines = raw.splitlines()
+            if authority.get("count") != len(lines):
+                raise ValueError("sealed adoption count mismatch")
+            try:
+                loaded[name] = [json.loads(line) for line in lines]
+            except Exception as error:
+                raise ValueError("sealed JSONL is malformed") from error
+        else:
+            try:
+                loaded[name] = json.loads(raw)
+            except Exception as error:
+                raise ValueError("sealed JSON authority is malformed") from error
+    event_authority = manifest.get("events")
+    event_raw = (artifact_root / "events.jsonl").read_bytes()
+    if (
+        type(event_authority) is not dict
+        or event_authority.get("size") != len(event_raw)
+        or event_authority.get("sha256") != hashlib.sha256(event_raw).hexdigest()
+    ):
+        raise ValueError("sealed event size or digest mismatch")
+    return loaded
 
 
 def _identifier(value: object, fallback: str) -> str:
@@ -473,7 +609,7 @@ def _new_turn(state: _SessionState) -> dict[str, Any]:
         "terminal": bool(state.last_terminal),
         "accepted_attempt_index": None,
         "action_attempt_index": None,
-        "observed_through_transition": max(0, state.transition_count - 1),
+        "observed_through_transition": max(0, state.model_action_transition),
         "accepted_update": None,
         "receipt_ids": [],
         "executed_actions": [],
@@ -488,6 +624,25 @@ def _new_turn(state: _SessionState) -> dict[str, Any]:
 
 def _public_turn(turn: dict[str, Any]) -> dict[str, Any]:
     return {key: copy.deepcopy(value) for key, value in turn.items() if not key.startswith("_")}
+
+
+def _finalize_turn_authority(
+    context: _Context | _ContextHolder,
+    state: _SessionState,
+    turn: dict[str, Any],
+) -> None:
+    if turn["completion_sequence"] is None:
+        turn["completion_sequence"] = context.reserve_sequence()
+    public = _public_turn(turn)
+    state.finalized_turns.append(public)
+    state.next_turn_id += 1
+    try:
+        context.append_event(state, "finalized_turn", public)
+    except Exception:
+        state.finalized_turns.pop()
+        state.next_turn_id -= 1
+        _mark_invalid(context, state, "turn_finalization_event")
+        raise
 
 
 def _public_state(ledger: TypedStateLedger) -> dict[str, Any]:
@@ -647,6 +802,7 @@ def _initialize_artifacts(
     base = context.artifact_root or state.state_path.parent
     root = Path(base) / f"{state.state_path.stem}.stage1-{secrets.token_hex(16)}"
     root.mkdir(parents=True, exist_ok=False, mode=0o700)
+    _fsync_parent(root)
     state.artifact_dir = root
     state.event_path = root / "events.jsonl"
     state.attempt_path = root / "attempts.jsonl"
@@ -656,6 +812,7 @@ def _initialize_artifacts(
     state.recovery_key = secrets.token_bytes(32)
     state.verifier_key = secrets.token_bytes(32)
     state.game_id = _game_id(session, state)
+    _publish_jsonl(state.attempt_path, [])
     state.evidence = EvidenceStore(
         root / "evidence",
         state.session_id,
@@ -688,6 +845,15 @@ def _mark_invalid(context: _Context, state: _SessionState, phase: str) -> None:
 def _write_manifest(context: _Context, state: _SessionState) -> None:
     if state.artifact_dir is None or state.event_path is None:
         return
+    manifest_path = state.artifact_dir / "manifest.json"
+    if state.sealed or manifest_path.exists():
+        if not state.sealed:
+            state.invalid = True
+            _publish_invalid_marker(state.artifact_dir, "manifest_reentry")
+            state.sealed = True
+        return
+    if state.pending_terminal_turn is not None:
+        state.invalid = True
     evidence_receipt: dict[str, Any] | None = None
     try:
         if (
@@ -746,6 +912,15 @@ def _write_manifest(context: _Context, state: _SessionState) -> None:
         except Exception:
             state.invalid = True
     event_bytes = state.event_path.read_bytes() if state.event_path.exists() else b""
+    adoption = {
+        "attempts": _artifact_record(
+            state.attempt_path,
+            count=len(state.attempt_path.read_bytes().splitlines()),
+        ),
+        "turns": _artifact_record(state.turn_path, count=len(state.finalized_turns)),
+        "registry": _artifact_record(state.registry_path),
+        "evidence_owners": _artifact_record(state.owners_path),
+    }
     manifest = {
         "schema_version": 1,
         "status": "invalid" if state.invalid else "sealed",
@@ -757,25 +932,15 @@ def _write_manifest(context: _Context, state: _SessionState) -> None:
             "sha256": hashlib.sha256(event_bytes).hexdigest(),
         },
         "evidence": evidence_receipt,
-        "adoption": {
-            "attempts": "attempts.jsonl",
-            "turns": "turns.jsonl",
-            "registry": "issued_receipt_registry.json",
-            "evidence_owners": "evidence_owners.json",
-        },
+        "adoption": adoption,
     }
-    temporary = state.artifact_dir / ".manifest.json.tmp"
-    encoded = json.dumps(
-        manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
-    descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
-        os.write(descriptor, encoded)
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-    os.replace(temporary, state.artifact_dir / "manifest.json")
-    state.sealed = True
+        _publish_json(manifest_path, manifest)
+        state.sealed = True
+    except Exception:
+        state.invalid = True
+        _publish_invalid_marker(state.artifact_dir, "manifest_write")
+        raise
 
 
 def _install_solver_wrappers(context: _Context, solver_module: Any) -> None:
@@ -789,15 +954,19 @@ def _install_solver_wrappers(context: _Context, solver_module: Any) -> None:
 
     def play(session: Any, *args: Any, **kwargs: Any) -> Any:
         state = context.session(session.state_path)
-        _initialize_artifacts(context, state, session, solver_module)
         try:
+            _initialize_artifacts(context, state, session, solver_module)
             return original_play(session, *args, **kwargs)
         except Exception:
             _mark_invalid(context, state, "play")
             raise
         finally:
             if not state.sealed:
-                _write_manifest(context, state)
+                try:
+                    _write_manifest(context, state)
+                except Exception:
+                    if state.artifact_dir is not None:
+                        _publish_invalid_marker(state.artifact_dir, "play_finalization")
 
     def execute_action(session: Any, action: Any, *args: Any, **kwargs: Any) -> Any:
         state = context.session(session.state_path)
@@ -900,9 +1069,11 @@ def _install_solver_wrappers(context: _Context, solver_module: Any) -> None:
             )
             turn["executed_actions"].append(normalized_action)
             turn["action_outcome_ids"].append(outcome_id)
+            state.model_action_transition = transition_index
             turn["_terminal_after_action"] = any(
                 (metadata["done"], metadata["game_over"], metadata["run_complete"])
             )
+            turn["_game_over_after_action"] = metadata["game_over"]
         lifecycle_sequence = (
             context.reserve_sequence()
             if not auto_reset
@@ -945,6 +1116,41 @@ def _install_solver_wrappers(context: _Context, solver_module: Any) -> None:
                         "authority_event_id": None,
                     }
                 ]
+            elif auto_reset:
+                pending = state.pending_terminal_turn
+                if pending is None or not pending.get("_game_over_after_action"):
+                    _mark_invalid(context, state, "unexpected_engine_auto_reset")
+                    raise RuntimeError("Stage 1 auto-reset lacks a pending game-over turn")
+                engine_sequence = context.reserve_sequence()
+                engine_id = f"engine-reset-{state.session_id}-{pending['turn_id']}"
+                engine_payload = {
+                    "event": "engine_auto_reset",
+                    "trigger": "engine_deadline_cleanup_v1",
+                    "after_turn_id": pending["turn_id"],
+                }
+                state.engine_events.append(
+                    {
+                        "schema_version": 1,
+                        "authority": "stage1_evidence_store",
+                        "authority_version": 1,
+                        "event_id": engine_id,
+                        "session_id": state.session_id,
+                        "game_id": state.game_id,
+                        "issued_sequence": engine_sequence,
+                        "result_digest": _digest(engine_payload),
+                        "result_payload": engine_payload,
+                    }
+                )
+                pending["lifecycle_events"] = [
+                    {
+                        "event": "clear_level",
+                        "reason": "engine_auto_reset",
+                        "base_revision": base_revision,
+                        "new_revision": cleared.revision,
+                        "applied_sequence": engine_sequence,
+                        "authority_event_id": engine_id,
+                    }
+                ]
             try:
                 context.append_event(
                     state,
@@ -962,12 +1168,31 @@ def _install_solver_wrappers(context: _Context, solver_module: Any) -> None:
             except Exception:
                 _mark_invalid(context, state, "post_action_lifecycle_event")
                 raise
+            if auto_reset:
+                pending = state.pending_terminal_turn
+                if pending is None:
+                    _mark_invalid(context, state, "auto_reset_turn_lost")
+                    raise RuntimeError("Stage 1 pending game-over turn was lost")
+                _finalize_turn_authority(context, state, pending)
+                state.pending_terminal_turn = None
+                state.last_terminal = False
         return payload
 
     def execute_auto_reset(session: Any, *args: Any, **kwargs: Any) -> Any:
+        state = context.session(session.state_path)
+        if state.pending_terminal_turn is None:
+            _mark_invalid(context, state, "auto_reset_without_game_over")
+            raise RuntimeError("Stage 1 rejected an unauthenticated auto-reset")
         session._stage1_auto_reset_active = True
         try:
-            return original_auto_reset(session, *args, **kwargs)
+            result = original_auto_reset(session, *args, **kwargs)
+            if state.pending_terminal_turn is not None:
+                _mark_invalid(context, state, "auto_reset_did_not_finalize")
+                raise RuntimeError("Stage 1 auto-reset did not finalize its game-over turn")
+            return result
+        except Exception:
+            _mark_invalid(context, state, "auto_reset")
+            raise
         finally:
             session._stage1_auto_reset_active = False
 
@@ -1080,7 +1305,14 @@ def install(
     if getattr(base_agent, "_qwen38_stage1_agent", False):
         return False
 
-    context = _Context(Path(artifact_root) if artifact_root is not None else None)
+    session_cls = solver_module._HarnessGameSession
+    context = getattr(session_cls, "_qwen38_stage1_context_holder", None)
+    replacement = _Context(Path(artifact_root) if artifact_root is not None else None)
+    if not isinstance(context, _ContextHolder):
+        context = _ContextHolder(replacement)
+        session_cls._qwen38_stage1_context_holder = context
+    else:
+        context.context = replacement
     dispatch_type = getattr(tool_agent_module, "_ToolDispatchResult")
 
     def dispatch_error(message: str) -> Any:
@@ -1197,7 +1429,13 @@ def install(
                 "response_sequence": response_sequence,
                 "raw_response_present": True,
                 "status": (
-                    "schema_rejected"
+                    "unknown_tool"
+                    if prepared.poisoned
+                    and any("unknown tool:" in error for error in prepared.errors)
+                    else "invalid_python"
+                    if prepared.poisoned
+                    and any("invalid Python:" in error for error in prepared.errors)
+                    else "schema_rejected"
                     if prepared.poisoned
                     else "missing_tool_call"
                     if prepared.source == "none"
@@ -1239,6 +1477,17 @@ def install(
             _TLS.attempt_index = getattr(self, "_stage1_active_attempt_index", None)
             try:
                 result = super()._dispatch_tool(state_path, name, arguments)
+            except Exception:
+                state = getattr(self, "_stage1_session_state", None)
+                turn = getattr(state, "current_turn", None)
+                if type(turn) is dict and turn.get("executed_actions"):
+                    self._finalize_pending_attempt("valid_tool_call")
+                else:
+                    self._finalize_pending_attempt(
+                        getattr(self, "_stage1_pending_status", None)
+                        or "valid_tool_call"
+                    )
+                raise
             finally:
                 _TLS.attempt_index = None
             if not queue:
@@ -1255,6 +1504,9 @@ def install(
             state = self._stage1_session_state
             if not state.initialized:
                 return super().analyze(*args, **kwargs)
+            if state.pending_terminal_turn is not None:
+                _mark_invalid(context, state, "analyze_before_auto_reset")
+                raise RuntimeError("Stage 1 requires auto-reset before analyzer continuation")
             self._stage1_dispatch_queue = []
             self._stage1_update_seen = False
             self._stage1_last_call_source = "none"
@@ -1290,18 +1542,29 @@ def install(
                         state.ledger = prior
                     turn["accepted_update"] = None
                     turn["accepted_attempt_index"] = None
-                turn["completion_sequence"] = context.reserve_sequence()
                 turn["terminal"] = bool(turn.get("_terminal_after_action", False))
                 state.last_terminal = bool(turn["terminal"])
-                state.finalized_turns.append(_public_turn(turn))
-                state.next_turn_id += 1
-                context.append_event(
-                    state,
-                    "finalized_turn",
-                    _public_turn(turn),
-                )
+                if turn.get("_game_over_after_action"):
+                    if state.pending_terminal_turn is not None:
+                        raise RuntimeError("Stage 1 already has a pending game-over turn")
+                    state.pending_terminal_turn = turn
+                else:
+                    _finalize_turn_authority(context, state, turn)
+                if result is None:
+                    _mark_invalid(context, state, "analyze_returned_none")
                 return result
             except Exception:
+                self._finalize_pending_attempt()
+                turn = state.current_turn
+                if turn is not None and turn.get("executed_actions"):
+                    if turn["finalization_sequence"] is None:
+                        turn["finalization_sequence"] = context.reserve_sequence()
+                    turn["terminal"] = bool(turn.get("_terminal_after_action", False))
+                    state.last_terminal = bool(turn["terminal"])
+                    if turn.get("_game_over_after_action"):
+                        state.pending_terminal_turn = turn
+                    else:
+                        _finalize_turn_authority(context, state, turn)
                 _mark_invalid(context, state, "analyze")
                 raise
             finally:
@@ -1394,7 +1657,34 @@ def install(
             _TLS.transaction = state
             _TLS.action_seen = False
             try:
-                dispatched = super()._run_python_tool(state_path, {"code": code})
+                try:
+                    dispatched = super()._run_python_tool(state_path, {"code": code})
+                except Exception:
+                    turn = state.current_turn
+                    action_seen = bool(getattr(_TLS, "action_seen", False)) or bool(
+                        type(turn) is dict and turn.get("executed_actions")
+                    )
+                    if shadow is not None and action_seen:
+                        if turn is not None and turn["accepted_update"] is None:
+                            turn["_ledger_before_update"] = copy.deepcopy(state.ledger)
+                            turn["accepted_update"] = copy.deepcopy(update)
+                            turn["accepted_attempt_index"] = getattr(
+                                _TLS, "attempt_index", None
+                            )
+                        state.ledger = shadow
+                    try:
+                        context.append_event(
+                            state,
+                            "execution_failure",
+                            {
+                                "turn_id": turn["turn_id"] if turn is not None else None,
+                                "attempt_index": getattr(_TLS, "attempt_index", None),
+                                "after_action": action_seen,
+                            },
+                        )
+                    except Exception:
+                        _mark_invalid(context, state, "execution_failure_event")
+                    raise
                 action_seen = bool(getattr(_TLS, "action_seen", False)) or bool(
                     getattr(dispatched, "step_executed", False)
                 )
