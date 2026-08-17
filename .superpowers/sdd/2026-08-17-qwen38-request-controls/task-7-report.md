@@ -341,3 +341,38 @@ New full-gate adversarial coverage rejects a wrong authority enum/digest,
 allowed-twin failure, unrelated error type, extra error/body keys, and an
 oversized error body.  Existing model/media and infrastructure attacks remain
 fail-closed.  No GPU retry was performed during this redesign.
+
+## Trusted schema-authority boundary
+
+The production `run_transport_gate` API no longer accepts a
+`top_level_schema_authority` argument.  It now derives the authority itself
+from the exact pinned vLLM runtime immediately before it sends any completion
+request, then validates the result against the frozen authority and canonical
+digest.  The Modal transport function calls this closed, no-argument gate API;
+there is no caller-supplied authority path through the serving entrypoint.
+
+Offline tests monkeypatch only the private runtime-derivation helper so they
+remain independent of the image.  An attack regression asserts both that the
+public signature has no authority parameter and that an attempted caller
+keyword injection raises `TypeError`.  The existing low/top-level-xhigh and
+nested-xhigh causal controls and the CPU-only real-handler probe are unchanged.
+
+TDD evidence:
+
+```text
+RED:
+2 failed, 30 deselected
+  - public run_transport_gate still exposed top_level_schema_authority
+  - Modal transport path still passed caller-derived authority
+
+python3 -m pytest -q offkaggle/test_qwen38_transport_gate.py \
+  offkaggle/test_qwen38_server_identity.py
+........................................................................ [100%]
+72 passed in 3.38s
+
+python3 -m py_compile offkaggle/qwen38_transport_gate.py \
+  offkaggle/modal_vllm_serve_qwen38.py
+```
+
+No GPU, model load, volume mount, secret, deployment, or remote transport run
+was performed for this boundary-only change.

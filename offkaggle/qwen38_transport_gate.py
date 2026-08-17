@@ -234,6 +234,70 @@ def _require_top_level_schema_authority(value: object) -> str:
     return actual_digest
 
 
+def _runtime_top_level_schema_authority_v1() -> dict[str, object]:
+    """Derive the authority inside the pinned vLLM runtime, never from a caller."""
+    import importlib.metadata
+
+    from pydantic import ValidationError
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+
+    payload = {
+        "model": "validation-probe",
+        "messages": [{"role": "user", "content": "validation probe"}],
+        "reasoning_effort": "xhigh",
+    }
+    try:
+        ChatCompletionRequest.model_validate(payload)
+    except ValidationError as error:
+        errors = error.errors()
+    else:
+        raise RuntimeError("vLLM accepted top-level xhigh")
+    if (len(errors) != 1
+            or tuple(errors[0].get("loc", ())) != ("reasoning_effort",)
+            or errors[0].get("type") != "literal_error"
+            or errors[0].get("input") != "xhigh"):
+        raise RuntimeError("vLLM schema authority did not isolate top-level xhigh")
+
+    def enum_candidates(value: object) -> list[list[str]]:
+        if type(value) is dict:
+            candidates = ([list(value["enum"])] if (
+                type(value.get("enum")) is list
+                and all(type(item) is str for item in value["enum"])
+            ) else [])
+            for item in value.values():
+                candidates.extend(enum_candidates(item))
+            return candidates
+        if type(value) is list:
+            return [candidate for item in value for candidate in enum_candidates(item)]
+        return []
+
+    allowed_values = enum_candidates(
+        ChatCompletionRequest.model_json_schema().get("properties", {}).get(
+            "reasoning_effort"))
+    if allowed_values != [["none", "low", "medium", "high"]]:
+        raise RuntimeError("vLLM reasoning_effort enum changed")
+    authority = {
+        "schema_version": 1,
+        "runtime_versions": {
+            "vllm": importlib.metadata.version("vllm"),
+            "fastapi": importlib.metadata.version("fastapi"),
+            "pydantic": importlib.metadata.version("pydantic"),
+        },
+        "field": "reasoning_effort",
+        "allowed_values": allowed_values[0],
+        "rejected_value": "xhigh",
+        "validation": {
+            "loc": ["reasoning_effort"],
+            "type": "literal_error",
+            "input": "xhigh",
+        },
+    }
+    return {
+        "schema_authority": authority,
+        "schema_authority_sha256": hashlib.sha256(_canonical_bytes(authority)).hexdigest(),
+    }
+
+
 def _semantic_schema_rejection(
     expected_rejection: str, status: int, body: object,
 ) -> dict[str, object]:
@@ -308,15 +372,14 @@ def _strict_receipt(receipt: dict[str, object]) -> dict[str, object]:
     return receipt
 
 
-def run_transport_gate(
-    client: LoopbackClient, extractor: TokenExtractor, *, top_level_schema_authority: object,
-) -> dict[str, object]:
+def run_transport_gate(client: LoopbackClient, extractor: TokenExtractor) -> dict[str, object]:
     """Run the local transport checks and return redacted, native-ID evidence."""
     identity_status, identity = client.request("GET", "/v1/identity", None, auth_mode="valid")
     if identity_status != 200:
         raise RuntimeError("identity endpoint did not return success")
     realized_identity = _require_nonempty_identity(identity)
-    schema_authority_sha256 = _require_top_level_schema_authority(top_level_schema_authority)
+    schema_authority_sha256 = _require_top_level_schema_authority(
+        _runtime_top_level_schema_authority_v1())
     payload_sets = gate_payloads()
     bad_bearer_statuses: dict[str, int] = {}
     for auth_mode in ("invalid", "missing"):

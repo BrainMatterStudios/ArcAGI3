@@ -856,71 +856,6 @@ if modal is not None:
         """Invoke the CPU import probe and print its safe, fixed receipt."""
         print(json.dumps(package_import_probe.remote(), sort_keys=True))
 
-    def _runtime_top_level_schema_authority_v1() -> dict[str, object]:
-        """Derive the safe top-level effort authority in the serving runtime."""
-        from pydantic import ValidationError
-        from vllm.entrypoints.openai.chat_completion.protocol import (
-            ChatCompletionRequest,
-        )
-
-        payload = {
-            "model": "validation-probe",
-            "messages": [{"role": "user", "content": "validation probe"}],
-            "reasoning_effort": "xhigh",
-        }
-        try:
-            ChatCompletionRequest.model_validate(payload)
-        except ValidationError as error:
-            errors = error.errors()
-        else:
-            raise RuntimeError("vLLM accepted top-level xhigh")
-        if (len(errors) != 1
-                or tuple(errors[0].get("loc", ())) != ("reasoning_effort",)
-                or errors[0].get("type") != "literal_error"
-                or errors[0].get("input") != "xhigh"):
-            raise RuntimeError("vLLM schema authority did not isolate top-level xhigh")
-
-        def enum_candidates(value: object) -> list[list[str]]:
-            if type(value) is dict:
-                candidates = ([list(value["enum"])] if (
-                    type(value.get("enum")) is list
-                    and all(type(item) is str for item in value["enum"])
-                ) else [])
-                for item in value.values():
-                    candidates.extend(enum_candidates(item))
-                return candidates
-            if type(value) is list:
-                return [candidate for item in value for candidate in enum_candidates(item)]
-            return []
-
-        allowed_values = enum_candidates(
-            ChatCompletionRequest.model_json_schema().get("properties", {}).get(
-                "reasoning_effort"))
-        if allowed_values != [["none", "low", "medium", "high"]]:
-            raise RuntimeError("vLLM reasoning_effort enum changed")
-        authority = {
-            "schema_version": 1,
-            "runtime_versions": {
-                "vllm": importlib.metadata.version("vllm"),
-                "fastapi": importlib.metadata.version("fastapi"),
-                "pydantic": importlib.metadata.version("pydantic"),
-            },
-            "field": "reasoning_effort",
-            "allowed_values": allowed_values[0],
-            "rejected_value": "xhigh",
-            "validation": {
-                "loc": ["reasoning_effort"],
-                "type": "literal_error",
-                "input": "xhigh",
-            },
-        }
-        return {
-            "schema_authority": authority,
-            "schema_authority_sha256": hashlib.sha256(json.dumps(
-                authority, sort_keys=True, separators=(",", ":"),
-                ensure_ascii=True).encode("ascii")).hexdigest(),
-        }
-
     @app.function(image=image, timeout=120)
     def top_level_schema_probe() -> dict[str, object]:
         """CPU-only vLLM/FastAPI validation receipt for top-level xhigh."""
@@ -1171,10 +1106,7 @@ if modal is not None:
                 raise TimeoutError("transport gate internal deadline elapsed")
             _wait_for_vllm(min(TRANSPORT_GATE_STARTUP_TIMEOUT_S, remaining_startup), process)
             proxy_server, proxy_thread = _run_auth_proxy(server_identity, bind_host=VLLM_HOST)
-            return run_transport_gate(
-                client, extract_exact_vllm_token_ids,
-                top_level_schema_authority=_runtime_top_level_schema_authority_v1(),
-            )
+            return run_transport_gate(client, extract_exact_vllm_token_ids)
         finally:
             client.close()
             _stop_auth_proxy(proxy_server, proxy_thread)

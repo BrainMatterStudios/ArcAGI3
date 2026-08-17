@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import base64
 import importlib.util
+import inspect
 import io
 import json
 from pathlib import Path
@@ -110,11 +111,14 @@ def _schema_authority() -> dict[str, object]:
     }
 
 
-def _run_gate(client: _FakeLoopback, *, authority: object | None = None) -> dict[str, object]:
-    return gate.run_transport_gate(
-        client, extract_exact_vllm_token_ids,
-        top_level_schema_authority=_schema_authority() if authority is None else authority,
-    )
+@pytest.fixture(autouse=True)
+def _stub_runtime_schema_authority(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep offline transport tests independent of the pinned vLLM image."""
+    monkeypatch.setattr(gate, "_runtime_top_level_schema_authority_v1", _schema_authority)
+
+
+def _run_gate(client: _FakeLoopback) -> dict[str, object]:
+    return gate.run_transport_gate(client, extract_exact_vllm_token_ids)
 
 
 def test_gate_proves_matrix_with_native_ids_and_returns_redacted_receipt() -> None:
@@ -174,7 +178,9 @@ def test_gate_accepts_bounded_top_level_handler_envelope_without_error_prose() -
     )
 
 
-def test_gate_rejects_wrong_runtime_schema_authority_semantics_or_digest() -> None:
+def test_gate_rejects_wrong_runtime_schema_authority_semantics_or_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     wrong_enum = _schema_authority()
     wrong_enum["schema_authority"]["allowed_values"] = ["none", "low", "medium", "xhigh"]
     wrong_input = _schema_authority()
@@ -185,8 +191,12 @@ def test_gate_rejects_wrong_runtime_schema_authority_semantics_or_digest() -> No
     wrong_digest["schema_authority_sha256"] = "0" * 64
     client = _FakeLoopback(copy.deepcopy(gate.EXPECTED_SERVER_IDENTITY_V1))
     for authority in (wrong_enum, wrong_input, wrong_type, wrong_digest):
+        monkeypatch.setattr(
+            gate, "_runtime_top_level_schema_authority_v1",
+            lambda authority=authority: authority,
+        )
         with pytest.raises(RuntimeError, match="top-level schema authority"):
-            _run_gate(client, authority=authority)
+            _run_gate(client)
 
 
 def test_gate_rejects_top_level_allowed_low_failure() -> None:
@@ -419,7 +429,19 @@ def test_exact_image_schema_probe_is_cpu_only_and_redacts_validation_text() -> N
     assert "schema_authority_sha256" in probe_source
 
 
-def test_modal_transport_gate_derives_and_passes_runtime_schema_authority() -> None:
+def test_gate_derives_private_runtime_schema_authority_without_caller_injection() -> None:
+    assert "top_level_schema_authority" not in inspect.signature(gate.run_transport_gate).parameters
+    gate_source = (Path(gate.__file__).read_text(encoding="utf-8"))
+    assert "def _runtime_top_level_schema_authority_v1()" in gate_source
+    assert "ChatCompletionRequest" in gate_source
+    client = _FakeLoopback(copy.deepcopy(gate.EXPECTED_SERVER_IDENTITY_V1))
+    with pytest.raises(TypeError):
+        gate.run_transport_gate(
+            client, extract_exact_vllm_token_ids,
+            top_level_schema_authority=_schema_authority(),
+        )
+
+
+def test_modal_transport_gate_does_not_inject_runtime_schema_authority() -> None:
     source = (Path(__file__).parent / "modal_vllm_serve_qwen38.py").read_text(encoding="utf-8")
-    assert "def _runtime_top_level_schema_authority_v1()" in source
-    assert "top_level_schema_authority=_runtime_top_level_schema_authority_v1()" in source
+    assert "top_level_schema_authority=" not in source
