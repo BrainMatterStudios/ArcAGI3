@@ -746,6 +746,84 @@ def test_descriptor_read_failure_traceback_cannot_recover_full_seed(
     _require_no_traceback_authority(error, str(public["public_key"]))
 
 
+def test_descriptor_buffer_allocation_failure_still_closes_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+    seed = authority.raw_seed_once()
+    descriptor = _descriptor(bytes(seed))
+    seed[:] = b"\x00" * len(seed)
+    close_attempts = 0
+
+    def fail_buffer_allocation(*args: object) -> bytearray:
+        raise MemoryError("descriptor buffer allocation detail")
+
+    def count_and_close(fd: int) -> None:
+        nonlocal close_attempts
+        close_attempts += 1
+        os.close(fd)
+
+    monkeypatch.setattr(
+        attestation, "bytearray", fail_buffer_allocation, raising=False,
+    )
+    monkeypatch.setattr(attestation, "_close", count_and_close)
+    error = _capture_error(
+        lambda: read_one_shot_signer(descriptor, public),
+    )
+
+    if type(error) is not ValueError:
+        pytest.fail("buffer allocation leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "invalid signing descriptor")
+    _require_no_traceback_authority(error, str(public["public_key"]))
+    if close_attempts != 1:
+        pytest.fail("descriptor allocation failure did not close once", pytrace=False)
+    with pytest.raises(OSError):
+        os.read(descriptor, 1)
+
+
+def test_descriptor_buffer_wipe_failure_still_closes_once_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+    seed = authority.raw_seed_once()
+    descriptor = _descriptor(bytes(seed))
+    seed[:] = b"\x00" * len(seed)
+    close_attempts = 0
+
+    class WipeFailureBuffer(bytearray):
+        def __setitem__(self, key: object, value: object) -> None:
+            if isinstance(key, slice):
+                raise MemoryError("descriptor buffer wipe detail")
+            super().__setitem__(key, value)
+
+    def wipe_failure_buffer(*args: object) -> WipeFailureBuffer:
+        return WipeFailureBuffer(*args)
+
+    def count_and_close(fd: int) -> None:
+        nonlocal close_attempts
+        close_attempts += 1
+        os.close(fd)
+
+    monkeypatch.setattr(
+        attestation, "bytearray", wipe_failure_buffer, raising=False,
+    )
+    monkeypatch.setattr(attestation, "_close", count_and_close)
+    error = _capture_error(
+        lambda: read_one_shot_signer(descriptor, public),
+    )
+
+    if type(error) is not ValueError:
+        pytest.fail("buffer cleanup leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "invalid signing descriptor")
+    _require_no_traceback_authority(error, str(public["public_key"]))
+    if close_attempts != 1:
+        pytest.fail("descriptor wipe failure did not close once", pytrace=False)
+    with pytest.raises(OSError):
+        os.read(descriptor, 1)
+
+
 def test_descriptor_helper_escape_is_caught_and_hides_constructed_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -415,68 +415,80 @@ def _consume_signer_descriptor(
 ) -> tuple[str, OneShotSigner | None]:
     status = "invalid_descriptor"
     signer: OneShotSigner | None = None
-    seed_buffer = bytearray()
+    seed_buffer: bytearray | None = None
     read_interruptions = 0
     signing_key: Ed25519PrivateKey | None = None
     chunk: bytes | None = None
     try:
         try:
-            expected_public, key_id = _validated_public_contract(expected)
-        except BaseException:
-            status = "invalid_public_contract"
-        else:
-            status = "reading"
-            while len(seed_buffer) < _SEED_BYTES + 1:
-                try:
-                    chunk = _read(fd, _SEED_BYTES + 1 - len(seed_buffer))
-                except OSError as error:
-                    interrupted = (
-                        isinstance(error, InterruptedError)
-                        or error.errno == errno.EINTR
-                    )
-                    if interrupted:
-                        read_interruptions += 1
-                        if read_interruptions < _MAX_READ_INTERRUPTS:
-                            continue
-                    status = "invalid_descriptor"
-                    break
-                except BaseException:
-                    status = "invalid_descriptor"
-                    break
-                if (
-                    type(chunk) is not bytes
-                    or len(chunk) > _SEED_BYTES + 1 - len(seed_buffer)
-                ):
-                    status = "invalid_descriptor"
-                    break
-                if not chunk:
-                    break
-                seed_buffer.extend(chunk)
-
-            if status == "reading":
-                if len(seed_buffer) != _SEED_BYTES:
-                    status = "invalid_seed"
-                else:
+            seed_buffer = bytearray()
+            try:
+                expected_public, key_id = _validated_public_contract(expected)
+            except BaseException:
+                status = "invalid_public_contract"
+            else:
+                status = "reading"
+                while len(seed_buffer) < _SEED_BYTES + 1:
                     try:
-                        signing_key = Ed25519PrivateKey.from_private_bytes(
-                            bytes(seed_buffer),
+                        chunk = _read(fd, _SEED_BYTES + 1 - len(seed_buffer))
+                    except OSError as error:
+                        interrupted = (
+                            isinstance(error, InterruptedError)
+                            or error.errno == errno.EINTR
                         )
-                        actual_public = _raw_public_key(signing_key)
+                        if interrupted:
+                            read_interruptions += 1
+                            if read_interruptions < _MAX_READ_INTERRUPTS:
+                                continue
+                        status = "invalid_descriptor"
+                        break
                     except BaseException:
+                        status = "invalid_descriptor"
+                        break
+                    if (
+                        type(chunk) is not bytes
+                        or len(chunk) > _SEED_BYTES + 1 - len(seed_buffer)
+                    ):
+                        status = "invalid_descriptor"
+                        break
+                    if not chunk:
+                        break
+                    seed_buffer.extend(chunk)
+
+                if status == "reading":
+                    if len(seed_buffer) != _SEED_BYTES:
                         status = "invalid_seed"
                     else:
-                        if actual_public != expected_public:
-                            status = "public_mismatch"
+                        try:
+                            signing_key = Ed25519PrivateKey.from_private_bytes(
+                                bytes(seed_buffer),
+                            )
+                            actual_public = _raw_public_key(signing_key)
+                        except BaseException:
+                            status = "invalid_seed"
                         else:
-                            signer = OneShotSigner(signing_key, key_id)
-                            status = "ok"
-    except BaseException:
-        status = "invalid_descriptor"
-        signer = None
+                            if actual_public != expected_public:
+                                status = "public_mismatch"
+                            else:
+                                signer = OneShotSigner(signing_key, key_id)
+                                status = "ok"
+        except BaseException:
+            status = "invalid_descriptor"
+            signer = None
+        finally:
+            cleanup_failed = False
+            if seed_buffer is not None:
+                try:
+                    seed_buffer[:] = b"\x00" * len(seed_buffer)
+                except BaseException:
+                    cleanup_failed = True
+            seed_buffer = None
+            chunk = None
+            signing_key = None
+            if cleanup_failed:
+                status = "invalid_descriptor"
+                signer = None
     finally:
-        seed_buffer[:] = b"\x00" * len(seed_buffer)
-        chunk = None
-        signing_key = None
         # close(2) may have consumed the fd even when reporting EINTR. A retry
         # could therefore close an unrelated descriptor that reused the number.
         try:
