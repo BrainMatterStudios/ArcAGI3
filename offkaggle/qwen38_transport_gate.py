@@ -57,7 +57,23 @@ _EXPECTED_SCHEMA_REJECTIONS = {
         "message_sha256": "cffc8093ad71bc8597dadcdaf30c7e89c925000434366a36d95ec1608afa6b31",
     },
 }
-_TOP_LEVEL_XHIGH_SCHEMA_SHA256 = "5524fdb3b73aebb85b1bfe5fd55b003e88c3632260dce2a1eb802cbf6136a57b"
+EXPECTED_TOP_LEVEL_REASONING_EFFORT_SCHEMA_AUTHORITY_V1 = {
+    "schema_version": 1,
+    "runtime_versions": {
+        "vllm": "0.19.0", "fastapi": "0.141.1", "pydantic": "2.13.4",
+    },
+    "field": "reasoning_effort",
+    "allowed_values": ["none", "low", "medium", "high"],
+    "rejected_value": "xhigh",
+    "validation": {
+        "loc": ["reasoning_effort"], "type": "literal_error", "input": "xhigh",
+    },
+}
+TOP_LEVEL_REASONING_EFFORT_SCHEMA_AUTHORITY_SHA256 = (
+    "14965e12cc2ec99e4987dfd8e3a7739b4475c33c30576310b2c5e7325eaff376"
+)
+_TOP_LEVEL_XHIGH_ENVELOPE_SHA256 = "1691ab1a704e7a9e03dcfd6a382195dfef80b1df7bbba3fba6b0456b3178b647"
+_MAX_TOP_LEVEL_ERROR_MESSAGE_BYTES = 4096
 
 
 class LoopbackClient(Protocol):
@@ -201,6 +217,23 @@ def _require_nonempty_identity(value: object) -> dict[str, object]:
     return copy.deepcopy(value)
 
 
+def _require_top_level_schema_authority(value: object) -> str:
+    if type(value) is not dict or set(value) != {
+        "schema_authority", "schema_authority_sha256",
+    }:
+        raise RuntimeError("top-level schema authority is invalid")
+    authority = value.get("schema_authority")
+    claimed_digest = value.get("schema_authority_sha256")
+    actual_digest = hashlib.sha256(_canonical_bytes(authority)).hexdigest()
+    if (
+        authority != EXPECTED_TOP_LEVEL_REASONING_EFFORT_SCHEMA_AUTHORITY_V1
+        or claimed_digest != TOP_LEVEL_REASONING_EFFORT_SCHEMA_AUTHORITY_SHA256
+        or actual_digest != TOP_LEVEL_REASONING_EFFORT_SCHEMA_AUTHORITY_SHA256
+    ):
+        raise RuntimeError("top-level schema authority is invalid")
+    return actual_digest
+
+
 def _semantic_schema_rejection(
     expected_rejection: str, status: int, body: object,
 ) -> dict[str, object]:
@@ -208,11 +241,14 @@ def _semantic_schema_rejection(
     if status != 400 or _contains_token_fields(body) or type(body) is not dict:
         raise RuntimeError("semantic schema rejection was not returned")
     error = body.get("error")
+    expected_error_type = (
+        "BadRequestError" if expected_rejection == "nested_high" else "Bad Request"
+    )
     if (
         set(body) != {"error"}
         or type(error) is not dict
         or set(error) != {"message", "type", "param", "code"}
-        or error.get("type") != "BadRequestError"
+        or error.get("type") != expected_error_type
         or error.get("param") is not None
         or error.get("code") != 400
     ):
@@ -228,21 +264,12 @@ def _semantic_schema_rejection(
             raise RuntimeError("semantic schema rejection was not returned")
         digest = expected["message_sha256"]
     elif expected_rejection == "top_level_xhigh":
-        # vLLM serializes Pydantic's details as English text.  Pin the stable
-        # validation semantics, not its version-specific prose or help URL:
-        # the request model and FastAPI probe establish this as the sole
-        # ``reasoning_effort`` / ``literal_error`` case for top-level xhigh.
-        lines = message.splitlines() if type(message) is str else []
-        if not (
-            len(lines) >= 3
-            and lines[0] == "1 validation error for ChatCompletionRequest"
-            and lines[1].strip() == "reasoning_effort"
-            and "xhigh" in message
-            and "'none', 'low', 'medium' or 'high'" in message
-            and "[type=literal_error" in message
+        if (
+            type(message) is not str
+            or len(message.encode("utf-8")) > _MAX_TOP_LEVEL_ERROR_MESSAGE_BYTES
         ):
             raise RuntimeError("semantic schema rejection was not returned")
-        digest = _TOP_LEVEL_XHIGH_SCHEMA_SHA256
+        digest = _TOP_LEVEL_XHIGH_ENVELOPE_SHA256
     else:
         raise RuntimeError("semantic schema rejection was not returned")
     return {
@@ -255,7 +282,8 @@ def _strict_receipt(receipt: dict[str, object]) -> dict[str, object]:
     """Enforce the intentionally small receipt schema before returning it."""
     expected_keys = {
         "schema_version", "gate", "identity", "identity_sha256", "bad_bearer_statuses",
-        "top_level_xhigh", "vision_prompt_differs_from_text_only",
+        "top_level_schema_authority_sha256", "top_level_low", "top_level_xhigh",
+        "vision_prompt_differs_from_text_only",
         "vision_text_only_prompt_token_count", "vision_text_only_prompt_token_sha256", "histories",
     }
     if set(receipt) != expected_keys or receipt["schema_version"] != 1:
@@ -280,12 +308,15 @@ def _strict_receipt(receipt: dict[str, object]) -> dict[str, object]:
     return receipt
 
 
-def run_transport_gate(client: LoopbackClient, extractor: TokenExtractor) -> dict[str, object]:
+def run_transport_gate(
+    client: LoopbackClient, extractor: TokenExtractor, *, top_level_schema_authority: object,
+) -> dict[str, object]:
     """Run the local transport checks and return redacted, native-ID evidence."""
     identity_status, identity = client.request("GET", "/v1/identity", None, auth_mode="valid")
     if identity_status != 200:
         raise RuntimeError("identity endpoint did not return success")
     realized_identity = _require_nonempty_identity(identity)
+    schema_authority_sha256 = _require_top_level_schema_authority(top_level_schema_authority)
     payload_sets = gate_payloads()
     bad_bearer_statuses: dict[str, int] = {}
     for auth_mode in ("invalid", "missing"):
@@ -323,10 +354,23 @@ def run_transport_gate(client: LoopbackClient, extractor: TokenExtractor) -> dic
             "omit_equals_xhigh": True, "medium_differs_from_omit": True,
             "low_differs_from_omit": True,
         }
-    top_level = copy.deepcopy(payload_sets["first_text"]["omit"])
-    top_level["reasoning_effort"] = "xhigh"
+    top_level_low = copy.deepcopy(payload_sets["first_text"]["omit"])
+    top_level_xhigh = copy.deepcopy(payload_sets["first_text"]["omit"])
+    top_level_low["reasoning_effort"] = "low"
+    top_level_xhigh["reasoning_effort"] = "xhigh"
+    comparable_low = copy.deepcopy(top_level_low)
+    comparable_xhigh = copy.deepcopy(top_level_xhigh)
+    comparable_low["reasoning_effort"] = comparable_xhigh["reasoning_effort"]
+    if comparable_low != comparable_xhigh:
+        raise RuntimeError("top-level control payloads differ beyond reasoning_effort")
+    top_level_low_status, top_level_low_response = client.request(
+        "POST", "/v1/chat/completions", top_level_low, auth_mode="valid",
+    )
+    if top_level_low_status < 200 or top_level_low_status >= 300:
+        raise RuntimeError("allowed top-level reasoning_effort did not return success")
+    top_level_low_ids = _exact_prompt_ids(extractor, top_level_low, top_level_low_response)
     top_level_status, top_level_body = client.request(
-        "POST", "/v1/chat/completions", top_level, auth_mode="valid",
+        "POST", "/v1/chat/completions", top_level_xhigh, auth_mode="valid",
     )
     top_level_rejection = _semantic_schema_rejection(
         "top_level_xhigh", top_level_status, top_level_body,
@@ -350,7 +394,14 @@ def run_transport_gate(client: LoopbackClient, extractor: TokenExtractor) -> dic
     return _strict_receipt({
         "schema_version": 1, "gate": "qwen38_vllm_transport_gate_v1",
         "identity": realized_identity, "identity_sha256": expected_identity_sha256(),
-        "bad_bearer_statuses": bad_bearer_statuses, "top_level_xhigh": top_level_rejection,
+        "bad_bearer_statuses": bad_bearer_statuses,
+        "top_level_schema_authority_sha256": schema_authority_sha256,
+        "top_level_low": {
+            "status": top_level_low_status,
+            "prompt_token_count": len(top_level_low_ids),
+            "prompt_token_sha256": _digest_prompt_ids(top_level_low_ids),
+        },
+        "top_level_xhigh": top_level_rejection,
         "vision_prompt_differs_from_text_only": True,
         "vision_text_only_prompt_token_count": len(vision_text_only_ids),
         "vision_text_only_prompt_token_sha256": _digest_prompt_ids(vision_text_only_ids),
@@ -359,9 +410,11 @@ def run_transport_gate(client: LoopbackClient, extractor: TokenExtractor) -> dic
 
 
 __all__ = [
-    "CHAT_TEMPLATE_SHA256", "EXPECTED_SERVER_IDENTITY_V1", "FLASHINFER_VERSION",
+    "CHAT_TEMPLATE_SHA256", "EXPECTED_SERVER_IDENTITY_V1",
+    "EXPECTED_TOP_LEVEL_REASONING_EFFORT_SCHEMA_AUTHORITY_V1", "FLASHINFER_VERSION",
     "LoopbackClient", "MODEL_REVISION", "SERVED_MODEL_NAME", "TOKENIZER_SHA256",
-    "RGB_GRID_PNG_DATA_URL", "TORCH_VERSION", "VLLM_VERSION", "expected_identity_sha256", "gate_payloads",
+    "RGB_GRID_PNG_DATA_URL", "TOP_LEVEL_REASONING_EFFORT_SCHEMA_AUTHORITY_SHA256",
+    "TORCH_VERSION", "VLLM_VERSION", "expected_identity_sha256", "gate_payloads",
     "scored_tools_fixture", "scored_tools_fixture_sha256", "vision_text_only_payload",
     "run_transport_gate",
 ]

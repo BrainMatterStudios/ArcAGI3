@@ -53,6 +53,7 @@
 # =============================================================================
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import hashlib
 import hmac
@@ -855,12 +856,78 @@ if modal is not None:
         """Invoke the CPU import probe and print its safe, fixed receipt."""
         print(json.dumps(package_import_probe.remote(), sort_keys=True))
 
+    def _runtime_top_level_schema_authority_v1() -> dict[str, object]:
+        """Derive the safe top-level effort authority in the serving runtime."""
+        from pydantic import ValidationError
+        from vllm.entrypoints.openai.chat_completion.protocol import (
+            ChatCompletionRequest,
+        )
+
+        payload = {
+            "model": "validation-probe",
+            "messages": [{"role": "user", "content": "validation probe"}],
+            "reasoning_effort": "xhigh",
+        }
+        try:
+            ChatCompletionRequest.model_validate(payload)
+        except ValidationError as error:
+            errors = error.errors()
+        else:
+            raise RuntimeError("vLLM accepted top-level xhigh")
+        if (len(errors) != 1
+                or tuple(errors[0].get("loc", ())) != ("reasoning_effort",)
+                or errors[0].get("type") != "literal_error"
+                or errors[0].get("input") != "xhigh"):
+            raise RuntimeError("vLLM schema authority did not isolate top-level xhigh")
+
+        def enum_candidates(value: object) -> list[list[str]]:
+            if type(value) is dict:
+                candidates = ([list(value["enum"])] if (
+                    type(value.get("enum")) is list
+                    and all(type(item) is str for item in value["enum"])
+                ) else [])
+                for item in value.values():
+                    candidates.extend(enum_candidates(item))
+                return candidates
+            if type(value) is list:
+                return [candidate for item in value for candidate in enum_candidates(item)]
+            return []
+
+        allowed_values = enum_candidates(
+            ChatCompletionRequest.model_json_schema().get("properties", {}).get(
+                "reasoning_effort"))
+        if allowed_values != [["none", "low", "medium", "high"]]:
+            raise RuntimeError("vLLM reasoning_effort enum changed")
+        authority = {
+            "schema_version": 1,
+            "runtime_versions": {
+                "vllm": importlib.metadata.version("vllm"),
+                "fastapi": importlib.metadata.version("fastapi"),
+                "pydantic": importlib.metadata.version("pydantic"),
+            },
+            "field": "reasoning_effort",
+            "allowed_values": allowed_values[0],
+            "rejected_value": "xhigh",
+            "validation": {
+                "loc": ["reasoning_effort"],
+                "type": "literal_error",
+                "input": "xhigh",
+            },
+        }
+        return {
+            "schema_authority": authority,
+            "schema_authority_sha256": hashlib.sha256(json.dumps(
+                authority, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=True).encode("ascii")).hexdigest(),
+        }
+
     @app.function(image=image, timeout=120)
     def top_level_schema_probe() -> dict[str, object]:
         """CPU-only vLLM/FastAPI validation receipt for top-level xhigh."""
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
+        from fastapi.exceptions import RequestValidationError
         from pydantic import ValidationError
+        from types import SimpleNamespace
+        from vllm.entrypoints.openai.api_server import validation_exception_handler
         from vllm.entrypoints.openai.chat_completion.protocol import (
             ChatCompletionRequest,
         )
@@ -893,33 +960,79 @@ if modal is not None:
         try:
             ChatCompletionRequest.model_validate(payload)
         except ValidationError as error:
+            raw_errors = error.errors()
             direct = summarize(error.errors())
         else:
             raise RuntimeError("vLLM accepted top-level xhigh")
+        if (len(raw_errors) != 1
+                or tuple(raw_errors[0].get("loc", ())) != ("reasoning_effort",)
+                or raw_errors[0].get("type") != "literal_error"
+                or raw_errors[0].get("input") != "xhigh"):
+            raise RuntimeError("vLLM schema authority did not isolate top-level xhigh")
+        def enum_candidates(value: object) -> list[list[str]]:
+            if type(value) is dict:
+                candidates = ([list(value["enum"])] if (
+                    type(value.get("enum")) is list
+                    and all(type(item) is str for item in value["enum"])
+                ) else [])
+                for item in value.values():
+                    candidates.extend(enum_candidates(item))
+                return candidates
+            if type(value) is list:
+                return [candidate for item in value for candidate in enum_candidates(item)]
+            return []
 
-        app = FastAPI()
-
-        def validate(request) -> dict[str, bool]:
-            del request
-            return {"accepted": True}
-
-        # The probe is nested under a future-annotations module, so bind the
-        # concrete vLLM model before FastAPI inspects this route.
-        validate.__annotations__["request"] = ChatCompletionRequest
-        app.post("/v1/chat/completions")(validate)
-
-        with TestClient(app) as client:
-            response = client.post("/v1/chat/completions", json=payload)
-        body = response.json()
-        if type(body) is not dict or set(body) != {"detail"}:
-            raise RuntimeError("FastAPI validation envelope changed")
-        fastapi = summarize(body["detail"])
+        allowed_values = enum_candidates(
+            ChatCompletionRequest.model_json_schema().get("properties", {}).get(
+                "reasoning_effort"))
+        if allowed_values != [["none", "low", "medium", "high"]]:
+            raise RuntimeError("vLLM reasoning_effort enum changed")
+        authority = {
+            "schema_version": 1,
+            "runtime_versions": {
+                "vllm": importlib.metadata.version("vllm"),
+                "fastapi": importlib.metadata.version("fastapi"),
+                "pydantic": importlib.metadata.version("pydantic"),
+            },
+            "field": "reasoning_effort",
+            "allowed_values": allowed_values[0],
+            "rejected_value": "xhigh",
+            "validation": {
+                "loc": ["reasoning_effort"],
+                "type": "literal_error",
+                "input": "xhigh",
+            },
+        }
+        handler_request = SimpleNamespace(
+            app=SimpleNamespace(
+                state=SimpleNamespace(
+                    args=SimpleNamespace(log_error_stack=False))))
+        handler_response = asyncio.run(validation_exception_handler(
+            handler_request, RequestValidationError(raw_errors)))
+        body = json.loads(handler_response.body)
+        error_body = body.get("error") if type(body) is dict else None
+        if type(body) is not dict or type(error_body) is not dict:
+            raise RuntimeError("vLLM validation handler omitted error object")
+        message = error_body.get("message")
         return {
             "schema_version": 1,
-            "vllm_version": importlib.metadata.version("vllm"),
-            "fastapi_status": response.status_code,
+            "schema_authority": authority,
+            "schema_authority_sha256": hashlib.sha256(
+                json.dumps(authority, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=True).encode("ascii")).hexdigest(),
             "direct_errors": direct,
-            "fastapi_errors": fastapi,
+            "handler": {
+                "status": handler_response.status_code,
+                "body_keys": sorted(body),
+                "error_keys": sorted(error_body),
+                "error_type": error_body.get("type"),
+                "param": error_body.get("param"),
+                "code": error_body.get("code"),
+                "message_byte_length": len(message.encode("utf-8"))
+                if type(message) is str else None,
+                "message_sha256": hashlib.sha256(message.encode("utf-8")).hexdigest()
+                if type(message) is str else None,
+            },
         }
 
     @app.local_entrypoint()
@@ -1058,7 +1171,10 @@ if modal is not None:
                 raise TimeoutError("transport gate internal deadline elapsed")
             _wait_for_vllm(min(TRANSPORT_GATE_STARTUP_TIMEOUT_S, remaining_startup), process)
             proxy_server, proxy_thread = _run_auth_proxy(server_identity, bind_host=VLLM_HOST)
-            return run_transport_gate(client, extract_exact_vllm_token_ids)
+            return run_transport_gate(
+                client, extract_exact_vllm_token_ids,
+                top_level_schema_authority=_runtime_top_level_schema_authority_v1(),
+            )
         finally:
             client.close()
             _stop_auth_proxy(proxy_server, proxy_thread)

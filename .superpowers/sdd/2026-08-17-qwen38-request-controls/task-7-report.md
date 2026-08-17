@@ -295,3 +295,49 @@ python3 -m pytest -q offkaggle/test_qwen38_transport_gate.py \
 
 No further GPU attempt was made.  A completed remote gate receipt remains
 required before any GO decision.
+
+## Top-level structural-proof redesign
+
+The final top-level review found that the prior message parser could accept
+smuggled substrings and had not exercised vLLM's custom 400 serializer.  The
+top-level proof no longer parses error prose at all.
+
+An exact-image CPU probe now invokes vLLM 0.19's own
+`validation_exception_handler` with the real `ChatCompletionRequest`
+validation error.  Its safe result is:
+
+```text
+schema authority SHA-256:
+14965e12cc2ec99e4987dfd8e3a7739b4475c33c30576310b2c5e7325eaff376
+
+authority:
+  vllm=0.19.0, fastapi=0.141.1, pydantic=2.13.4
+  field=reasoning_effort
+  allowed_values=[none, low, medium, high]
+  rejected_value=xhigh
+  validation={loc:[reasoning_effort], type:literal_error, input:xhigh}
+
+vLLM validation_exception_handler:
+  status=400
+  body_keys=[error]
+  error_keys=[code, message, param, type]
+  type="Bad Request", param=null, code=400
+  message_byte_length=525
+  message_sha256=7554119ac74909d57b8cd354192bd38a53b171c4adc83c84f084fd3390348127
+```
+
+The same runtime authority is re-derived inside the one-shot serving container
+and passed to the gate.  The gate requires its exact canonical digest and
+content before issuing any completion request.  It then sends two otherwise
+byte-identical top-level payloads: `reasoning_effort=low` must return 2xx with
+native prompt IDs, while `reasoning_effort=xhigh` must return only the bounded
+handler envelope above (including a 4 KiB message limit and no token fields).
+The existing first-history nested `xhigh` request independently remains 2xx.
+Thus the rejected top-level value, schema authority, accepted allowed twin,
+and accepted nested twin establish the causal difference without trusting
+English error text.
+
+New full-gate adversarial coverage rejects a wrong authority enum/digest,
+allowed-twin failure, unrelated error type, extra error/body keys, and an
+oversized error body.  Existing model/media and infrastructure attacks remain
+fail-closed.  No GPU retry was performed during this redesign.

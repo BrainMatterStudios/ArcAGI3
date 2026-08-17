@@ -46,7 +46,8 @@ class _FakeLoopback:
                  rejection_body: object | None = None, empty_prompt_ids: bool = False,
                  image_processing: bool = True,
                  representation_sensitive_ignores_images: bool = False,
-                 top_level_rejection_body: object | None = None) -> None:
+                 top_level_rejection_body: object | None = None,
+                 top_level_low_status: int = 200) -> None:
         self.identity = identity
         self.rejection_status = rejection_status
         self.rejection_body = rejection_body
@@ -54,6 +55,7 @@ class _FakeLoopback:
         self.image_processing = image_processing
         self.representation_sensitive_ignores_images = representation_sensitive_ignores_images
         self.top_level_rejection_body = top_level_rejection_body
+        self.top_level_low_status = top_level_low_status
         self.calls: list[tuple[str, str, object, str]] = []
 
     def request(self, method: str, path: str, payload: object, *,
@@ -66,8 +68,10 @@ class _FakeLoopback:
             return 401, {"error": {"type": "AuthenticationError", "message": "denied"}}
         assert method == "POST" and path == "/v1/chat/completions" and isinstance(payload, dict)
         if "reasoning_effort" in payload:
+            if payload["reasoning_effort"] == "low":
+                return self.top_level_low_status, _native_response([10, 41])
             body = self.top_level_rejection_body or self.rejection_body or {"error": {
-                "message": TOP_LEVEL_XHIGH_MESSAGE, "type": "BadRequestError",
+                "message": "vLLM validation handler rejected the request", "type": "Bad Request",
                 "param": None, "code": 400,
             }}
             return self.rejection_status, copy.deepcopy(body)
@@ -98,12 +102,31 @@ class _FakeLoopback:
         return 200, _native_response(ids)
 
 
+def _schema_authority() -> dict[str, object]:
+    authority = copy.deepcopy(gate.EXPECTED_TOP_LEVEL_REASONING_EFFORT_SCHEMA_AUTHORITY_V1)
+    return {
+        "schema_authority": authority,
+        "schema_authority_sha256": gate.TOP_LEVEL_REASONING_EFFORT_SCHEMA_AUTHORITY_SHA256,
+    }
+
+
+def _run_gate(client: _FakeLoopback, *, authority: object | None = None) -> dict[str, object]:
+    return gate.run_transport_gate(
+        client, extract_exact_vllm_token_ids,
+        top_level_schema_authority=_schema_authority() if authority is None else authority,
+    )
+
+
 def test_gate_proves_matrix_with_native_ids_and_returns_redacted_receipt() -> None:
     client = _FakeLoopback(copy.deepcopy(gate.EXPECTED_SERVER_IDENTITY_V1))
-    receipt = gate.run_transport_gate(client, extract_exact_vllm_token_ids)
+    receipt = _run_gate(client)
     assert receipt["identity"] == gate.EXPECTED_SERVER_IDENTITY_V1
     assert receipt["bad_bearer_statuses"] == {"invalid": 401, "missing": 401}
     assert receipt["top_level_xhigh"]["status"] == 400
+    assert receipt["top_level_low"]["status"] == 200
+    assert receipt["top_level_schema_authority_sha256"] == (
+        gate.TOP_LEVEL_REASONING_EFFORT_SCHEMA_AUTHORITY_SHA256
+    )
     assert receipt["vision_prompt_differs_from_text_only"] is True
     for outcome in receipt["histories"].values():
         assert outcome["accepted_statuses"] == {"omit": 200, "xhigh": 200, "medium": 200, "low": 200}
@@ -120,14 +143,14 @@ def test_gate_proves_matrix_with_native_ids_and_returns_redacted_receipt() -> No
 def test_gate_rejects_infrastructure_or_auth_status_as_control_rejection(status: int) -> None:
     client = _FakeLoopback(copy.deepcopy(gate.EXPECTED_SERVER_IDENTITY_V1), rejection_status=status)
     with pytest.raises(RuntimeError, match="semantic schema rejection"):
-        gate.run_transport_gate(client, extract_exact_vllm_token_ids)
+        _run_gate(client)
 
 
 def test_gate_requires_expected_400_schema_error_body() -> None:
     client = _FakeLoopback(copy.deepcopy(gate.EXPECTED_SERVER_IDENTITY_V1),
                            rejection_body={"error": {"type": "InternalError", "message": "invalid request"}})
     with pytest.raises(RuntimeError, match="semantic schema rejection"):
-        gate.run_transport_gate(client, extract_exact_vllm_token_ids)
+        _run_gate(client)
 
 
 @pytest.mark.parametrize("message", ["model does not exist", "invalid media"])
@@ -139,74 +162,63 @@ def test_gate_rejects_unrelated_bad_request_reason(message: str) -> None:
         },
     )
     with pytest.raises(RuntimeError, match="semantic schema rejection"):
-        gate.run_transport_gate(client, extract_exact_vllm_token_ids)
+        _run_gate(client)
 
 
-def test_gate_accepts_top_level_reasoning_effort_literal_error_despite_message_wording() -> None:
-    client = _FakeLoopback(
-        copy.deepcopy(gate.EXPECTED_SERVER_IDENTITY_V1),
-        top_level_rejection_body={"error": {
-            "message": (
-                "1 validation error for ChatCompletionRequest\nreasoning_effort\n"
-                "  allowed values are 'none', 'low', 'medium' or 'high'; got xhigh "
-                "[type=literal_error, input_value='xhigh']"
-            ),
-            "type": "BadRequestError", "param": None, "code": 400,
-        }},
-    )
-    receipt = gate.run_transport_gate(client, extract_exact_vllm_token_ids)
+def test_gate_accepts_bounded_top_level_handler_envelope_without_error_prose() -> None:
+    client = _FakeLoopback(copy.deepcopy(gate.EXPECTED_SERVER_IDENTITY_V1))
+    receipt = _run_gate(client)
     assert receipt["top_level_xhigh"]["status"] == 400
     assert receipt["top_level_xhigh"]["schema_error_sha256"] == (
-        "5524fdb3b73aebb85b1bfe5fd55b003e88c3632260dce2a1eb802cbf6136a57b"
+        "1691ab1a704e7a9e03dcfd6a382195dfef80b1df7bbba3fba6b0456b3178b647"
     )
 
 
-def test_gate_rejects_unrelated_top_level_bad_request_after_nested_controls_pass() -> None:
+def test_gate_rejects_wrong_runtime_schema_authority_semantics_or_digest() -> None:
+    wrong_enum = _schema_authority()
+    wrong_enum["schema_authority"]["allowed_values"] = ["none", "low", "medium", "xhigh"]
+    wrong_input = _schema_authority()
+    wrong_input["schema_authority"]["validation"]["input"] = "medium"
+    wrong_type = _schema_authority()
+    wrong_type["schema_authority"]["validation"]["type"] = "value_error"
+    wrong_digest = _schema_authority()
+    wrong_digest["schema_authority_sha256"] = "0" * 64
+    client = _FakeLoopback(copy.deepcopy(gate.EXPECTED_SERVER_IDENTITY_V1))
+    for authority in (wrong_enum, wrong_input, wrong_type, wrong_digest):
+        with pytest.raises(RuntimeError, match="top-level schema authority"):
+            _run_gate(client, authority=authority)
+
+
+def test_gate_rejects_top_level_allowed_low_failure() -> None:
+    client = _FakeLoopback(
+        copy.deepcopy(gate.EXPECTED_SERVER_IDENTITY_V1), top_level_low_status=400,
+    )
+    with pytest.raises(RuntimeError, match="allowed top-level reasoning_effort"):
+        _run_gate(client)
+
+
+@pytest.mark.parametrize("body", [
+    {"error": {"message": "model does not exist", "type": "ModelNotFound",
+               "param": None, "code": 400}},
+    {"error": {"message": "invalid media", "type": "Bad Request",
+               "param": None, "code": 400, "detail": "extra"}},
+    {"error": {"message": "x", "type": "Bad Request", "param": None, "code": 400},
+     "detail": "extra"},
+    {"error": {"message": "x" * 4097, "type": "Bad Request", "param": None, "code": 400}},
+])
+def test_gate_rejects_unrelated_or_unbounded_top_level_envelopes(body: object) -> None:
     client = _FakeLoopback(
         copy.deepcopy(gate.EXPECTED_SERVER_IDENTITY_V1),
-        top_level_rejection_body={"error": {
-            "message": "model does not exist", "type": "BadRequestError",
-            "param": None, "code": 400,
-        }},
+        top_level_rejection_body=body,
     )
     with pytest.raises(RuntimeError, match="semantic schema rejection"):
-        gate.run_transport_gate(client, extract_exact_vllm_token_ids)
-
-
-def test_gate_rejects_top_level_reasoning_effort_error_with_wrong_pydantic_type() -> None:
-    client = _FakeLoopback(
-        copy.deepcopy(gate.EXPECTED_SERVER_IDENTITY_V1),
-        top_level_rejection_body={"error": {
-            "message": (
-                "1 validation error for ChatCompletionRequest\nreasoning_effort\n"
-                "  unsupported value [type=value_error, input_value='xhigh']"
-            ),
-            "type": "BadRequestError", "param": None, "code": 400,
-        }},
-    )
-    with pytest.raises(RuntimeError, match="semantic schema rejection"):
-        gate.run_transport_gate(client, extract_exact_vllm_token_ids)
-
-
-def test_gate_rejects_top_level_literal_error_without_the_allowed_effort_enum() -> None:
-    client = _FakeLoopback(
-        copy.deepcopy(gate.EXPECTED_SERVER_IDENTITY_V1),
-        top_level_rejection_body={"error": {
-            "message": (
-                "1 validation error for ChatCompletionRequest\nreasoning_effort\n"
-                "  unrelated xhigh parsing failure [type=literal_error]"
-            ),
-            "type": "BadRequestError", "param": None, "code": 400,
-        }},
-    )
-    with pytest.raises(RuntimeError, match="semantic schema rejection"):
-        gate.run_transport_gate(client, extract_exact_vllm_token_ids)
+        _run_gate(client)
 
 
 def test_gate_rejects_empty_native_prompt_ids() -> None:
     client = _FakeLoopback(copy.deepcopy(gate.EXPECTED_SERVER_IDENTITY_V1), empty_prompt_ids=True)
     with pytest.raises(RuntimeError, match="nonempty native prompt token ids"):
-        gate.run_transport_gate(client, extract_exact_vllm_token_ids)
+        _run_gate(client)
 
 
 def test_payloads_match_scored_vllm_envelope_and_cover_rgb_vision_control() -> None:
@@ -238,7 +250,7 @@ def test_gate_rejects_vision_response_that_only_depends_on_content_representatio
         representation_sensitive_ignores_images=True,
     )
     with pytest.raises(RuntimeError, match="vision request did not prove multimodal token processing"):
-        gate.run_transport_gate(client, extract_exact_vllm_token_ids)
+        _run_gate(client)
 
 
 def test_omit_payload_is_scored_build_chat_payload_projection_with_trace_opt_in() -> None:
@@ -402,4 +414,12 @@ def test_exact_image_schema_probe_is_cpu_only_and_redacts_validation_text() -> N
     assert "ChatCompletionRequest" in probe_source
     assert "vllm.entrypoints.openai.chat_completion.protocol" in probe_source
     assert "message_sha256" in probe_source
-    assert 'validate.__annotations__["request"] = ChatCompletionRequest' in probe_source
+    assert "validation_exception_handler" in probe_source
+    assert "RequestValidationError" in probe_source
+    assert "schema_authority_sha256" in probe_source
+
+
+def test_modal_transport_gate_derives_and_passes_runtime_schema_authority() -> None:
+    source = (Path(__file__).parent / "modal_vllm_serve_qwen38.py").read_text(encoding="utf-8")
+    assert "def _runtime_top_level_schema_authority_v1()" in source
+    assert "top_level_schema_authority=_runtime_top_level_schema_authority_v1()" in source
