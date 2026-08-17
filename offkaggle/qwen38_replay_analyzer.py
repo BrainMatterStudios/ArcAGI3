@@ -23,12 +23,28 @@ else:
     )
 
 
-ANALYSIS_SCHEMA_VERSION = 1
+ANALYSIS_SCHEMA_VERSION = 2
+ANALYSIS_PROTOCOL = "qwen38_r1_preregistered_signed_diagnostics_v3"
 BOOTSTRAP_RESAMPLES = 10_000
 BOOTSTRAP_SEED = 38_120_260_817
 CONFIDENCE = 0.95
 ARMS = ("A", "B", "C", "D")
 CONTROL_ARM = "A"
+R1_KILL_CRITERIA = (
+    "http_parse_empty_regression",
+    "native_python_tool_call_regression",
+    "truncation",
+)
+R1_EFFICIENCY_CRITERIA = (
+    "median_completion_tokens_or_latency_improvement",
+    "p95_latency_noninferiority",
+)
+R1_EXCLUDED_DIAGNOSTICS = ("phase_appropriate_action_regression",)
+STATIC_ACTION_DIAGNOSTIC_METADATA = {
+    "basis": "static_python_ast_syntax",
+    "evidence_role": "heuristic_diagnostic",
+    "behavioral_ground_truth": False,
+}
 
 
 def _quantile(values: Sequence[float], probability: float) -> float:
@@ -62,6 +78,12 @@ def _rate(values: Sequence[bool]) -> dict[str, object]:
 
 def _unavailable(reason: str) -> dict[str, object]:
     return {"available": False, "reason": reason}
+
+
+def _static_action_diagnostic_rate(
+    values: Sequence[bool],
+) -> dict[str, object]:
+    return {**_rate(values), **STATIC_ACTION_DIAGNOSTIC_METADATA}
 
 
 def _paired_bootstrap(
@@ -248,10 +270,10 @@ def _arm_summary(rows: Sequence[dict[str, object]]) -> dict[str, object]:
         "native_python_ast_valid": _rate([
             bool(row["native_python_ast_valid"]) for row in rows
         ]),
-        "direct_action_syntax_present": _rate([
+        "direct_action_syntax_present": _static_action_diagnostic_rate([
             bool(row["direct_action_syntax_present"]) for row in rows
         ]),
-        "phase_appropriate_action": _rate([
+        "phase_appropriate_action": _static_action_diagnostic_rate([
             bool(row["phase_appropriate_action"]) for row in rows
         ]),
         "text_fields_valid": _rate([
@@ -342,6 +364,19 @@ def _criterion_from_ucb(
     }
 
 
+def _diagnostic_only_criterion_from_ucb(
+    result: dict[str, object], *, threshold: float,
+) -> dict[str, object]:
+    return {
+        "status": "diagnostic_only",
+        "threshold": threshold,
+        "comparison": "paired_95_percent_upper_bound",
+        "observed_upper_bound": float(result["ci95"]["upper"]),
+        **STATIC_ACTION_DIAGNOSTIC_METADATA,
+        "decision_role": "excluded_from_r1_survival_and_promotion",
+    }
+
+
 def _compare_arm(
     arm: str,
     paired: dict[tuple[str, int], dict[str, dict[str, object]]],
@@ -411,7 +446,7 @@ def _compare_arm(
         "native_python_tool_call_regression": _criterion_from_ucb(
             native, threshold=0.03
         ),
-        "phase_appropriate_action_regression": _criterion_from_ucb(
+        "phase_appropriate_action_regression": _diagnostic_only_criterion_from_ucb(
             phase_action, threshold=0.05),
         "truncation": {
             "status": (
@@ -443,13 +478,12 @@ def _compare_arm(
         },
     }
     unavailable: list[str] = []
-    kill = any(item["status"] == "kill" for item in criteria.values())
+    kill = any(
+        criteria[name]["status"] == "kill" for name in R1_KILL_CRITERIA
+    )
     efficiency_failed = any(
         criteria[name]["status"] != "pass"
-        for name in (
-            "median_completion_tokens_or_latency_improvement",
-            "p95_latency_noninferiority",
-        )
+        for name in R1_EFFICIENCY_CRITERIA
     )
     if kill:
         decision = "kill"
@@ -464,7 +498,11 @@ def _compare_arm(
         "paired_units": len(ordered),
         "parse_or_empty_regression_pp": bad,
         "native_python_tool_call_regression_pp": native,
-        "phase_appropriate_action_regression_pp": phase_action,
+        "phase_appropriate_action_regression_pp": {
+            **phase_action,
+            **STATIC_ACTION_DIAGNOSTIC_METADATA,
+            "decision_role": "excluded_from_r1_survival_and_promotion",
+        },
         "completion_token_median_improvement": token_improvement,
         "completion_token_median_improvement_ci95": completion_improvement_ci,
         "latency_median_improvement": latency_improvement,
@@ -527,7 +565,7 @@ def analyze_complete_trace(
     survivors = _non_dominated_survivors(comparisons, summaries)
     return {
         "schema_version": ANALYSIS_SCHEMA_VERSION,
-        "analysis_protocol": "qwen38_r1_preregistered_signed_diagnostics_v2",
+        "analysis_protocol": ANALYSIS_PROTOCOL,
         "validation": {
             "status": "complete_signed_trace_valid",
             "record_count": len(envelopes),
@@ -551,16 +589,41 @@ def analyze_complete_trace(
         },
         "arms": summaries,
         "comparisons": comparisons,
-        "r2_survivors": survivors,
+        "r1_survivors_requiring_r2": survivors,
+        "r1_decision_policy": {
+            "kill_criteria": list(R1_KILL_CRITERIA),
+            "efficiency_criteria": list(R1_EFFICIENCY_CRITERIA),
+            "excluded_diagnostics": list(R1_EXCLUDED_DIAGNOSTICS),
+        },
+        "behavioral_promotion_gate": {
+            "status": "requires_r2_executed_evidence",
+            "required_stage": "R2",
+            "required_evidence": [
+                "executed_game_or_behavioral_replay_outcomes",
+                "attested_executed_action_trace",
+            ],
+            "static_ast_can_satisfy_gate": False,
+            "eligible_arms": survivors,
+        },
         "diagnostic_limitations": {
             "markup_recovery": _unavailable(
                 "signed diagnostics v1 intentionally omit markup recovery; "
                 "it is diagnostic and not a preregistered kill threshold"
             ),
+            "static_phase_action": {
+                "available": True,
+                **STATIC_ACTION_DIAGNOSTIC_METADATA,
+                "decision_role": "excluded_from_r1_survival_and_promotion",
+                "limitation": (
+                    "static AST syntax does not prove that an action executed "
+                    "or was behaviorally appropriate"
+                ),
+            },
         },
         "interpretation_limit": (
-            "off-policy replay may eliminate broken arms but cannot select a "
-            "behavioral winner"
+            "R1 signed diagnostics may eliminate structurally broken arms but "
+            "cannot promote or select a behavioral winner; promotion requires "
+            "R2 executed-game or behavioral-replay evidence"
         ),
     }
 

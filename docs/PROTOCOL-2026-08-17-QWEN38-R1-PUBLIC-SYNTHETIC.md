@@ -1,4 +1,4 @@
-# Qwen3.8 R1 public-synthetic capture protocol v2
+# Qwen3.8 R1 public-synthetic capture and analysis protocol v3
 
 The capture is intentionally a single command. The orchestrator installs its
 local and remote cleanup handlers before starting `modal serve`, creates all
@@ -26,3 +26,27 @@ bundle and trace contain public synthetic requests, exact token IDs, closed
 diagnostics, Ed25519 receipts, and one-way commitments. They never contain the
 run challenge, receipt private key, bearer token, response text, reasoning
 text, tool source, or markup.
+
+## Analysis schema v2 and evidence boundary
+
+R1 is a signed transport, structure, and efficiency screen. The analyzer keeps
+`direct_action_syntax_present` and
+`phase_appropriate_action_regression_pp` visible because they are useful static
+AST heuristics. Every occurrence is labeled `heuristic_diagnostic`, identifies
+`static_python_ast_syntax` as its basis, and sets
+`behavioral_ground_truth: false`. The
+`phase_appropriate_action_regression` criterion always has status
+`diagnostic_only`; it cannot kill, pass, select, or promote an arm.
+
+Only these criteria participate in the R1 decision:
+
+- kill: HTTP/parse/empty regression, native-Python-tool-call regression, or
+  truncation;
+- efficiency: median completion-token or latency improvement, plus P95 latency
+  noninferiority.
+
+The report therefore names eligible arms `r1_survivors_requiring_r2`, not R2
+survivors or behavioral winners. Behavioral promotion requires R2
+executed-game or behavioral-replay outcomes with an attested executed-action
+trace. Static AST evidence cannot satisfy that gate, even when its heuristic
+agrees with the prompt phase.

@@ -96,6 +96,12 @@ request drift.
 
 ### R1: cheap GPU request replay
 
+**Protocol v3 amendment (2026-08-17, before R1 execution):** static AST
+inspection cannot establish whether Python code executed or whether an action
+was behaviorally appropriate. The original five-point phase-action threshold
+is retained for diagnostic comparison, but removed from every decision path;
+R2 executed evidence is now mandatory for behavioral promotion.
+
 Replay at least 120 paired responses from a frozen, disjoint set of real
 first-turn and continuation prompts to one Qwen3.8 endpoint. Stratify by game,
 first/continuation turn, prompt-length quartile, and inspect-versus-act phase;
@@ -110,16 +116,20 @@ orthogonal four-cell design at temperature 0.6:
 Test 4,096 and `low` only if D survives. Measure exact prompt/generated token
 IDs, reasoning/content characters, finish reason, latency, valid native
 Python-tool-call rate, empty/final-only responses, markup recovery, and
-phase-appropriate action presence. Preserved control histories make this an
-off-policy transport/truncation assay; it may eliminate broken arms but cannot
-select a behavioral winner.
+the static-AST phase-action heuristic. Preserved control histories make this
+an off-policy transport/truncation assay; it may eliminate broken arms but
+cannot select a behavioral winner. `direct_action_syntax_present` and
+`phase_appropriate_action_regression_pp` remain transparent diagnostics, but
+static syntax is not executed behavior or ground truth.
 
 Kill an arm if a paired 95% upper confidence bound shows HTTP/parse/empty
 regression above 2 percentage points, native Python-call regression above 3
-points, phase-appropriate action-call regression above 5 points, or truncation
-above 2%. Also require at least a 20% improvement in median completion tokens
-or latency with P95 latency no worse than +5%. Carry every non-dominated
-survivor into R2.
+points, or truncation above 2%. Report phase-appropriate-action regression
+against its original 5-point reference threshold with status
+`diagnostic_only`; exclude it from every R1 kill, survival, selection, and
+promotion decision. Also require at least a 20% improvement in median
+completion tokens or latency with P95 latency no worse than +5%. Carry every
+non-dominated R1 survivor into R2; R1 never promotes an arm behaviorally.
 
 ### R2: isolated behavioral A/B
 
@@ -129,7 +139,9 @@ panel, and at least two new seeds. Exact paired score is the sole primary
 metric; completed levels, action cycles, generated tokens per real action,
 no-ops, malformed calls, and deadline coverage are diagnostics. Do not combine
 temperature, MTP, KV dtype, context expansion, or Stage1 in this attribution
-run.
+run. A behavioral promotion verdict requires these executed-game or
+behavioral-replay outcomes plus an attested executed-action trace; static AST
+diagnostics cannot substitute for R2 evidence.
 
 Advance only if both seed-level score deltas are positive, pooled improvement
 exceeds `max(10% of control, 0.2712)`, leave-one-game-out deltas remain

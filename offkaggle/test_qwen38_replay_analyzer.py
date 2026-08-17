@@ -153,6 +153,10 @@ def test_analyzer_validates_and_aggregates_exact_paired_safe_fields(
         expected_final_commitment_sha256=final_sha256,
     )
 
+    assert report["schema_version"] == 2
+    assert report["analysis_protocol"] == (
+        "qwen38_r1_preregistered_signed_diagnostics_v3"
+    )
     assert report["validation"] == {
         "status": "complete_signed_trace_valid",
         "record_count": 120,
@@ -195,8 +199,19 @@ def test_analyzer_validates_and_aggregates_exact_paired_safe_fields(
         "available": True,
         "count": 30,
         "rate": 1.0,
+        "basis": "static_python_ast_syntax",
+        "evidence_role": "heuristic_diagnostic",
+        "behavioral_ground_truth": False,
     }
     assert report["arms"]["B"]["phase_appropriate_action"]["count"] == 28
+    assert report["arms"]["A"]["direct_action_syntax_present"] == {
+        "available": True,
+        "count": 15,
+        "rate": 0.5,
+        "basis": "static_python_ast_syntax",
+        "evidence_role": "heuristic_diagnostic",
+        "behavioral_ground_truth": False,
+    }
     assert report["arms"]["A"]["reasoning_characters"] == {
         "available": True,
         "total": 330,
@@ -248,7 +263,24 @@ def test_bootstrap_is_deterministic_paired_and_decisions_fail_closed(
     assert b["phase_appropriate_action_regression_pp"]["estimate"] == pytest.approx(
         2 / 30
     )
-    assert b["criteria"]["phase_appropriate_action_regression"]["status"] == "kill"
+    assert b["phase_appropriate_action_regression_pp"]["evidence_role"] == (
+        "heuristic_diagnostic"
+    )
+    assert b["phase_appropriate_action_regression_pp"][
+        "behavioral_ground_truth"
+    ] is False
+    assert b["criteria"]["phase_appropriate_action_regression"] == {
+        "status": "diagnostic_only",
+        "threshold": 0.05,
+        "comparison": "paired_95_percent_upper_bound",
+        "observed_upper_bound": pytest.approx(
+            b["phase_appropriate_action_regression_pp"]["ci95"]["upper"]
+        ),
+        "basis": "static_python_ast_syntax",
+        "evidence_role": "heuristic_diagnostic",
+        "decision_role": "excluded_from_r1_survival_and_promotion",
+        "behavioral_ground_truth": False,
+    }
     assert b["decision"] == "kill"
 
     c = first["comparisons"]["C_vs_A"]
@@ -280,8 +312,72 @@ def test_bootstrap_is_deterministic_paired_and_decisions_fail_closed(
         "upper": pytest.approx(-0.30),
     }
     assert d["decision"] == "eligible_for_r2"
-    assert first["r2_survivors"] == ["C", "D"]
+    assert first["r1_survivors_requiring_r2"] == ["C", "D"]
+    assert "r2_survivors" not in first
+    assert first["r1_decision_policy"] == {
+        "kill_criteria": [
+            "http_parse_empty_regression",
+            "native_python_tool_call_regression",
+            "truncation",
+        ],
+        "efficiency_criteria": [
+            "median_completion_tokens_or_latency_improvement",
+            "p95_latency_noninferiority",
+        ],
+        "excluded_diagnostics": ["phase_appropriate_action_regression"],
+    }
+    assert first["behavioral_promotion_gate"] == {
+        "status": "requires_r2_executed_evidence",
+        "required_stage": "R2",
+        "required_evidence": [
+            "executed_game_or_behavioral_replay_outcomes",
+            "attested_executed_action_trace",
+        ],
+        "static_ast_can_satisfy_gate": False,
+        "eligible_arms": ["C", "D"],
+    }
     assert first["diagnostic_limitations"]["markup_recovery"]["available"] is False
+
+
+def test_static_phase_action_regression_cannot_change_r1_survival() -> None:
+    def row(*, phase_action: bool, completion_tokens: int) -> dict[str, object]:
+        return {
+            "bad_response": False,
+            "parse_error": False,
+            "empty_response": False,
+            "envelope_success_tool_call": True,
+            "native_python_tool_call": True,
+            "native_python_call_count": 1,
+            "native_python_ast_valid": True,
+            "direct_action_syntax_present": phase_action,
+            "phase_appropriate_action": phase_action,
+            "text_fields_valid": True,
+            "reasoning_characters": 1,
+            "content_characters": 0,
+            "truncated": False,
+            "completion_tokens": completion_tokens,
+            "latency_seconds": 10.0,
+        }
+
+    paired = {
+        (f"p-{index:02d}", index): {
+            "A": row(phase_action=True, completion_tokens=100),
+            "C": row(phase_action=False, completion_tokens=70),
+        }
+        for index in range(30)
+    }
+    summaries = {
+        arm: analyzer._arm_summary([block[arm] for block in paired.values()])
+        for arm in ("A", "C")
+    }
+
+    comparison = analyzer._compare_arm("C", paired, summaries)
+
+    assert comparison["phase_appropriate_action_regression_pp"]["estimate"] == 1.0
+    assert comparison["criteria"]["phase_appropriate_action_regression"][
+        "status"
+    ] == "diagnostic_only"
+    assert comparison["decision"] == "eligible_for_r2"
 
 
 @pytest.mark.parametrize(
