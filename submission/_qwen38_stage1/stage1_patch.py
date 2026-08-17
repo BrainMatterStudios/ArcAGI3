@@ -757,9 +757,35 @@ def _model_action(name: object) -> str:
     }.get(normalized, normalized)
 
 
-def _grid(session: Any) -> object:
+def _canonical_grid(value: object) -> list[list[int]]:
+    """Validate and copy the two exact host grid representations we support."""
+
+    if type(value) not in {list, tuple} or not 1 <= len(value) <= 256:
+        raise ValueError("grid must be a nonempty bounded exact list or tuple")
+    row_type = type(value)
+    columns: int | None = None
+    result: list[list[int]] = []
+    for row in value:
+        if type(row) is not row_type or not row or len(row) > 256:
+            raise ValueError("grid rows must be nonempty bounded exact lists or tuples")
+        if columns is None:
+            columns = len(row)
+        elif len(row) != columns:
+            raise ValueError("grid rows must be rectangular")
+        copied: list[int] = []
+        for cell in row:
+            if type(cell) is not int or not 0 <= cell <= 15:
+                raise ValueError("grid cells must be exact uint4 integers")
+            copied.append(cell)
+        result.append(copied)
+    if columns is None or len(result) * columns > 65_536:
+        raise ValueError("grid cell count is out of range")
+    return result
+
+
+def _grid(session: Any) -> list[list[int]]:
     frame = session.current_frame()
-    return copy.deepcopy(getattr(frame, "grid"))
+    return _canonical_grid(getattr(frame, "grid"))
 
 
 def _initial_metadata(session: Any, solver_module: Any) -> dict[str, Any]:

@@ -1199,6 +1199,96 @@ def test_pinned_child_sandbox_exposes_recursively_readonly_agent_state(monkeypat
     assert readable["result"] == {"revision": 3, "item": "rule-1"}
 
 
+def test_real_pinned_frame_tuple_is_canonicalized_at_every_evidence_boundary(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source_root = (
+        Path(__file__).parents[2]
+        / "scratchpad"
+        / "taaf_scored_ref"
+        / "src"
+        / "ARC3-Inference"
+    )
+    monkeypatch.syspath_prepend(str(source_root))
+    Frame = importlib.import_module("inference.agent.runtime_state").Frame
+    module = _module()
+    holder = _transaction_modules()
+
+    class Session:
+        def __init__(self, state_path: Path) -> None:
+            self.state_path = state_path
+            self.grid = ((0, 1), (2, 3))
+
+        def current_frame(self):
+            return Frame(grid=self.grid, step=0, level=1)
+
+        def play(self):
+            action = SimpleNamespace(id=SimpleNamespace(name="ACTION1"), data={})
+            self._execute_action(action, batch_index=1, batch_size=1)
+
+        def _execute_action(self, action, **kwargs):
+            self.grid = ((0, 1), (2, 4))
+            return {
+                "executed": True,
+                "action_name": "ACTION1",
+                "action_data": {},
+                "level": 1,
+                "score": 0,
+                "reward": 0.0,
+                "valid_actions": ["UP"],
+                "done": False,
+                "game_over": False,
+                "level_completed": False,
+                "run_complete": False,
+                "batch_index": 1,
+                "batch_size": 1,
+            }
+
+        def _execute_auto_reset(self):
+            return None
+
+        def step_env(self, arguments):
+            return {}
+
+    holder["solver"]._HarnessGameSession = Session
+    module.install(
+        enabled=True,
+        tool_agent_module=holder["tool_agent"],
+        solver_module=holder["solver"],
+        sandbox_module=holder["sandbox"],
+        artifact_root=tmp_path / "artifacts",
+    )
+    session = Session(tmp_path / "pinned-frame.json")
+
+    session.play()
+
+    manifest = json.loads((session._stage1_artifact_dir / "manifest.json").read_text())
+    assert manifest["status"] == "sealed"
+    with sqlite3.connect(
+        session._stage1_artifact_dir / "evidence" / "evidence.sqlite3"
+    ) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM transitions").fetchone()[0] == 1
+    with pytest.raises(ValueError):
+        module._canonical_grid(([0, 1], [2, 3]))
+    with pytest.raises(ValueError):
+        module._canonical_grid([(0, 1), (2, 3)])
+
+
+@pytest.mark.parametrize(
+    "grid",
+    [
+        ((0, 1), (2,)),
+        ((0, True), (2, 3)),
+        ((0, 16), (2, 3)),
+        ((0, 1.0), (2, 3)),
+        (),
+    ],
+)
+def test_grid_canonicalizer_rejects_nonexact_or_ragged_pinned_frames(grid) -> None:
+    with pytest.raises(ValueError):
+        _module()._canonical_grid(grid)
+
+
 def test_reasoning_content_duplicate_update_markup_poisons_recovered_dispatch(
     tmp_path: Path,
 ) -> None:
