@@ -317,6 +317,11 @@ class TypedStateLedger:
             raise AttributeError("session identity is immutable")
         object.__setattr__(self, name, value)
 
+    def __delattr__(self, name: str) -> None:
+        if name == "_session_id":
+            raise AttributeError("session identity is immutable")
+        object.__delattr__(self, name)
+
     def __init__(self, session_id: str):
         self._session_id = _require_string(session_id, "session_id", maximum=128)
         self._revision = 0

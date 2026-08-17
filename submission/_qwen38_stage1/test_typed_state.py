@@ -716,6 +716,8 @@ def test_session_identity_is_private_read_only() -> None:
         ledger.session_id = "session-b"  # type: ignore[misc]
     with pytest.raises(AttributeError):
         ledger._session_id = "session-b"  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        del ledger._session_id
 
     assert ledger.session_id == "session-a"
 
