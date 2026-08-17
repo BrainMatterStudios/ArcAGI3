@@ -1,37 +1,41 @@
-"""Fail-closed Stage 1 usefulness and raw-reliability projection.
+"""Fail-closed Stage 1 adoption and per-attempt reliability evaluation.
 
-The inputs to this module are host-authored audit events, not model output.
-Exact schemas intentionally bind the state revision, semantic fingerprint,
-indexed-evidence receipt, planned action prefix, and actions that really ran.
-An unvalidated or internally inconsistent event tree produces an invalid empty
-report; it never produces partial usefulness credit.
+Raw model attempts, finalized decision turns, evidence ownership, and issued
+query receipts are separate host-authored authorities.  No model-supplied
+relevance or timing assertion participates in usefulness credit.
 """
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
+import hashlib
+import json
 import math
 import re
 from types import MappingProxyType
 from typing import Final, Mapping
+import unicodedata
+
+from submission._qwen38_stage1.typed_state import StateItem, TypedStateLedger
 
 
 SCHEMA_VERSION: Final = 1
+RECEIPT_AUTHORITY: Final = "stage1_evidence_store"
+RECEIPT_AUTHORITY_VERSION: Final = 1
 ONE_SIDED_Z: Final = 1.6448536269514722
 MAX_EVENTS: Final = 100_000
-MAX_OPERATIONS: Final = 6
-MAX_USED_ITEMS: Final = 6
-MAX_RECEIPTS: Final = 12
-MAX_ACTIONS: Final = 32
-MAX_EVIDENCE: Final = 8
-MAX_RETRIES: Final = 100
-MAX_TREE_DEPTH: Final = 8
+MAX_RECEIPTS: Final = 200_000
+MAX_TREE_DEPTH: Final = 9
 MAX_TREE_NODES: Final = 1_000_000
+MAX_ACTIONS: Final = 32
+MAX_RECEIPTS_PER_TURN: Final = 12
+MAX_STRING: Final = 512
 
-CALL_STATUSES: Final = frozenset(
+ATTEMPT_STATUSES: Final = frozenset(
     {
-        "valid",
-        "missing",
+        "valid_tool_call",
+        "missing_tool_call",
         "malformed_args",
         "invalid_python",
         "unknown_tool",
@@ -39,57 +43,106 @@ CALL_STATUSES: Final = frozenset(
         "request_error",
     }
 )
-CALL_SOURCES: Final = frozenset({"native", "markup", "none"})
 MALFORMED_STATUSES: Final = frozenset(
     {"malformed_args", "invalid_python", "unknown_tool", "schema_rejected"}
 )
 ACTION_IDS: Final = frozenset(
     {"UP", "DOWN", "LEFT", "RIGHT", "SPACE", "MOUSE", "RESET"}
 )
-_ID_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+ITEM_KINDS: Final = frozenset(
+    {
+        "confirmed_rule",
+        "hypothesis",
+        "goal",
+        "subgoal",
+        "recent_effect",
+        "contradiction",
+        "failed_plan",
+        "level_geometry",
+    }
+)
+_ID_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_DIGEST_RE: Final = re.compile(r"^[0-9a-f]{64}$")
 
+_ATTEMPT_KEYS: Final = frozenset(
+    {
+        "schema_version",
+        "event_type",
+        "session_id",
+        "game_id",
+        "turn_id",
+        "attempt_index",
+        "attempt_kind",
+        "request_sequence",
+        "response_sequence",
+        "raw_response_present",
+        "status",
+        "call_source",
+    }
+)
 _TURN_KEYS: Final = frozenset(
     {
         "schema_version",
         "event_type",
         "session_id",
         "game_id",
-        "turn_index",
+        "turn_id",
         "terminal",
-        "raw_response_present",
-        "request_error",
-        "context_retries",
-        "call_status",
-        "call_source",
-        "submitted_update",
-        "query_receipts",
+        "accepted_attempt_index",
+        "observed_through_transition",
+        "accepted_update",
+        "receipt_ids",
         "executed_actions",
+        "finalization_sequence",
+        "first_action_sequence",
+        "lifecycle_events",
     }
 )
-_UPDATE_KEYS: Final = frozenset(
+_RECEIPT_KEYS: Final = frozenset(
     {
-        "accepted",
+        "schema_version",
+        "authority",
+        "authority_version",
+        "receipt_id",
+        "session_id",
+        "game_id",
+        "turn_id",
+        "attempt_index",
+        "snapshot_revision",
+        "evidence_revision",
+        "query_kind",
+        "canonical_args_digest",
+        "result_digest",
+        "decision_binding_digest",
+        "issued_sequence",
+        "item_id",
+        "item_identity",
+        "evidence_indices",
+    }
+)
+_REGISTRY_KEYS: Final = frozenset(
+    {"schema_version", "authority", "authority_version", "receipts", "registry_digest"}
+)
+_IDENTITY_KEYS: Final = frozenset(
+    {"item_kind", "scope", "statement", "subject_role", "relation", "condition"}
+)
+_OWNER_KEYS: Final = frozenset({"session_id", "game_id"})
+_ROOT_UPDATE_KEYS: Final = frozenset(
+    {
+        "schema_version",
         "base_revision",
-        "new_revision",
+        "observed_through_transition",
         "operations",
         "used_item_ids",
         "planned_action_prefix",
+        "predicted_effect",
     }
 )
-_OPERATION_KEYS: Final = frozenset(
-    {"operation_id", "operation", "item_id", "semantic_key", "evidence_indices"}
+_ITEM_REQUIRED: Final = frozenset(
+    {"item_id", "item_kind", "scope", "statement", "evidence_indices"}
 )
-_RETRACT_KEYS: Final = _OPERATION_KEYS | {"replacement_item_id"}
-_RECEIPT_KEYS: Final = frozenset(
-    {
-        "query_id",
-        "item_id",
-        "revision",
-        "evidence_indices",
-        "relevant",
-        "issued_before_action",
-    }
-)
+_ITEM_OPTIONAL: Final = frozenset({"subject_role", "relation", "condition"})
+_CLEAR_KEYS: Final = frozenset({"event", "reason", "base_revision", "new_revision"})
 
 
 class _InvalidEvidence(ValueError):
@@ -107,6 +160,9 @@ class MissingResponseComparison:
     difference: float
     one_sided_upper: float
     noninferior: bool
+    sensitivity_candidate_missing: int
+    sensitivity_candidate_total: int
+    sensitivity_one_sided_upper: float
     plus_one_per_100_sensitivity: bool
 
 
@@ -114,13 +170,14 @@ class MissingResponseComparison:
 class AdoptionReport:
     valid: bool
     validation_errors: tuple[str, ...]
+    attempt_count: int
+    finalized_turn_count: int
     eligible_turns: int
     useful_turns: int
     overall_rate: float
     per_game_rates: Mapping[str, float]
     direct_useful_turn_ids: tuple[str, ...]
     retrospective_useful_turn_ids: tuple[str, ...]
-    logical_rejections: int
     counters: Mapping[str, int]
     control_counters: Mapping[str, int]
     malformed_calls: int
@@ -131,81 +188,131 @@ class AdoptionReport:
 
 
 @dataclass(frozen=True, slots=True)
-class _Operation:
-    operation_id: str
-    operation: str
+class _Attempt:
+    session_id: str
+    game_id: str
+    turn_id: int
+    attempt_index: int
+    attempt_kind: str
+    request_sequence: int
+    response_sequence: int | None
+    raw_response_present: bool
+    status: str
+    call_source: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Identity:
+    item_kind: str
+    scope: str
+    statement: str
+    subject_role: str | None
+    relation: str | None
+    condition: str | None
+
+    def json_value(self) -> dict[str, object]:
+        return {
+            "item_kind": self.item_kind,
+            "scope": self.scope,
+            "statement": self.statement,
+            "subject_role": self.subject_role,
+            "relation": self.relation,
+            "condition": self.condition,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedItem:
     item_id: str
-    semantic_key: str
+    identity: _Identity
     evidence_indices: tuple[int, ...]
-    replacement_item_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Operation:
+    verb: str
+    item_id: str
+    item: _ParsedItem | None
+    supersedes: tuple[str, ...]
+    supersedes_current: bool
 
 
 @dataclass(frozen=True, slots=True)
 class _Update:
+    raw: dict[str, object]
     base_revision: int
-    new_revision: int
+    observed: int
     operations: tuple[_Operation, ...]
     used_item_ids: tuple[str, ...]
-    planned_action_prefix: tuple[tuple[object, ...], ...]
+    planned_actions: tuple[tuple[object, ...], ...]
+    planned_actions_json: tuple[dict[str, object], ...]
+    predicted_effect: str
 
 
 @dataclass(frozen=True, slots=True)
-class _Receipt:
-    query_id: str
-    item_id: str
-    revision: int
-    evidence_indices: tuple[int, ...]
-    relevant: bool
-    issued_before_action: bool
+class _Lifecycle:
+    reason: str
+    base_revision: int
+    new_revision: int
 
 
 @dataclass(frozen=True, slots=True)
 class _Turn:
     session_id: str
     game_id: str
-    turn_index: int
+    turn_id: int
     terminal: bool
-    raw_response_present: bool
-    request_error: bool
-    context_retries: int
-    call_status: str
-    call_source: str
+    accepted_attempt_index: int | None
+    observed: int
     update: _Update | None
-    receipts: tuple[_Receipt, ...]
+    receipt_ids: tuple[str, ...]
     actions: tuple[tuple[object, ...], ...]
+    finalization_sequence: int
+    first_action_sequence: int | None
+    lifecycle: tuple[_Lifecycle, ...]
 
     @property
-    def turn_id(self) -> str:
-        return f"{self.session_id}:{self.turn_index}"
+    def key(self) -> tuple[str, int]:
+        return (self.session_id, self.turn_id)
+
+    @property
+    def display_id(self) -> str:
+        return f"{self.session_id}:{self.turn_id}"
 
     @property
     def eligible(self) -> bool:
         return not self.terminal and bool(self.actions)
 
 
-@dataclass(slots=True)
-class _Item:
+@dataclass(frozen=True, slots=True)
+class _Receipt:
+    receipt_id: str
+    session_id: str
+    game_id: str
+    turn_id: int
+    attempt_index: int
+    snapshot_revision: int
+    evidence_revision: int
+    query_kind: str
+    canonical_args_digest: str
+    result_digest: str
+    decision_binding_digest: str
+    issued_sequence: int
     item_id: str
-    semantic_key: str
+    item_identity: _Identity
     evidence_indices: tuple[int, ...]
-    revision: int
-    created_turn: int
-    contributors: set[str] = field(default_factory=set)
-    tainted_duplicate: bool = False
 
 
 @dataclass(slots=True)
-class _Session:
-    revision: int = 0
-    items: dict[str, _Item] = field(default_factory=dict)
-    seen_semantics: dict[str, str] = field(default_factory=dict)
-    operation_ids: set[str] = field(default_factory=set)
+class _Projection:
+    ledger: TypedStateLedger
+    lineage: dict[str, set[str]] = field(default_factory=dict)
 
 
-def _empty_counts() -> dict[str, int]:
+def _counts_template() -> dict[str, int]:
     return {
         "raw_responses": 0,
-        "missing_calls": 0,
+        "missing_tool_calls": 0,
         "malformed_args": 0,
         "invalid_python": 0,
         "unknown_tools": 0,
@@ -218,23 +325,26 @@ def _empty_counts() -> dict[str, int]:
 
 
 def _empty_comparison() -> MissingResponseComparison:
-    return MissingResponseComparison(0, 0, 0, 0, 0.0, 0.0, 0.0, math.inf, False, False)
+    return MissingResponseComparison(
+        0, 0, 0, 0, 0.0, 0.0, 0.0, math.inf, False, 0, 0, math.inf, False
+    )
 
 
-def _invalid_report(errors: tuple[str, ...]) -> AdoptionReport:
-    empty_counts = MappingProxyType(_empty_counts())
+def _invalid(error: object) -> AdoptionReport:
+    message = str(error) if isinstance(error, (_InvalidEvidence, str)) else type(error).__name__
     return AdoptionReport(
         valid=False,
-        validation_errors=errors or ("invalid event evidence",),
+        validation_errors=(message or "invalid evidence",),
+        attempt_count=0,
+        finalized_turn_count=0,
         eligible_turns=0,
         useful_turns=0,
         overall_rate=0.0,
         per_game_rates=MappingProxyType({}),
         direct_useful_turn_ids=(),
         retrospective_useful_turn_ids=(),
-        logical_rejections=0,
-        counters=empty_counts,
-        control_counters=MappingProxyType(_empty_counts()),
+        counters=MappingProxyType(_counts_template()),
+        control_counters=MappingProxyType(_counts_template()),
         malformed_calls=0,
         control_malformed_calls=0,
         missing_response_comparison=_empty_comparison(),
@@ -244,81 +354,85 @@ def _invalid_report(errors: tuple[str, ...]) -> AdoptionReport:
 
 
 def _bounded_tree(value: object) -> None:
-    """Reject cycles, exotic containers/scalars, huge trees and nonfinite floats."""
-
-    stack: list[tuple[object, int]] = [(value, 0)]
+    stack: list[tuple[object, int, bool]] = [(value, 0, False)]
     active: set[int] = set()
-    exits: list[tuple[int, int]] = []
     nodes = 0
-    while stack or exits:
-        if exits and (not stack or exits[-1][1] >= len(stack)):
-            active.discard(exits.pop()[0])
+    while stack:
+        node, depth, exiting = stack.pop()
+        if exiting:
+            active.discard(id(node))
             continue
-        node, depth = stack.pop()
         nodes += 1
         if nodes > MAX_TREE_NODES or depth > MAX_TREE_DEPTH:
-            raise _InvalidEvidence("event tree exceeds size or depth bound")
-        node_type = type(node)
-        if node_type in (str, int, bool, type(None)):
-            if node_type is str and len(node) > 512:
-                raise _InvalidEvidence("event string exceeds length bound")
+            raise _InvalidEvidence("evidence tree exceeds its frozen bound")
+        kind = type(node)
+        if kind in (type(None), bool, int):
             continue
-        if node_type is float:
+        if kind is float:
             if not math.isfinite(node):
-                raise _InvalidEvidence("non-finite event number")
+                raise _InvalidEvidence("non-finite evidence number")
             continue
-        if node_type not in (list, dict):
-            raise _InvalidEvidence("event tree contains a non-JSON value")
-        identity = id(node)
-        if identity in active:
-            raise _InvalidEvidence("cyclic event tree")
-        active.add(identity)
+        if kind is str:
+            if len(node) > MAX_STRING:
+                raise _InvalidEvidence("evidence string exceeds its frozen bound")
+            continue
+        if kind not in (list, dict):
+            raise _InvalidEvidence("non-JSON evidence value")
+        if id(node) in active:
+            raise _InvalidEvidence("cyclic evidence tree")
+        active.add(id(node))
+        stack.append((node, depth, True))
         children: list[object]
-        if node_type is list:
+        if kind is list:
             children = list(node)
         else:
             children = []
             for key, child in node.items():
                 if type(key) is not str:
-                    raise _InvalidEvidence("event object key is not an exact string")
+                    raise _InvalidEvidence("non-string evidence object key")
                 children.append(child)
-        marker = len(stack)
-        exits.append((identity, marker))
-        stack.extend((child, depth + 1) for child in children)
+        stack.extend((child, depth + 1, False) for child in children)
 
 
-def _exact_int(value: object, path: str, minimum: int = 0) -> int:
-    if type(value) is not int or value < minimum:
-        raise _InvalidEvidence(f"{path} must be an exact integer >= {minimum}")
+def _keys(value: object, expected: frozenset[str], path: str) -> dict[str, object]:
+    if type(value) is not dict or frozenset(value) != expected:
+        raise _InvalidEvidence(f"{path} does not match its exact schema")
     return value
 
 
-def _exact_bool(value: object, path: str) -> bool:
+def _integer(value: object, path: str) -> int:
+    if type(value) is not int or value < 0:
+        raise _InvalidEvidence(f"{path} must be an exact nonnegative integer")
+    return value
+
+
+def _boolean(value: object, path: str) -> bool:
     if type(value) is not bool:
         raise _InvalidEvidence(f"{path} must be an exact boolean")
     return value
 
 
-def _string(value: object, path: str, maximum: int = 128) -> str:
-    if type(value) is not str or not value or len(value) > maximum:
-        raise _InvalidEvidence(f"{path} must be a nonempty bounded exact string")
+def _text(value: object, path: str, *, empty: bool = False) -> str:
+    if type(value) is not str or len(value) > MAX_STRING or (not empty and not value):
+        raise _InvalidEvidence(f"{path} must be a bounded exact string")
     return value
 
 
 def _identifier(value: object, path: str) -> str:
-    result = _string(value, path, 64)
+    result = _text(value, path)
     if _ID_RE.fullmatch(result) is None:
-        raise _InvalidEvidence(f"{path} has invalid identifier characters")
+        raise _InvalidEvidence(f"{path} is not a canonical identifier")
     return result
 
 
-def _exact_keys(value: object, keys: frozenset[str], path: str) -> dict[str, object]:
-    if type(value) is not dict or frozenset(value) != keys:
-        raise _InvalidEvidence(f"{path} must have the exact frozen schema")
-    return value
+def _digest_text(value: object, path: str) -> str:
+    result = _text(value, path)
+    if _DIGEST_RE.fullmatch(result) is None:
+        raise _InvalidEvidence(f"{path} is not a lowercase SHA-256 digest")
+    return result
 
 
-def _string_list(value: object, path: str, maximum: int) -> tuple[str, ...]:
+def _id_list(value: object, path: str, maximum: int) -> tuple[str, ...]:
     if type(value) is not list or len(value) > maximum:
         raise _InvalidEvidence(f"{path} must be a bounded exact list")
     result = tuple(_identifier(item, f"{path}[]") for item in value)
@@ -327,429 +441,706 @@ def _string_list(value: object, path: str, maximum: int) -> tuple[str, ...]:
     return result
 
 
-def _evidence(value: object, path: str) -> tuple[int, ...]:
-    if type(value) is not list or len(value) > MAX_EVIDENCE:
+def _indices(value: object, path: str) -> tuple[int, ...]:
+    if type(value) is not list or len(value) > 8:
         raise _InvalidEvidence(f"{path} must be a bounded exact list")
-    result = tuple(_exact_int(item, f"{path}[]") for item in value)
+    result = tuple(_integer(item, f"{path}[]") for item in value)
     if tuple(sorted(set(result))) != result:
         raise _InvalidEvidence(f"{path} must be sorted and unique")
     return result
 
 
-def _action(value: object, path: str) -> tuple[object, ...]:
-    if type(value) is not dict or "action" not in value:
-        raise _InvalidEvidence(f"{path} is not an exact normalized action")
+def _canonical_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def _identity_from_values(values: Mapping[str, object], path: str) -> _Identity:
+    kind = _text(values["item_kind"], f"{path}.item_kind")
+    scope = _text(values["scope"], f"{path}.scope")
+    if kind not in ITEM_KINDS or scope not in {"game", "level"}:
+        raise _InvalidEvidence(f"{path} has unknown item kind or scope")
+    controlled: dict[str, str | None] = {}
+    for key in ("subject_role", "relation", "condition"):
+        value = values[key]
+        controlled[key] = None if value is None else _text(value, f"{path}.{key}")
+    return _Identity(
+        item_kind=kind,
+        scope=scope,
+        statement=_canonical_text(_text(values["statement"], f"{path}.statement")) or "",
+        subject_role=_canonical_text(controlled["subject_role"]),
+        relation=_canonical_text(controlled["relation"]),
+        condition=_canonical_text(controlled["condition"]),
+    )
+
+
+def _parse_item(value: object, path: str) -> _ParsedItem:
+    if type(value) is not dict:
+        raise _InvalidEvidence(f"{path} must be an exact object")
+    keys = frozenset(value)
+    if not _ITEM_REQUIRED <= keys or not keys <= _ITEM_REQUIRED | _ITEM_OPTIONAL:
+        raise _InvalidEvidence(f"{path} has missing or unknown item keys")
+    normalized = dict(value)
+    for key in _ITEM_OPTIONAL:
+        normalized.setdefault(key, None)
+    return _ParsedItem(
+        item_id=_identifier(value["item_id"], f"{path}.item_id"),
+        identity=_identity_from_values(normalized, path),
+        evidence_indices=_indices(value["evidence_indices"], f"{path}.evidence_indices"),
+    )
+
+
+def _parse_action(value: object, path: str) -> tuple[object, ...]:
+    if type(value) is not dict or type(value.get("action")) is not str:
+        raise _InvalidEvidence(f"{path} is not a normalized action")
     name = value["action"]
-    if type(name) is not str or name not in ACTION_IDS:
-        raise _InvalidEvidence(f"{path}.action is unknown")
+    if name not in ACTION_IDS:
+        raise _InvalidEvidence(f"{path} has an unknown action")
     if name == "MOUSE":
         if frozenset(value) != {"action", "row", "col"}:
-            raise _InvalidEvidence(f"{path} has invalid MOUSE fields")
-        row = _exact_int(value["row"], f"{path}.row")
-        col = _exact_int(value["col"], f"{path}.col")
+            raise _InvalidEvidence(f"{path} has invalid MOUSE keys")
+        row = _integer(value["row"], f"{path}.row")
+        col = _integer(value["col"], f"{path}.col")
         if row > 63 or col > 63:
             raise _InvalidEvidence(f"{path} has out-of-range MOUSE coordinates")
         return (name, row, col)
     if frozenset(value) != {"action"}:
-        raise _InvalidEvidence(f"{path} has unexpected action fields")
+        raise _InvalidEvidence(f"{path} has unknown action keys")
     return (name,)
 
 
-def _actions(value: object, path: str) -> tuple[tuple[object, ...], ...]:
-    if type(value) is not list or len(value) > MAX_ACTIONS:
+def _actions(value: object, path: str, maximum: int = MAX_ACTIONS) -> tuple[tuple[object, ...], ...]:
+    if type(value) is not list or len(value) > maximum:
         raise _InvalidEvidence(f"{path} must be a bounded exact list")
-    return tuple(_action(item, f"{path}[{position}]") for position, item in enumerate(value))
+    return tuple(_parse_action(item, f"{path}[{index}]") for index, item in enumerate(value))
 
 
 def _parse_operation(value: object, path: str) -> _Operation:
-    if type(value) is not dict:
-        raise _InvalidEvidence(f"{path} must be an exact object")
-    operation = value.get("operation")
-    expected = _RETRACT_KEYS if operation == "retract" else _OPERATION_KEYS
-    data = _exact_keys(value, expected, path)
-    if operation not in {"add", "amend", "retract"}:
+    if type(value) is not dict or type(value.get("operation")) is not str:
+        raise _InvalidEvidence(f"{path} is not an operation")
+    verb = value["operation"]
+    if verb == "retract":
+        data = _keys(value, frozenset({"operation", "item_id"}), path)
+        return _Operation("retract", _identifier(data["item_id"], f"{path}.item_id"), None, (), False)
+    if verb not in {"add", "amend"}:
         raise _InvalidEvidence(f"{path}.operation is unknown")
-    semantic_key = _string(data["semantic_key"], f"{path}.semantic_key", 256)
-    replacement: str | None = None
-    if operation == "retract":
-        raw_replacement = data["replacement_item_id"]
-        if raw_replacement is not None:
-            replacement = _identifier(raw_replacement, f"{path}.replacement_item_id")
-    return _Operation(
-        operation_id=_identifier(data["operation_id"], f"{path}.operation_id"),
-        operation=operation,
-        item_id=_identifier(data["item_id"], f"{path}.item_id"),
-        semantic_key=semantic_key,
-        evidence_indices=_evidence(data["evidence_indices"], f"{path}.evidence_indices"),
-        replacement_item_id=replacement,
-    )
+    allowed = {"operation", "item", "supersedes_item_ids"}
+    required = {"operation", "item"}
+    if verb == "amend":
+        allowed.update({"item_id", "supersedes_current"})
+        required.add("item_id")
+    if not required <= set(value) or not set(value) <= allowed:
+        raise _InvalidEvidence(f"{path} has invalid operation keys")
+    item = _parse_item(value["item"], f"{path}.item")
+    target = item.item_id
+    if verb == "amend":
+        target = _identifier(value["item_id"], f"{path}.item_id")
+        if target != item.item_id:
+            raise _InvalidEvidence(f"{path} amendment IDs disagree")
+    supersedes = _id_list(value.get("supersedes_item_ids", []), f"{path}.supersedes_item_ids", 6)
+    marker = value.get("supersedes_current", False)
+    if "supersedes_current" in value and _boolean(marker, f"{path}.supersedes_current") is not True:
+        raise _InvalidEvidence(f"{path}.supersedes_current may only be true")
+    return _Operation(verb, target, item, supersedes, marker is True)
 
 
 def _parse_update(value: object, path: str) -> _Update:
-    data = _exact_keys(value, _UPDATE_KEYS, path)
-    if _exact_bool(data["accepted"], f"{path}.accepted") is not True:
-        raise _InvalidEvidence(f"{path}.accepted must be true for a submitted valid update")
-    base = _exact_int(data["base_revision"], f"{path}.base_revision")
-    new = _exact_int(data["new_revision"], f"{path}.new_revision")
-    if new != base + 1:
-        raise _InvalidEvidence(f"{path}.new_revision must equal base_revision + 1")
-    raw_operations = data["operations"]
-    if type(raw_operations) is not list or len(raw_operations) > MAX_OPERATIONS:
-        raise _InvalidEvidence(f"{path}.operations must be a bounded exact list")
-    operations = tuple(
-        _parse_operation(item, f"{path}.operations[{position}]")
-        for position, item in enumerate(raw_operations)
-    )
-    operation_ids = tuple(operation.operation_id for operation in operations)
-    if len(set(operation_ids)) != len(operation_ids):
-        raise _InvalidEvidence(f"{path}.operations repeats an operation ID")
-    planned = _actions(data["planned_action_prefix"], f"{path}.planned_action_prefix")
-    if len(planned) > 8:
-        raise _InvalidEvidence(f"{path}.planned_action_prefix exceeds the state contract")
+    data = _keys(value, _ROOT_UPDATE_KEYS, path)
+    if _integer(data["schema_version"], f"{path}.schema_version") != SCHEMA_VERSION:
+        raise _InvalidEvidence(f"{path}.schema_version is unsupported")
+    operations_raw = data["operations"]
+    if type(operations_raw) is not list or len(operations_raw) > 6:
+        raise _InvalidEvidence(f"{path}.operations is not a bounded exact list")
+    actions_raw = data["planned_action_prefix"]
+    actions = _actions(actions_raw, f"{path}.planned_action_prefix", 8)
     return _Update(
-        base_revision=base,
-        new_revision=new,
-        operations=operations,
-        used_item_ids=_string_list(data["used_item_ids"], f"{path}.used_item_ids", MAX_USED_ITEMS),
-        planned_action_prefix=planned,
+        raw=copy.deepcopy(data),
+        base_revision=_integer(data["base_revision"], f"{path}.base_revision"),
+        observed=_integer(data["observed_through_transition"], f"{path}.observed_through_transition"),
+        operations=tuple(
+            _parse_operation(operation, f"{path}.operations[{index}]")
+            for index, operation in enumerate(operations_raw)
+        ),
+        used_item_ids=_id_list(data["used_item_ids"], f"{path}.used_item_ids", 6),
+        planned_actions=actions,
+        planned_actions_json=tuple(dict(action) for action in actions_raw),
+        predicted_effect=_text(data["predicted_effect"], f"{path}.predicted_effect", empty=True),
     )
 
 
-def _parse_receipt(value: object, path: str) -> _Receipt:
-    data = _exact_keys(value, _RECEIPT_KEYS, path)
-    return _Receipt(
-        query_id=_identifier(data["query_id"], f"{path}.query_id"),
-        item_id=_identifier(data["item_id"], f"{path}.item_id"),
-        revision=_exact_int(data["revision"], f"{path}.revision"),
-        evidence_indices=_evidence(data["evidence_indices"], f"{path}.evidence_indices"),
-        relevant=_exact_bool(data["relevant"], f"{path}.relevant"),
-        issued_before_action=_exact_bool(data["issued_before_action"], f"{path}.issued_before_action"),
+def _parse_attempt(value: object, path: str) -> _Attempt:
+    data = _keys(value, _ATTEMPT_KEYS, path)
+    if _integer(data["schema_version"], f"{path}.schema_version") != SCHEMA_VERSION or data["event_type"] != "model_attempt":
+        raise _InvalidEvidence(f"{path} has an unsupported envelope")
+    status = _text(data["status"], f"{path}.status")
+    source = _text(data["call_source"], f"{path}.call_source")
+    attempt_kind = _text(data["attempt_kind"], f"{path}.attempt_kind")
+    if status not in ATTEMPT_STATUSES or source not in {"native", "markup", "none"}:
+        raise _InvalidEvidence(f"{path} has an unsupported outcome")
+    if attempt_kind not in {"initial", "tool_continuation", "context_retry"}:
+        raise _InvalidEvidence(f"{path} has an unsupported attempt kind")
+    raw = _boolean(data["raw_response_present"], f"{path}.raw_response_present")
+    request = _integer(data["request_sequence"], f"{path}.request_sequence")
+    response_raw = data["response_sequence"]
+    response = None if response_raw is None else _integer(response_raw, f"{path}.response_sequence")
+    if status == "request_error":
+        if raw or response is not None or source != "none":
+            raise _InvalidEvidence(f"{path} request-error evidence is inconsistent")
+    else:
+        if not raw or response is None or response <= request:
+            raise _InvalidEvidence(f"{path} raw-completion evidence is inconsistent")
+        if status == "missing_tool_call" and source != "none":
+            raise _InvalidEvidence(f"{path} missing-call source is inconsistent")
+        if status not in {"missing_tool_call", "request_error"} and source == "none":
+            raise _InvalidEvidence(f"{path} parsed-call source is inconsistent")
+        if source == "markup" and status != "valid_tool_call":
+            raise _InvalidEvidence(f"{path} markup recovery was not successful")
+    return _Attempt(
+        session_id=_identifier(data["session_id"], f"{path}.session_id"),
+        game_id=_identifier(data["game_id"], f"{path}.game_id"),
+        turn_id=_integer(data["turn_id"], f"{path}.turn_id"),
+        attempt_index=_integer(data["attempt_index"], f"{path}.attempt_index"),
+        attempt_kind=attempt_kind,
+        request_sequence=request,
+        response_sequence=response,
+        raw_response_present=raw,
+        status=status,
+        call_source=source,
     )
+
+
+def _parse_lifecycle(value: object, path: str) -> _Lifecycle:
+    data = _keys(value, _CLEAR_KEYS, path)
+    if data["event"] != "clear_level" or data["reason"] not in {"level_transition", "reset"}:
+        raise _InvalidEvidence(f"{path} has an unsupported lifecycle event")
+    base = _integer(data["base_revision"], f"{path}.base_revision")
+    new = _integer(data["new_revision"], f"{path}.new_revision")
+    if new != base + 1:
+        raise _InvalidEvidence(f"{path} lifecycle revision is not contiguous")
+    return _Lifecycle(str(data["reason"]), base, new)
 
 
 def _parse_turn(value: object, path: str) -> _Turn:
-    data = _exact_keys(value, _TURN_KEYS, path)
-    if _exact_int(data["schema_version"], f"{path}.schema_version") != SCHEMA_VERSION:
-        raise _InvalidEvidence(f"{path}.schema_version is unsupported")
-    if data["event_type"] != "decision_turn" or type(data["event_type"]) is not str:
-        raise _InvalidEvidence(f"{path}.event_type is unsupported")
-    raw = _exact_bool(data["raw_response_present"], f"{path}.raw_response_present")
-    request_error = _exact_bool(data["request_error"], f"{path}.request_error")
-    status = _string(data["call_status"], f"{path}.call_status", 32)
-    source = _string(data["call_source"], f"{path}.call_source", 16)
-    if status not in CALL_STATUSES or source not in CALL_SOURCES:
-        raise _InvalidEvidence(f"{path} has unknown call status or source")
-    if request_error != (status == "request_error"):
-        raise _InvalidEvidence(f"{path} has inconsistent request-error evidence")
-    if raw != (status not in {"missing", "request_error"}):
-        raise _InvalidEvidence(f"{path} has inconsistent raw-response evidence")
-    if (source == "none") != (status in {"missing", "request_error"}):
-        raise _InvalidEvidence(f"{path} has inconsistent call-source evidence")
-    if source == "markup" and status != "valid":
-        raise _InvalidEvidence(f"{path} only permits markup source after successful recovery")
-    raw_update = data["submitted_update"]
-    if raw_update is not None and status != "valid":
-        raise _InvalidEvidence(f"{path} attaches an update to a non-valid call")
-    update = _parse_update(raw_update, f"{path}.submitted_update") if raw_update is not None else None
-    raw_receipts = data["query_receipts"]
-    if type(raw_receipts) is not list or len(raw_receipts) > MAX_RECEIPTS:
-        raise _InvalidEvidence(f"{path}.query_receipts must be a bounded exact list")
-    receipts = tuple(
-        _parse_receipt(item, f"{path}.query_receipts[{position}]")
-        for position, item in enumerate(raw_receipts)
-    )
-    query_ids = tuple(receipt.query_id for receipt in receipts)
-    if len(set(query_ids)) != len(query_ids):
-        raise _InvalidEvidence(f"{path}.query_receipts repeats a query ID")
+    data = _keys(value, _TURN_KEYS, path)
+    if _integer(data["schema_version"], f"{path}.schema_version") != SCHEMA_VERSION or data["event_type"] != "finalized_turn":
+        raise _InvalidEvidence(f"{path} has an unsupported envelope")
+    accepted_raw = data["accepted_attempt_index"]
+    accepted = None if accepted_raw is None else _integer(accepted_raw, f"{path}.accepted_attempt_index")
+    update = None if data["accepted_update"] is None else _parse_update(data["accepted_update"], f"{path}.accepted_update")
+    actions = _actions(data["executed_actions"], f"{path}.executed_actions")
+    first_raw = data["first_action_sequence"]
+    first = None if first_raw is None else _integer(first_raw, f"{path}.first_action_sequence")
+    finalization = _integer(data["finalization_sequence"], f"{path}.finalization_sequence")
+    if bool(actions) != (first is not None) or (first is not None and first <= finalization):
+        raise _InvalidEvidence(f"{path} action timing is inconsistent")
+    lifecycle_raw = data["lifecycle_events"]
+    if type(lifecycle_raw) is not list or len(lifecycle_raw) > 1:
+        raise _InvalidEvidence(f"{path}.lifecycle_events must be a bounded exact list")
     return _Turn(
         session_id=_identifier(data["session_id"], f"{path}.session_id"),
         game_id=_identifier(data["game_id"], f"{path}.game_id"),
-        turn_index=_exact_int(data["turn_index"], f"{path}.turn_index"),
-        terminal=_exact_bool(data["terminal"], f"{path}.terminal"),
-        raw_response_present=raw,
-        request_error=request_error,
-        context_retries=_exact_int(data["context_retries"], f"{path}.context_retries"),
-        call_status=status,
-        call_source=source,
+        turn_id=_integer(data["turn_id"], f"{path}.turn_id"),
+        terminal=_boolean(data["terminal"], f"{path}.terminal"),
+        accepted_attempt_index=accepted,
+        observed=_integer(data["observed_through_transition"], f"{path}.observed_through_transition"),
         update=update,
-        receipts=receipts,
-        actions=_actions(data["executed_actions"], f"{path}.executed_actions"),
+        receipt_ids=_id_list(data["receipt_ids"], f"{path}.receipt_ids", MAX_RECEIPTS_PER_TURN),
+        actions=actions,
+        finalization_sequence=finalization,
+        first_action_sequence=first,
+        lifecycle=tuple(
+            _parse_lifecycle(event, f"{path}.lifecycle_events[{index}]")
+            for index, event in enumerate(lifecycle_raw)
+        ),
     )
 
 
-def _parse_events(value: object, name: str) -> tuple[_Turn, ...]:
+def _parse_identity(value: object, path: str) -> _Identity:
+    data = _keys(value, _IDENTITY_KEYS, path)
+    identity = _identity_from_values(data, path)
+    if identity.json_value() != data:
+        raise _InvalidEvidence(f"{path} is not already in canonical typed-state form")
+    return identity
+
+
+def _parse_receipt(value: object, path: str) -> _Receipt:
+    data = _keys(value, _RECEIPT_KEYS, path)
+    if _integer(data["schema_version"], f"{path}.schema_version") != SCHEMA_VERSION:
+        raise _InvalidEvidence(f"{path}.schema_version is unsupported")
+    if data["authority"] != RECEIPT_AUTHORITY or _integer(data["authority_version"], f"{path}.authority_version") != RECEIPT_AUTHORITY_VERSION:
+        raise _InvalidEvidence(f"{path} has untrusted receipt authority")
+    kind = _text(data["query_kind"], f"{path}.query_kind")
+    if kind not in {"state_item", "item_evidence"}:
+        raise _InvalidEvidence(f"{path}.query_kind is unsupported")
+    return _Receipt(
+        receipt_id=_identifier(data["receipt_id"], f"{path}.receipt_id"),
+        session_id=_identifier(data["session_id"], f"{path}.session_id"),
+        game_id=_identifier(data["game_id"], f"{path}.game_id"),
+        turn_id=_integer(data["turn_id"], f"{path}.turn_id"),
+        attempt_index=_integer(data["attempt_index"], f"{path}.attempt_index"),
+        snapshot_revision=_integer(data["snapshot_revision"], f"{path}.snapshot_revision"),
+        evidence_revision=_integer(data["evidence_revision"], f"{path}.evidence_revision"),
+        query_kind=kind,
+        canonical_args_digest=_digest_text(data["canonical_args_digest"], f"{path}.canonical_args_digest"),
+        result_digest=_digest_text(data["result_digest"], f"{path}.result_digest"),
+        decision_binding_digest=_digest_text(data["decision_binding_digest"], f"{path}.decision_binding_digest"),
+        issued_sequence=_integer(data["issued_sequence"], f"{path}.issued_sequence"),
+        item_id=_identifier(data["item_id"], f"{path}.item_id"),
+        item_identity=_parse_identity(data["item_identity"], f"{path}.item_identity"),
+        evidence_indices=_indices(data["evidence_indices"], f"{path}.evidence_indices"),
+    )
+
+
+def _parse_registry(value: object) -> tuple[_Receipt, ...]:
     _bounded_tree(value)
-    if type(value) is not list or not value or len(value) > MAX_EVENTS:
-        raise _InvalidEvidence(f"{name} must be a nonempty bounded exact list")
-    turns = tuple(_parse_turn(item, f"{name}[{position}]") for position, item in enumerate(value))
-    last: dict[str, int] = {}
-    keys: set[tuple[str, int]] = set()
-    for turn in turns:
-        key = (turn.session_id, turn.turn_index)
-        if key in keys:
-            raise _InvalidEvidence(f"{name} repeats a session/turn key")
-        keys.add(key)
-        if turn.session_id in last and turn.turn_index <= last[turn.session_id]:
-            raise _InvalidEvidence(f"{name} has non-monotonic session turns")
-        last[turn.session_id] = turn.turn_index
-        if turn.context_retries > MAX_RETRIES:
-            raise _InvalidEvidence(f"{name} has an excessive context retry count")
-    return turns
+    data = _keys(value, _REGISTRY_KEYS, "issued_receipt_registry")
+    if _integer(data["schema_version"], "issued_receipt_registry.schema_version") != SCHEMA_VERSION:
+        raise _InvalidEvidence("issued receipt registry schema is unsupported")
+    if data["authority"] != RECEIPT_AUTHORITY or _integer(
+        data["authority_version"], "issued_receipt_registry.authority_version"
+    ) != RECEIPT_AUTHORITY_VERSION:
+        raise _InvalidEvidence("issued receipt registry authority is untrusted")
+    expected_digest = _digest(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "authority": RECEIPT_AUTHORITY,
+            "authority_version": RECEIPT_AUTHORITY_VERSION,
+            "receipts": data["receipts"],
+        }
+    )
+    if _digest_text(data["registry_digest"], "issued_receipt_registry.registry_digest") != expected_digest:
+        raise _InvalidEvidence("issued receipt registry seal does not match its contents")
+    return _parse_list(data["receipts"], "issued_receipt_registry.receipts", _parse_receipt, MAX_RECEIPTS)
 
 
-def _counts(turns: tuple[_Turn, ...]) -> dict[str, int]:
-    result = _empty_counts()
-    for turn in turns:
-        result["raw_responses"] += int(turn.raw_response_present)
-        result["missing_calls"] += int(turn.call_status == "missing")
-        result["malformed_args"] += int(turn.call_status == "malformed_args")
-        result["invalid_python"] += int(turn.call_status == "invalid_python")
-        result["unknown_tools"] += int(turn.call_status == "unknown_tool")
-        result["markup_recoveries"] += int(turn.call_source == "markup")
-        result["schema_rejections"] += int(turn.call_status == "schema_rejected")
-        result["request_errors"] += int(turn.request_error)
-        result["context_retries"] += turn.context_retries
-        result["actionless_turns"] += int(not turn.actions)
+def _parse_list(value: object, name: str, parser, maximum: int) -> tuple[object, ...]:
+    _bounded_tree(value)
+    if type(value) is not list or len(value) > maximum:
+        raise _InvalidEvidence(f"{name} must be a bounded exact list")
+    return tuple(parser(item, f"{name}[{index}]") for index, item in enumerate(value))
+
+
+def _parse_owners(value: object) -> dict[int, tuple[str, str]]:
+    if type(value) is not dict:
+        raise _InvalidEvidence("evidence_owners must be an exact object")
+    result: dict[int, tuple[str, str]] = {}
+    for index, raw_owner in value.items():
+        transition = _integer(index, "evidence_owners key")
+        _bounded_tree(raw_owner)
+        owner = _keys(raw_owner, _OWNER_KEYS, f"evidence_owners[{transition}]")
+        result[transition] = (
+            _identifier(owner["session_id"], "evidence owner session_id"),
+            _identifier(owner["game_id"], "evidence owner game_id"),
+        )
     return result
 
 
-def _malformed(counts: Mapping[str, int]) -> int:
-    return sum(
-        counts[key]
-        for key in ("malformed_args", "invalid_python", "unknown_tools", "schema_rejections")
+def _bind_sessions(*event_groups: tuple[object, ...], owners: Mapping[int, tuple[str, str]]) -> dict[str, str]:
+    bound: dict[str, str] = {}
+    for group in event_groups:
+        for event in group:
+            session = event.session_id
+            game = event.game_id
+            if session in bound and bound[session] != game:
+                raise _InvalidEvidence("one session is bound to multiple games")
+            bound[session] = game
+    for session, game in owners.values():
+        if session in bound and bound[session] != game:
+            raise _InvalidEvidence("evidence ownership conflicts with session/game binding")
+        bound.setdefault(session, game)
+    return bound
+
+
+def _validate_attempt_order(attempts: tuple[_Attempt, ...], name: str) -> dict[tuple[str, int], tuple[_Attempt, ...]]:
+    grouped: dict[tuple[str, int], list[_Attempt]] = {}
+    last_request = -1
+    keys: set[tuple[str, int, int]] = set()
+    for attempt in attempts:
+        key = (attempt.session_id, attempt.turn_id, attempt.attempt_index)
+        if key in keys or attempt.request_sequence <= last_request:
+            raise _InvalidEvidence(f"{name} is duplicated or not in authoritative request order")
+        keys.add(key)
+        last_request = attempt.request_sequence
+        grouped.setdefault((attempt.session_id, attempt.turn_id), []).append(attempt)
+    result: dict[tuple[str, int], tuple[_Attempt, ...]] = {}
+    for key, group in grouped.items():
+        if [event.attempt_index for event in group] != list(range(len(group))):
+            raise _InvalidEvidence(f"{name} attempt indices are not contiguous")
+        if group[0].attempt_kind != "initial" or any(
+            event.attempt_kind == "initial" for event in group[1:]
+        ):
+            raise _InvalidEvidence(f"{name} attempt kinds are inconsistent with their indices")
+        for first, second in zip(group, group[1:]):
+            if first.response_sequence is not None and first.response_sequence >= second.request_sequence:
+                raise _InvalidEvidence(f"{name} attempt timing overlaps")
+        result[key] = tuple(group)
+    return result
+
+
+def _validate_turn_attempt_binding(turns: tuple[_Turn, ...], attempts: Mapping[tuple[str, int], tuple[_Attempt, ...]]) -> None:
+    seen: set[tuple[str, int]] = set()
+    last_turn: dict[str, int] = {}
+    last_observed: dict[str, int] = {}
+    last_turn_end: dict[str, int] = {}
+    for turn in turns:
+        if turn.key in seen or (turn.session_id in last_turn and turn.turn_id <= last_turn[turn.session_id]):
+            raise _InvalidEvidence("finalized turns are duplicated or not session-monotonic")
+        seen.add(turn.key)
+        last_turn[turn.session_id] = turn.turn_id
+        if turn.session_id in last_observed and turn.observed < last_observed[turn.session_id]:
+            raise _InvalidEvidence("finalized turn observed transition regresses")
+        last_observed[turn.session_id] = turn.observed
+        group = attempts.get(turn.key)
+        if not group or any(event.game_id != turn.game_id for event in group):
+            raise _InvalidEvidence("finalized turn lacks its exact attempt ledger")
+        if turn.session_id in last_turn_end and group[0].request_sequence <= last_turn_end[turn.session_id]:
+            raise _InvalidEvidence("a session starts a new turn before its prior turn ends")
+        final_attempt = group[-1]
+        last_sequence = final_attempt.response_sequence or final_attempt.request_sequence
+        if turn.finalization_sequence <= last_sequence:
+            raise _InvalidEvidence("turn finalized before its last attempt completed")
+        if turn.accepted_attempt_index is None:
+            if turn.update is not None or turn.receipt_ids or turn.actions:
+                raise _InvalidEvidence("nonvalid final attempt carries update, receipts, or actions")
+        elif turn.accepted_attempt_index != final_attempt.attempt_index or final_attempt.status != "valid_tool_call":
+            raise _InvalidEvidence("accepted attempt is not the final valid tool call")
+        if turn.update is not None and turn.update.observed != turn.observed:
+            raise _InvalidEvidence("turn and accepted update observed transitions disagree")
+        last_turn_end[turn.session_id] = turn.first_action_sequence or turn.finalization_sequence
+    if set(attempts) != seen:
+        raise _InvalidEvidence("attempt ledger contains a turn with no finalization")
+
+
+def _attempt_counts(attempts: tuple[_Attempt, ...], turns: tuple[_Turn, ...] = ()) -> dict[str, int]:
+    result = _counts_template()
+    for attempt in attempts:
+        result["raw_responses"] += int(attempt.raw_response_present)
+        result["missing_tool_calls"] += int(attempt.status == "missing_tool_call")
+        result["malformed_args"] += int(attempt.status == "malformed_args")
+        result["invalid_python"] += int(attempt.status == "invalid_python")
+        result["unknown_tools"] += int(attempt.status == "unknown_tool")
+        result["markup_recoveries"] += int(attempt.call_source == "markup")
+        result["schema_rejections"] += int(attempt.status == "schema_rejected")
+        result["request_errors"] += int(attempt.status == "request_error")
+    grouped = {(attempt.session_id, attempt.turn_id) for attempt in attempts}
+    result["context_retries"] = sum(
+        attempt.attempt_kind == "context_retry" for attempt in attempts
     )
+    result["actionless_turns"] = sum(not turn.actions for turn in turns)
+    return result
 
 
-def _comparison(candidate_missing: int, candidate_total: int, control_missing: int, control_total: int) -> MissingResponseComparison:
+def _wilson(count: int, total: int) -> tuple[float, float]:
+    if total <= 0:
+        return (0.0, 1.0)
+    proportion = count / total
+    z2 = ONE_SIDED_Z * ONE_SIDED_Z
+    denominator = 1.0 + z2 / total
+    center = (proportion + z2 / (2.0 * total)) / denominator
+    half = ONE_SIDED_Z / denominator * math.sqrt(
+        proportion * (1.0 - proportion) / total + z2 / (4.0 * total * total)
+    )
+    return (max(0.0, center - half), min(1.0, center + half))
+
+
+def _newcombe_upper(candidate: int, candidate_total: int, control: int, control_total: int) -> float:
     if candidate_total == 0 or control_total == 0:
-        return MissingResponseComparison(
-            candidate_missing, candidate_total, control_missing, control_total,
-            0.0, 0.0, 0.0, math.inf, False, False,
-        )
-    candidate_rate = candidate_missing / candidate_total
-    control_rate = control_missing / control_total
-    difference = candidate_rate - control_rate
-    standard_error = math.sqrt(
-        candidate_rate * (1.0 - candidate_rate) / candidate_total
-        + control_rate * (1.0 - control_rate) / control_total
+        return math.inf
+    candidate_rate = candidate / candidate_total
+    control_rate = control / control_total
+    _, candidate_upper = _wilson(candidate, candidate_total)
+    control_lower, _ = _wilson(control, control_total)
+    return candidate_rate - control_rate + math.sqrt(
+        (candidate_upper - candidate_rate) ** 2
+        + (control_rate - control_lower) ** 2
     )
-    upper = difference + ONE_SIDED_Z * standard_error
+
+
+def _compare(candidate: Mapping[str, int], control: Mapping[str, int]) -> MissingResponseComparison:
+    c_missing = candidate["missing_tool_calls"]
+    c_total = candidate["raw_responses"]
+    k_missing = control["missing_tool_calls"]
+    k_total = control["raw_responses"]
+    c_rate = c_missing / c_total if c_total else 0.0
+    k_rate = k_missing / k_total if k_total else 0.0
+    upper = _newcombe_upper(c_missing, c_total, k_missing, k_total)
+    perturbation = max(1, math.ceil(c_total / 100)) if c_total else 0
+    sensitivity_missing = min(c_total, c_missing + perturbation)
+    sensitivity_upper = _newcombe_upper(sensitivity_missing, c_total, k_missing, k_total)
     return MissingResponseComparison(
-        candidate_missing=candidate_missing,
-        candidate_total=candidate_total,
-        control_missing=control_missing,
-        control_total=control_total,
-        candidate_rate=candidate_rate,
-        control_rate=control_rate,
-        difference=difference,
+        candidate_missing=c_missing,
+        candidate_total=c_total,
+        control_missing=k_missing,
+        control_total=k_total,
+        candidate_rate=c_rate,
+        control_rate=k_rate,
+        difference=c_rate - k_rate,
         one_sided_upper=upper,
         noninferior=upper <= 0.0,
-        plus_one_per_100_sensitivity=upper <= 0.01,
+        sensitivity_candidate_missing=sensitivity_missing,
+        sensitivity_candidate_total=c_total,
+        sensitivity_one_sided_upper=sensitivity_upper,
+        plus_one_per_100_sensitivity=sensitivity_upper <= 0.0,
     )
 
 
-def _prefix_matches(planned: tuple[tuple[object, ...], ...], actions: tuple[tuple[object, ...], ...]) -> bool:
-    return bool(planned) and len(planned) <= len(actions) and actions[: len(planned)] == planned
+def _digest(value: object) -> str:
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def _apply_update(session: _Session, turn: _Turn) -> bool:
-    """Atomically apply host-attested lifecycle data; false is logical rejection."""
+def _identity_from_state(item: StateItem) -> _Identity:
+    return _Identity(
+        item_kind=item.item_kind,
+        scope=item.scope,
+        statement=_canonical_text(item.statement) or "",
+        subject_role=_canonical_text(item.subject_role),
+        relation=_canonical_text(item.relation),
+        condition=_canonical_text(item.condition),
+    )
 
+
+def _active_items(ledger: TypedStateLedger) -> dict[str, StateItem]:
+    return {item.item_id: item for item in ledger.items}
+
+
+def _receipt_is_causal(
+    receipt: _Receipt,
+    turn: _Turn,
+    attempts: tuple[_Attempt, ...],
+    prior_items: Mapping[str, StateItem],
+    active_items: Mapping[str, StateItem],
+    owners: Mapping[int, tuple[str, str]],
+) -> bool:
     update = turn.update
-    if update is None:
-        return True
-    if update.base_revision != session.revision:
+    if update is None or receipt.item_id not in update.used_item_ids:
         return False
-    if any(op.operation_id in session.operation_ids for op in update.operations):
+    if receipt.session_id != turn.session_id or receipt.game_id != turn.game_id or receipt.turn_id != turn.turn_id:
         return False
-    if any(index > turn.turn_index for op in update.operations for index in op.evidence_indices):
+    if receipt.attempt_index >= len(attempts) - 1:
         return False
-
-    items = {
-        key: _Item(
-            item_id=item.item_id,
-            semantic_key=item.semantic_key,
-            evidence_indices=item.evidence_indices,
-            revision=item.revision,
-            created_turn=item.created_turn,
-            contributors=set(item.contributors),
-            tainted_duplicate=item.tainted_duplicate,
-        )
-        for key, item in session.items.items()
+    query_attempt = attempts[receipt.attempt_index]
+    next_attempt = attempts[receipt.attempt_index + 1]
+    if query_attempt.status != "valid_tool_call" or query_attempt.response_sequence is None:
+        return False
+    if next_attempt.attempt_kind != "tool_continuation":
+        return False
+    if not (query_attempt.response_sequence < receipt.issued_sequence < next_attempt.request_sequence):
+        return False
+    if turn.first_action_sequence is None or receipt.issued_sequence >= turn.first_action_sequence:
+        return False
+    if receipt.snapshot_revision != update.base_revision:
+        return False
+    prior = prior_items.get(receipt.item_id)
+    active = active_items.get(receipt.item_id)
+    if prior is None or active is None:
+        return False
+    if receipt.evidence_indices != prior.evidence_indices:
+        return False
+    if receipt.evidence_revision != (max(receipt.evidence_indices) if receipt.evidence_indices else 0):
+        return False
+    if any(owners.get(index) != (turn.session_id, turn.game_id) or index > turn.observed for index in receipt.evidence_indices):
+        return False
+    active_identity = _identity_from_state(active)
+    prior_identity = _identity_from_state(prior)
+    if receipt.item_identity != prior_identity or active_identity != prior_identity:
+        return False
+    args = {
+        "query_kind": receipt.query_kind,
+        "item_id": receipt.item_id,
+        "snapshot_revision": receipt.snapshot_revision,
+        "evidence_indices": list(receipt.evidence_indices),
     }
-    semantics = dict(session.seen_semantics)
-    deferred_retractions: list[tuple[_Operation, set[str]]] = []
+    if receipt.canonical_args_digest != _digest(args):
+        return False
+    binding = {
+        "item_identity": active_identity.json_value(),
+        "planned_action_prefix": list(update.planned_actions_json),
+        "predicted_effect": update.predicted_effect,
+    }
+    return receipt.decision_binding_digest == _digest(binding)
+
+
+def _apply_lineage(projection: _Projection, update: _Update, turn_id: str) -> None:
+    lineage = {key: set(value) for key, value in projection.lineage.items()}
     for operation in update.operations:
-        if operation.operation == "add":
-            if operation.item_id in items:
-                return False
-            previous_owner = semantics.get(operation.semantic_key)
-            tainted = previous_owner is not None and previous_owner != operation.item_id
-            items[operation.item_id] = _Item(
-                item_id=operation.item_id,
-                semantic_key=operation.semantic_key,
-                evidence_indices=operation.evidence_indices,
-                revision=update.new_revision,
-                created_turn=turn.turn_index,
-                contributors={turn.turn_id},
-                tainted_duplicate=tainted,
-            )
-            semantics.setdefault(operation.semantic_key, operation.item_id)
-        elif operation.operation == "amend":
-            item = items.get(operation.item_id)
-            if item is None:
-                return False
-            previous_owner = semantics.get(operation.semantic_key)
-            item.semantic_key = operation.semantic_key
-            item.evidence_indices = operation.evidence_indices
-            item.revision = update.new_revision
-            item.contributors.add(turn.turn_id)
-            item.tainted_duplicate |= previous_owner is not None and previous_owner != operation.item_id
-            semantics.setdefault(operation.semantic_key, operation.item_id)
+        if operation.verb == "retract":
+            lineage.pop(operation.item_id, None)
+        elif operation.verb == "amend":
+            lineage.setdefault(operation.item_id, set()).add(turn_id)
         else:
-            item = items.get(operation.item_id)
-            if item is None or item.semantic_key != operation.semantic_key:
-                return False
-            del items[operation.item_id]
-            if operation.replacement_item_id is not None:
-                deferred_retractions.append(
-                    (operation, set(item.contributors) | {turn.turn_id})
-                )
-    for operation, contributors in deferred_retractions:
-        replacement = items.get(operation.replacement_item_id or "")
-        if replacement is None:
-            return False
-        replacement.contributors.update(contributors)
-
-    session.items = items
-    session.seen_semantics = semantics
-    session.operation_ids.update(op.operation_id for op in update.operations)
-    session.revision = update.new_revision
-    return True
+            inherited: set[str] = set()
+            for old_id in operation.supersedes:
+                inherited.update(lineage.pop(old_id, set()))
+            lineage[operation.item_id] = inherited | {turn_id}
+    projection.lineage = lineage
 
 
-def _direct_reuse(turn: _Turn, session: _Session, prior_items: Mapping[str, _Item]) -> tuple[bool, set[str]]:
-    update = turn.update
-    if not turn.eligible or update is None or not update.used_item_ids:
-        return False, set()
-    if not _prefix_matches(update.planned_action_prefix, turn.actions):
-        return False, set()
-    contributors: set[str] = set()
-    found = False
-    for used_id in update.used_item_ids:
-        item = prior_items.get(used_id)
-        if item is None or item.tainted_duplicate or item.created_turn >= turn.turn_index:
-            continue
-        matching = [
-            receipt
-            for receipt in turn.receipts
-            if receipt.item_id == used_id
-            and receipt.revision == item.revision
-            and receipt.evidence_indices == item.evidence_indices
-            and receipt.relevant
-            and receipt.issued_before_action
-        ]
-        if len(matching) != 1:
-            continue
-        found = True
-        contributors.update(item.contributors)
-    return found, contributors
+def _malformed(counts: Mapping[str, int]) -> int:
+    return sum(counts[key] for key in ("malformed_args", "invalid_python", "unknown_tools", "schema_rejections"))
 
 
-def evaluate_adoption(candidate_events: object, control_events: object) -> AdoptionReport:
-    """Validate and project Stage 1 usefulness without ever raising on evidence.
-
-    The one-sided missing-response interval is the deterministic unpooled Wald
-    upper bound for ``candidate_rate - control_rate`` at 95% one-sided
-    confidence. The frozen zero-margin gate and +0.01 sensitivity are both
-    reported; the strict zero-margin result participates in ``passed``.
-    """
+def evaluate_adoption(
+    attempt_events: object,
+    finalized_turn_events: object,
+    issued_receipt_registry: object,
+    evidence_owners: object,
+    control_attempt_events: object,
+) -> AdoptionReport:
+    """Validate all authorities and project causal adoption without raising."""
 
     try:
-        candidate = _parse_events(candidate_events, "candidate_events")
-        control = _parse_events(control_events, "control_events")
-    except Exception as error:  # total boundary, including malicious objects
-        return _invalid_report((str(error) or type(error).__name__,))
+        attempts = _parse_list(attempt_events, "attempt_events", _parse_attempt, MAX_EVENTS)
+        turns = _parse_list(finalized_turn_events, "finalized_turn_events", _parse_turn, MAX_EVENTS)
+        receipts = _parse_registry(issued_receipt_registry)
+        control_attempts = _parse_list(control_attempt_events, "control_attempt_events", _parse_attempt, MAX_EVENTS)
+        owners = _parse_owners(evidence_owners)
+        if not attempts or not turns or not control_attempts:
+            raise _InvalidEvidence("candidate attempts, finalized turns, and control attempts must be nonempty")
+        session_games = _bind_sessions(attempts, turns, receipts, owners=owners)
+        _bind_sessions(control_attempts, owners={})
+        candidate_groups = _validate_attempt_order(attempts, "attempt_events")
+        _validate_attempt_order(control_attempts, "control_attempt_events")
+        _validate_turn_attempt_binding(turns, candidate_groups)
+        receipt_by_id: dict[str, _Receipt] = {}
+        issued_sequences: set[int] = set()
+        for receipt in receipts:
+            if receipt.receipt_id in receipt_by_id:
+                raise _InvalidEvidence("issued receipt registry repeats an ID")
+            if receipt.issued_sequence in issued_sequences:
+                raise _InvalidEvidence("issued receipt registry repeats an issuance sequence")
+            if session_games.get(receipt.session_id) != receipt.game_id:
+                raise _InvalidEvidence("receipt conflicts with session/game authority")
+            receipt_by_id[receipt.receipt_id] = receipt
+            issued_sequences.add(receipt.issued_sequence)
 
-    candidate_counts = _counts(candidate)
-    control_counts = _counts(control)
-    candidate_malformed = _malformed(candidate_counts)
-    control_malformed = _malformed(control_counts)
-    comparison = _comparison(
-        candidate_counts["missing_calls"] + candidate_counts["request_errors"],
-        len(candidate),
-        control_counts["missing_calls"] + control_counts["request_errors"],
-        len(control),
-    )
+        candidate_counts = _attempt_counts(attempts, turns)
+        control_counts = _attempt_counts(control_attempts)
+        used_receipts: set[str] = set()
+        projections: dict[str, _Projection] = {}
+        direct: set[str] = set()
+        retrospective: set[str] = set()
+        eligible_by_game: dict[str, list[str]] = {}
+        for turn in turns:
+            projection = projections.setdefault(
+                turn.session_id, _Projection(TypedStateLedger(turn.session_id))
+            )
+            prior_items = _active_items(projection.ledger)
+            if turn.update is not None:
+                owner_projection = {
+                    index: session
+                    for index, (session, game) in owners.items()
+                    if session == turn.session_id and game == turn.game_id
+                }
+                result = projection.ledger.apply_update(
+                    turn.update.raw,
+                    current_transition=turn.observed,
+                    evidence_owners=owner_projection,
+                )
+                if not result.accepted:
+                    raise _InvalidEvidence(f"accepted update failed typed ledger replay: {result.errors}")
+                _apply_lineage(projection, turn.update, turn.display_id)
+            active_items = _active_items(projection.ledger)
 
-    sessions: dict[str, _Session] = {}
-    direct: set[str] = set()
-    retrospective: set[str] = set()
-    logical_rejections = 0
-    eligible_by_game: dict[str, list[str]] = {}
-    for turn in candidate:
-        session = sessions.setdefault(turn.session_id, _Session())
-        prior_items = dict(session.items)
-        direct_credit, contributors = _direct_reuse(turn, session, prior_items)
-        accepted = _apply_update(session, turn)
-        if not accepted:
-            logical_rejections += 1
-            direct_credit = False
-            contributors.clear()
-        if turn.eligible:
-            eligible_by_game.setdefault(turn.game_id, []).append(turn.turn_id)
-        if direct_credit:
-            direct.add(turn.turn_id)
-            retrospective.update(contributor for contributor in contributors if contributor != turn.turn_id)
+            turn_receipts: list[_Receipt] = []
+            for receipt_id in turn.receipt_ids:
+                if receipt_id in used_receipts or receipt_id not in receipt_by_id:
+                    raise _InvalidEvidence("receipt is unissued or reused")
+                used_receipts.add(receipt_id)
+                turn_receipts.append(receipt_by_id[receipt_id])
 
-    eligible_ids = {turn_id for turn_ids in eligible_by_game.values() for turn_id in turn_ids}
-    useful_ids = (direct | retrospective) & eligible_ids
-    eligible_count = len(eligible_ids)
-    useful_count = len(useful_ids)
-    overall_rate = useful_count / eligible_count if eligible_count else 0.0
-    per_game = {
-        game: sum(turn_id in useful_ids for turn_id in turn_ids) / len(turn_ids)
-        for game, turn_ids in sorted(eligible_by_game.items())
-    }
-    per_game_gate = all(
-        len(turn_ids) < 10
-        or sum(turn_id in useful_ids for turn_id in turn_ids) / len(turn_ids) >= 0.70
-        for turn_ids in eligible_by_game.values()
-    )
-    early_gate = all(
-        len(turn_ids) < 3 or any(turn_id in useful_ids for turn_id in turn_ids[:3])
-        for turn_ids in eligible_by_game.values()
-    )
-    malformed_gate = control_malformed != 0 or candidate_malformed == 0
-    gates = {
-        "overall_usefulness": eligible_count > 0 and overall_rate >= 0.80,
-        "per_game_usefulness": bool(eligible_by_game) and per_game_gate,
-        "early_usefulness": bool(eligible_by_game) and early_gate,
-        "candidate_malformed": malformed_gate,
-        "missing_response_noninferiority": comparison.noninferior,
-    }
-    return AdoptionReport(
-        valid=True,
-        validation_errors=(),
-        eligible_turns=eligible_count,
-        useful_turns=useful_count,
-        overall_rate=overall_rate,
-        per_game_rates=MappingProxyType(per_game),
-        direct_useful_turn_ids=tuple(sorted(direct & eligible_ids)),
-        retrospective_useful_turn_ids=tuple(sorted(retrospective & eligible_ids)),
-        logical_rejections=logical_rejections,
-        counters=MappingProxyType(candidate_counts),
-        control_counters=MappingProxyType(control_counts),
-        malformed_calls=candidate_malformed,
-        control_malformed_calls=control_malformed,
-        missing_response_comparison=comparison,
-        gates=MappingProxyType(gates),
-        passed=all(gates.values()),
-    )
+            if turn.eligible:
+                eligible_by_game.setdefault(turn.game_id, []).append(turn.display_id)
+            update = turn.update
+            prefix_matches = (
+                update is not None
+                and bool(update.planned_actions)
+                and len(update.planned_actions) <= len(turn.actions)
+                and turn.actions[: len(update.planned_actions)] == update.planned_actions
+            )
+            if turn.eligible and prefix_matches:
+                causal_items = {
+                    receipt.item_id
+                    for receipt in turn_receipts
+                    if _receipt_is_causal(
+                        receipt,
+                        turn,
+                        candidate_groups[turn.key],
+                        prior_items,
+                        active_items,
+                        owners,
+                    )
+                }
+                if causal_items:
+                    direct.add(turn.display_id)
+                    for item_id in causal_items:
+                        retrospective.update(projection.lineage.get(item_id, set()))
+                    retrospective.discard(turn.display_id)
+
+            for lifecycle in turn.lifecycle:
+                if lifecycle.base_revision != projection.ledger.revision:
+                    raise _InvalidEvidence("clear-level base revision disagrees with typed ledger")
+                result = projection.ledger.clear_level_local()
+                if result.revision != lifecycle.new_revision:
+                    raise _InvalidEvidence("clear-level revision disagrees with typed ledger")
+                active_after_clear = _active_items(projection.ledger)
+                projection.lineage = {
+                    item_id: ancestry
+                    for item_id, ancestry in projection.lineage.items()
+                    if item_id in active_after_clear
+                }
+
+        if used_receipts != set(receipt_by_id):
+            raise _InvalidEvidence("issued receipt registry is not consumed exactly once")
+
+        eligible_ids = {item for values in eligible_by_game.values() for item in values}
+        useful_ids = (direct | retrospective) & eligible_ids
+        eligible_count = len(eligible_ids)
+        useful_count = len(useful_ids)
+        overall = useful_count / eligible_count if eligible_count else 0.0
+        per_game = {
+            game: sum(turn_id in useful_ids for turn_id in turn_ids) / len(turn_ids)
+            for game, turn_ids in sorted(eligible_by_game.items())
+        }
+        malformed_candidate = _malformed(candidate_counts)
+        malformed_control = _malformed(control_counts)
+        comparison = _compare(candidate_counts, control_counts)
+        gates = {
+            "overall_usefulness": eligible_count > 0 and overall >= 0.80,
+            "per_game_usefulness": bool(eligible_by_game) and all(
+                len(turn_ids) < 10
+                or sum(turn_id in useful_ids for turn_id in turn_ids) / len(turn_ids) >= 0.70
+                for turn_ids in eligible_by_game.values()
+            ),
+            "early_usefulness": bool(eligible_by_game) and all(
+                len(turn_ids) < 3 or any(turn_id in useful_ids for turn_id in turn_ids[:3])
+                for turn_ids in eligible_by_game.values()
+            ),
+            "candidate_malformed": malformed_control != 0 or malformed_candidate == 0,
+            "missing_response_noninferiority": comparison.noninferior,
+        }
+        return AdoptionReport(
+            valid=True,
+            validation_errors=(),
+            attempt_count=len(attempts),
+            finalized_turn_count=len(turns),
+            eligible_turns=eligible_count,
+            useful_turns=useful_count,
+            overall_rate=overall,
+            per_game_rates=MappingProxyType(per_game),
+            direct_useful_turn_ids=tuple(sorted(direct & eligible_ids)),
+            retrospective_useful_turn_ids=tuple(sorted(retrospective & eligible_ids)),
+            counters=MappingProxyType(candidate_counts),
+            control_counters=MappingProxyType(control_counts),
+            malformed_calls=malformed_candidate,
+            control_malformed_calls=malformed_control,
+            missing_response_comparison=comparison,
+            gates=MappingProxyType(gates),
+            passed=all(gates.values()),
+        )
+    except Exception as error:  # all supported evidence values are a total boundary
+        return _invalid(error)
 
 
-__all__ = [
-    "AdoptionReport",
-    "MissingResponseComparison",
-    "evaluate_adoption",
-]
+__all__ = ["AdoptionReport", "MissingResponseComparison", "evaluate_adoption"]
