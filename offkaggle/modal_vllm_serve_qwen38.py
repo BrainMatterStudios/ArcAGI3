@@ -54,6 +54,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import importlib.metadata
 import json
 import os
@@ -156,8 +157,10 @@ def _download_snapshot() -> str:
     return path
 
 
-def _realized_server_identity(model_path: str) -> dict[str, object]:
-    """Derive the public identity from selected snapshot bytes and live packages."""
+def _snapshot_server_identity(
+    model_path: str, runtime_versions: dict[str, str],
+) -> dict[str, object]:
+    """Derive identity fields from an exact pinned snapshot and supplied pins."""
     snapshot = os.path.realpath(model_path)
     if os.path.basename(snapshot) != HF_MODEL_REVISION:
         raise RuntimeError("model snapshot identity is invalid")
@@ -170,13 +173,13 @@ def _realized_server_identity(model_path: str) -> dict[str, object]:
         chat_template = tokenizer_config["chat_template"]
         if type(chat_template) is not str or not chat_template:
             raise ValueError
-        runtime_versions = {
-            "vllm": importlib.metadata.version("vllm"),
-            "torch": importlib.metadata.version("torch"),
-            "flashinfer": importlib.metadata.version("flashinfer-python"),
-        }
-    except (KeyError, OSError, TypeError, ValueError,
-            importlib.metadata.PackageNotFoundError):
+        if (type(runtime_versions) is not dict
+                or set(runtime_versions) != {"vllm", "torch", "flashinfer"}
+                or any(type(key) is not str for key in runtime_versions)
+                or any(type(value) is not str or not value
+                       for value in runtime_versions.values())):
+            raise ValueError
+    except (KeyError, OSError, TypeError, ValueError):
         raise RuntimeError("model snapshot identity is invalid") from None
     return {
         "model_revision": HF_MODEL_REVISION,
@@ -191,6 +194,30 @@ def _realized_server_identity(model_path: str) -> dict[str, object]:
         "kv_cache_dtype": "auto",
         "mtp": {"enabled": False, "num_speculative_tokens": 0},
     }
+
+
+def derive_expected_server_identity_v1(model_path: str) -> dict[str, object]:
+    """Derive preregistration JSON from public local bytes and version pins."""
+    return _snapshot_server_identity(model_path, {
+        "vllm": VLLM_VERSION,
+        "torch": TORCH_VERSION,
+        "flashinfer": FLASHINFER_VERSION,
+    })
+
+
+def _realized_server_identity(model_path: str) -> dict[str, object]:
+    """Derive the public identity from snapshot bytes and live packages."""
+    if os.path.basename(os.path.realpath(model_path)) != HF_MODEL_REVISION:
+        raise RuntimeError("model snapshot identity is invalid")
+    try:
+        runtime_versions = {
+            "vllm": importlib.metadata.version("vllm"),
+            "torch": importlib.metadata.version("torch"),
+            "flashinfer": importlib.metadata.version("flashinfer-python"),
+        }
+    except importlib.metadata.PackageNotFoundError:
+        raise RuntimeError("model snapshot identity is invalid") from None
+    return _snapshot_server_identity(model_path, runtime_versions)
 
 
 def _wait_for_vllm(timeout_s: float, process: "subprocess.Popen") -> None:
@@ -256,7 +283,18 @@ def _auth_proxy_handler(token: str, server_identity: dict[str, object]):
                 if not token:
                     self._reply(503, b'{"error":"service unavailable"}')
                     return
-                if self.headers.get("Authorization", "") != f"Bearer {token}":
+                authorization = self.headers.get("Authorization", "")
+                scheme, separator, credential = authorization.partition(" ")
+                valid_bearer = (
+                    type(authorization) is str
+                    and separator == " "
+                    and scheme.casefold() == "bearer"
+                    and type(credential) is str
+                    and bool(credential)
+                    and " " not in credential
+                    and hmac.compare_digest(credential, token)
+                )
+                if not valid_bearer:
                     self._reply(401, b'{"error":"unauthorized"}')
                     return
             if path_only == "/v1/identity":

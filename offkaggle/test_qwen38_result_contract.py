@@ -485,6 +485,34 @@ def test_result_contract_rejects_nonexact_realized_server_identity_secret_free(
     assert "reusable-value" not in json.dumps(violations)
 
 
+@pytest.mark.parametrize("mutation", [
+    lambda value, subclass: value.update({"tool_parser": subclass("qwen3_coder")}),
+    lambda value, subclass: value["runtime_versions"].update({
+        "torch": subclass("2.10.0"),
+    }),
+    lambda value, subclass: value.update({
+        subclass("kv_cache_dtype"): value.pop("kv_cache_dtype"),
+    }),
+])
+def test_result_contract_rejects_server_identity_scalar_and_key_subclasses(
+    tmp_path: Path, mutation,
+) -> None:
+    contract = load_contract_module()
+    expectation, arm, result = _realized_server_result(contract, tmp_path)
+    subclass = type("StringSubclass", (str,), {})
+    mutation(arm.config["server_identity_v1"], subclass)
+    result["identity"]["config"]["server_identity_v1"] = copy.deepcopy(
+        arm.config["server_identity_v1"])
+    result["identity"]["serving"]["realized"] = copy.deepcopy(
+        arm.config["server_identity_v1"])
+
+    violations = contract.validate_arm_result(
+        expectation, arm, result, arm.result_root / "result.json",
+    )
+
+    assert any("manifest server identity is invalid" in item for item in violations)
+
+
 @pytest.mark.parametrize("mutation", ["extra", "null"])
 def test_result_contract_rejects_self_consistent_malformed_manifest_server_identity(
     tmp_path: Path, mutation: str,

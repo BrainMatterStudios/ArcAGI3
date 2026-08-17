@@ -920,7 +920,9 @@ def test_stage1_manifest_round_trip_supports_real_runner_host_check(
     expectation = screen.load_block_expectation(output_root)
     assert tuple(expectation.arm_roots) == tuple(sorted(expectation.arm_roots))
 
-    screen.preflight_host(specs[0])
+    screen.preflight_host(
+        specs[0], screen.canonical_block_contract_sha256(expectation),
+    )
 
 
 @pytest.mark.parametrize("runner_arm", ["", "candidate", "STAGE1", "stage1 "])
@@ -1050,7 +1052,9 @@ def test_runner_loads_ids_and_contract_hash_from_external_manifest(tmp_path: Pat
         }), encoding="utf-8"
     )
 
-    observed = run_wave.load_arm_provenance(manifest, "control")
+    observed = run_wave.load_arm_provenance(
+        manifest, "control", screen.canonical_block_contract_sha256(block),
+    )
 
     assert observed == {
         "schema_version": 2,
@@ -1070,6 +1074,48 @@ def test_runner_loads_ids_and_contract_hash_from_external_manifest(tmp_path: Pat
         "endpoint_fingerprint": screen.canonical_endpoint_fingerprint(
             "https://example.invalid/v1"),
     }
+
+
+def test_runner_rejects_self_consistent_manifest_replacement_against_parent_anchor(
+    tmp_path: Path,
+) -> None:
+    screen = load_screen_module()
+    arm_root = tmp_path / "block" / "control"
+    arm = screen.ArmExpectation(
+        experimental_arm="control", runner_arm="shipped", block_id="block-anchor",
+        run_id="run-anchor", source_ids=("ar25-0c556536",),
+        environment_ids=("ar25-0c556536",),
+        clone_map=(("k000", "ar25-0c556536"),),
+        geometry={"clones": 1, "concurrency": 1, "per_game_s": 60},
+        model=screen.QWEN38_MODEL, config={"seed": 38101},
+        mandatory_hashes={"driver": "d" * 64}, arm_root=arm_root,
+        result_root=arm_root / "run", endpoint="https://example.invalid/v1",
+        endpoint_fingerprint=screen.canonical_endpoint_fingerprint(
+            "https://example.invalid/v1"),
+        endpoint_policy="shared_allowed", run_start_utc="2020-01-01T00:00:00Z",
+        run_end_utc="2099-01-01T00:00:00Z",
+    )
+    original = screen.BlockExpectation(
+        block_id="block-anchor", purpose="queue_stress",
+        created_utc="2020-01-01T00:00:00Z", block_root=arm_root.parent,
+        arm_roots={"control": arm_root}, environment_ids=("ar25-0c556536",),
+        arms=(arm,),
+    )
+    parent_anchor = screen.canonical_block_contract_sha256(original)
+    replacement_arm = replace(arm, run_id="attacker-replacement")
+    replacement = replace(original, arms=(replacement_arm,))
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({
+        "schema_version": 2,
+        "block_contract_schema_version": 1,
+        "block_contract_sha256": screen.canonical_block_contract_sha256(replacement),
+        "contract": screen.expectation_to_dict(replacement),
+    }), encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="parent anchor"):
+        run_wave.load_arm_provenance(
+            manifest, "control", expected_block_contract_sha256=parent_anchor,
+        )
 
 
 def test_request_recorder_observes_real_post_without_serializing_secrets() -> None:
@@ -2088,7 +2134,7 @@ def test_runner_rejects_endpoint_drift_before_creating_output_or_installing_env(
     assert not arm_root.exists()
 
 
-def test_zero_gpu_pc_main_json_is_ineligible_through_production_summary(
+def test_zero_gpu_identity_enabled_pc_main_reaches_post_play_contract_comparison(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Exercise the real driver entry point, emitted JSON, and production reader."""
@@ -2107,8 +2153,22 @@ def test_zero_gpu_pc_main_json_is_ineligible_through_production_summary(
         "environment_manifest_sha256": "b" * 64,
         "toolkit_revision_sha256": hashlib.sha256(b"toolkit-rev").hexdigest(),
     }
+    server_identity = {
+        "model_revision": run_wave.QWEN38_MODEL_REVISION,
+        "tokenizer_sha256": "c" * 64,
+        "chat_template_sha256": "d" * 64,
+        "runtime_versions": {
+            "vllm": "0.19.0", "torch": "2.10.0", "flashinfer": "0.6.6",
+        },
+        "reasoning_parser": "qwen3", "tool_parser": "qwen3_coder",
+        "default_chat_template_kwargs": {"preserve_thinking": True},
+        "max_model_len": 65536, "kv_cache_dtype": "auto",
+        "mtp": {"enabled": False, "num_speculative_tokens": 0},
+    }
     config = run_wave.registered_identity_config(
-        temperature=0.6, seed=38101, upscale=4, per_game_s=60, concurrency=1)
+        temperature=0.6, seed=38101, upscale=4, per_game_s=60, concurrency=1,
+        server_identity_v1=server_identity,
+    )
     system_prompt = "test immutable system prompt"
     config["system_prompt_sha256"] = hashlib.sha256(system_prompt.encode()).hexdigest()
     arm = screen.ArmExpectation(
@@ -2273,6 +2333,9 @@ def test_zero_gpu_pc_main_json_is_ineligible_through_production_summary(
     monkeypatch.setitem(sys.modules, "taaf.game_api", game_api)
 
     class ModelsResponse:
+        def __init__(self, payload):
+            self.payload = payload
+
         def __enter__(self):
             return self
 
@@ -2280,14 +2343,21 @@ def test_zero_gpu_pc_main_json_is_ineligible_through_production_summary(
             return False
 
         def read(self):
-            return json.dumps({"data": [{
-                "id": model, "owned_by": "PRIVATE OWNER", "root": "SECRET ROOT",
-            }]}).encode()
+            return json.dumps(self.payload).encode()
+
+    def serving_response(request, *args, **kwargs):
+        url = request.full_url if hasattr(request, "full_url") else str(request)
+        if url.endswith("/identity"):
+            return ModelsResponse(server_identity)
+        return ModelsResponse({"data": [{
+            "id": model, "owned_by": "PRIVATE OWNER", "root": "SECRET ROOT",
+        }]})
 
     monkeypatch.setenv("LOCAL_ANALYZER_BASE_URL", endpoint)
     monkeypatch.setenv("LOCAL_ANALYZER_MODEL_ID", model)
+    monkeypatch.setenv("LOCAL_ANALYZER_API_KEY", "fixture-only-secret")
     monkeypatch.setenv("ARC_ENVIRONMENTS_DIR", str(tmp_path))
-    monkeypatch.setattr(driver._pc_urlreq, "urlopen", lambda *args, **kwargs: ModelsResponse())
+    monkeypatch.setattr(driver._pc_urlreq, "urlopen", serving_response)
     monkeypatch.setattr(driver, "_pc_verify_arm_env", lambda *args: {})
     monkeypatch.setattr(driver, "_pc_patch_proof", lambda: {"complete": True})
     monkeypatch.setattr(driver, "_pc_animation_probe", lambda *args: {"present": False})
@@ -2337,7 +2407,7 @@ def test_zero_gpu_pc_main_json_is_ineligible_through_production_summary(
     assert emitted["identity"]["code"] == {
         phase: hashes for phase in ("pre_setup", "post_construction", "post_run")}
     assert emitted["identity"]["request_sample"]["payload"]["seed"] == 38101
-    assert summary["status"] == "ineligible", summary
+    assert summary["status"] == "complete_valid", summary
     serialized = json.dumps(emitted)
     for secret in ("PRIVATE PROMPT", "PRIVATE OWNER", "SECRET ROOT", "Bearer secret"):
         assert secret not in serialized
@@ -2457,7 +2527,9 @@ def test_controlled_block_rejects_mutated_or_copied_control_identity(
     }), encoding="utf-8")
 
     with pytest.raises(ValueError):
-        run_wave.load_arm_provenance(manifest_path, "A")
+        run_wave.load_arm_provenance(
+            manifest_path, "A", screen.canonical_block_contract_sha256(mutated),
+        )
 
 
 def test_install_env_rejects_ambient_request_control_drift_before_harness_setup(
@@ -2510,9 +2582,11 @@ def test_host_preflight_uses_exact_runner_before_network(
         return subprocess.CompletedProcess(argv, 0, stdout="host setup OK\n")
 
     monkeypatch.setattr(screen.subprocess, "run", fake_run)
-    screen.preflight_host(spec)
+    screen.preflight_host(spec, "a" * 64)
 
-    assert observed["argv"] == [*spec.argv, "--host-check"]
+    assert observed["argv"] == [
+        *spec.argv, "--expected-block-contract-sha256", "a" * 64, "--host-check",
+    ]
     assert observed["cwd"] == screen.REPO
     assert observed["env"]["ARC3_WAVE_SERVED_MODEL"] == screen.QWEN38_MODEL
 
@@ -3652,7 +3726,10 @@ def test_b2_run_block_transports_seed_only_in_runtime_argv_and_intended_fd(
     }
     runtime_argv, kwargs = popen_calls[0]
     assert runtime_argv[:len(specs[0].argv)] == list(specs[0].argv)
-    assert runtime_argv[len(specs[0].argv)] == "--attestation-seed-fd"
+    assert runtime_argv[len(specs[0].argv):len(specs[0].argv) + 2] == [
+        "--expected-block-contract-sha256", "0" * 64,
+    ]
+    assert runtime_argv[len(specs[0].argv) + 2] == "--attestation-seed-fd"
     read_fd = int(runtime_argv[-1])
     assert kwargs["close_fds"] is True
     assert kwargs["pass_fds"] == (read_fd,)
@@ -3734,7 +3811,9 @@ def test_b2_legacy_run_block_uses_exact_argv_without_descriptor_transport(
     monkeypatch.setattr(screen.subprocess, "Popen", fake_popen)
 
     assert screen.run_block([spec]) == {spec.name: 0}
-    assert calls[0][0] == list(spec.argv)
+    assert calls[0][0] == [
+        *spec.argv, "--expected-block-contract-sha256", "0" * 64,
+    ]
     assert "pass_fds" not in calls[0][1]
     assert "close_fds" not in calls[0][1]
 
@@ -4299,6 +4378,11 @@ def _b2_assert_authorities_burned(authorities: list[object]) -> None:
             authority.raw_seed_once()
 
 
+def _b2_stub_manifest(root, specs, **kwargs):
+    kwargs["parent_anchor_out"]["block_contract_sha256"] = "a" * 64
+    return root / "screen_manifest.json"
+
+
 def test_b2_controller_manifest_failure_discards_all_precommitted_authorities(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4351,7 +4435,7 @@ def test_b2_controller_preflight_failure_discards_all_unused_authorities(
     monkeypatch.setenv("ARC3_VLLM_TOKEN", "test-placeholder")
     monkeypatch.setattr(screen, "generate_arm_signer", factory, raising=False)
     monkeypatch.setattr(
-        screen, "write_manifest", lambda root, specs, **kwargs: root / "screen_manifest.json",
+        screen, "write_manifest", _b2_stub_manifest,
     )
     monkeypatch.setattr(
         screen, "load_block_expectation", lambda root: SimpleNamespace(arms=()),
@@ -4359,14 +4443,14 @@ def test_b2_controller_preflight_failure_discards_all_unused_authorities(
     if failure_point == "host":
         monkeypatch.setattr(
             screen, "preflight_host",
-            lambda spec: (_ for _ in ()).throw(RuntimeError("host preflight detail")),
+            lambda *args: (_ for _ in ()).throw(RuntimeError("host preflight detail")),
         )
         monkeypatch.setattr(
             screen, "preflight_qwen38",
             lambda *args, **kwargs: pytest.fail("remote preflight ran after host failure"),
         )
     else:
-        monkeypatch.setattr(screen, "preflight_host", lambda spec: None)
+        monkeypatch.setattr(screen, "preflight_host", lambda *args: None)
         monkeypatch.setattr(
             screen, "preflight_qwen38",
             lambda *args, **kwargs: (_ for _ in ()).throw(
@@ -4404,6 +4488,7 @@ def test_b2_stage1_main_precommits_public_contracts_and_hands_same_authorities_t
         return authority
 
     def write_manifest(root, specs, **kwargs):
+        kwargs["parent_anchor_out"]["block_contract_sha256"] = "a" * 64
         assert len(created) == len(specs) == 4
         for spec in specs:
             contract = _b2_find_public_contract(spec.__dict__)
@@ -4411,7 +4496,8 @@ def test_b2_stage1_main_precommits_public_contracts_and_hands_same_authorities_t
             manifest_contracts[spec.name] = contract
         return root / "screen_manifest.json"
 
-    def run_block(specs, *, signing_authorities):
+    def run_block(specs, *, expected_block_contract_sha256, signing_authorities):
+        assert expected_block_contract_sha256 == "a" * 64
         handed_off.update(signing_authorities)
         return {spec.name: 9 for spec in specs}
 
@@ -4421,7 +4507,7 @@ def test_b2_stage1_main_precommits_public_contracts_and_hands_same_authorities_t
     monkeypatch.setattr(
         screen, "load_block_expectation", lambda root: SimpleNamespace(arms=()),
     )
-    monkeypatch.setattr(screen, "preflight_host", lambda spec: None)
+    monkeypatch.setattr(screen, "preflight_host", lambda *args: None)
     monkeypatch.setattr(screen, "preflight_qwen38", lambda *args, **kwargs: None)
     monkeypatch.setattr(screen, "run_block", run_block)
 
@@ -4454,7 +4540,7 @@ def test_b2_stage1_dry_run_discards_every_precommitted_authority(
 
     monkeypatch.setattr(screen, "generate_arm_signer", factory, raising=False)
     monkeypatch.setattr(
-        screen, "write_manifest", lambda root, specs, **kwargs: root / "screen_manifest.json",
+        screen, "write_manifest", _b2_stub_manifest,
     )
     monkeypatch.setattr(
         screen, "load_block_expectation", lambda root: SimpleNamespace(arms=()),
@@ -4482,12 +4568,12 @@ def test_b2_legacy_main_never_generates_or_hands_off_signing_authorities(
         raising=False,
     )
     monkeypatch.setattr(
-        screen, "write_manifest", lambda root, specs, **kwargs: root / "screen_manifest.json",
+        screen, "write_manifest", _b2_stub_manifest,
     )
     monkeypatch.setattr(
         screen, "load_block_expectation", lambda root: SimpleNamespace(arms=()),
     )
-    monkeypatch.setattr(screen, "preflight_host", lambda spec: None)
+    monkeypatch.setattr(screen, "preflight_host", lambda *args: None)
     monkeypatch.setattr(screen, "preflight_qwen38", lambda *args, **kwargs: None)
 
     def run_block(*args, **kwargs):
@@ -4502,7 +4588,7 @@ def test_b2_legacy_main_never_generates_or_hands_off_signing_authorities(
         "--output-root", str(tmp_path),
     ]) == 2
     assert len(run_calls) == 1
-    assert run_calls[0][1] == {}
+    assert run_calls[0][1] == {"expected_block_contract_sha256": "a" * 64}
 
 
 def test_b2_mixed_shipped_and_base_legacy_block_keeps_exact_popen_path(
@@ -4523,7 +4609,10 @@ def test_b2_mixed_shipped_and_base_legacy_block_keeps_exact_popen_path(
     monkeypatch.setattr(screen.subprocess, "Popen", fake_popen)
 
     assert screen.run_block(specs) == {spec.name: 0 for spec in specs}
-    assert [argv for argv, _ in calls] == [list(spec.argv) for spec in specs]
+    assert [argv for argv, _ in calls] == [
+        [*spec.argv, "--expected-block-contract-sha256", "0" * 64]
+        for spec in specs
+    ]
     for spec, (_, kwargs) in zip(specs, calls, strict=True):
         assert kwargs["cwd"] == screen.REPO
         assert kwargs["env"] == {**os.environ, **spec.env}
@@ -4549,7 +4638,7 @@ def test_b2_legacy_controller_preserves_manifest_and_preflight_exception_identit
             lambda *args, **kwargs: (_ for _ in ()).throw(injected),
         )
     else:
-        monkeypatch.setattr(screen, "write_manifest", lambda *args, **kwargs: tmp_path / "manifest.json")
+        monkeypatch.setattr(screen, "write_manifest", _b2_stub_manifest)
         monkeypatch.setattr(screen, "load_block_expectation", lambda *args: SimpleNamespace(arms=()))
         monkeypatch.setattr(
             screen, "preflight_host",
@@ -4679,8 +4768,10 @@ def test_b2_child_parser_exposes_explicit_attestation_descriptor_selector(
     with pytest.raises(SystemExit) as caught:
         run_wave.main(["--help"])
 
+    output = capsys.readouterr().out
     assert caught.value.code == 0
-    assert "--attestation-seed-fd" in capsys.readouterr().out
+    assert "--attestation-seed-fd" in output
+    assert "--expected-block-contract-sha256" in output
 
 
 def _b2_child_provenance(tmp_path: Path, public: dict[str, object]) -> dict[str, object]:
@@ -4703,6 +4794,7 @@ def _b2_child_argv(tmp_path: Path, descriptors: list[int], *, host_check: bool =
     argv = [
         "--arm", "stage1", "--base-url", "https://example--q38.modal.run/v1",
         "--token", "test-placeholder", "--contract-manifest", str(tmp_path / "manifest.json"),
+        "--expected-block-contract-sha256", "a" * 64,
         "--experimental-arm", "control", "--out", str(tmp_path / "arm"),
         "--skip-preflight",
     ]

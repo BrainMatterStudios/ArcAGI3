@@ -80,6 +80,33 @@ def test_realized_identity_hashes_selected_bytes_and_runtime(
     }
 
 
+def test_expected_identity_is_deterministically_derived_from_pinned_snapshot_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve = _load("qwen38_identity_serve_expected", "modal_vllm_serve_qwen38.py")
+    snapshot = tmp_path / "snapshots" / serve.HF_MODEL_REVISION
+    snapshot.mkdir(parents=True)
+    tokenizer = b'{"model":{"type":"BPE"}}\n'
+    template = "{% for message in messages %}{{ message.content }}{% endfor %}"
+    (snapshot / "tokenizer.json").write_bytes(tokenizer)
+    (snapshot / "tokenizer_config.json").write_text(
+        json.dumps({"chat_template": template}), encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        serve.importlib.metadata, "version",
+        lambda distribution: pytest.fail(f"live package lookup: {distribution}"),
+    )
+
+    first = serve.derive_expected_server_identity_v1(str(snapshot))
+    second = serve.derive_expected_server_identity_v1(str(snapshot))
+
+    assert first == second == {
+        **_identity(),
+        "tokenizer_sha256": hashlib.sha256(tokenizer).hexdigest(),
+        "chat_template_sha256": hashlib.sha256(template.encode("utf-8")).hexdigest(),
+    }
+
+
 def test_realized_identity_rejects_revision_drift_before_serving(tmp_path: Path) -> None:
     serve = _load("qwen38_identity_serve_drift", "modal_vllm_serve_qwen38.py")
     snapshot = tmp_path / "snapshots" / ("0" * 40)
@@ -126,6 +153,30 @@ def test_identity_endpoint_is_authenticated_and_returns_only_allowlisted_identit
     serialized = allowed[0][1].decode("ascii")
     for forbidden in ("top-secret", "Authorization", "Bearer", "http://", "TOKEN"):
         assert forbidden not in serialized
+
+
+@pytest.mark.parametrize("authorization", [
+    "Basic top-secret",
+    "Bearer",
+    "Bearer top-secret-suffix",
+    "Bearertop-secret",
+    "Bearer  top-secret",
+])
+def test_identity_endpoint_rejects_malformed_or_nonexact_bearer_credentials(
+    authorization: str,
+) -> None:
+    serve = _load(
+        "qwen38_identity_serve_auth_malformed_" + hashlib.sha256(
+            authorization.encode()).hexdigest()[:8],
+        "modal_vllm_serve_qwen38.py",
+    )
+    handler, replies = _handler(
+        serve, "top-secret", _identity(), authorization=authorization,
+    )
+
+    handler._handle()
+
+    assert replies == [(401, b'{"error":"unauthorized"}', "application/json")]
 
 
 def test_proxy_errors_are_generic_and_do_not_echo_backend_exception(
@@ -175,6 +226,29 @@ def test_driver_rejects_server_identity_container_subclasses(mutation) -> None:
 
     with pytest.raises(ValueError, match="server identity is invalid"):
         driver._pc_validated_server_identity(mutation(_identity()))
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda value, subclass: value.update({"reasoning_parser": subclass("qwen3")}),
+    lambda value, subclass: value["runtime_versions"].update({
+        "vllm": subclass("0.19.0"),
+    }),
+    lambda value, subclass: value.update({"kv_cache_dtype": subclass("auto")}),
+    lambda value, subclass: value.update({
+        subclass("reasoning_parser"): value.pop("reasoning_parser"),
+    }),
+])
+def test_driver_rejects_server_identity_scalar_and_key_subclasses(mutation) -> None:
+    driver = _load(
+        "qwen38_identity_driver_scalar_subclass",
+        "../submission/_ab_patch_closure/pc_driver.py",
+    )
+    subclass = type("StringSubclass", (str,), {})
+    value = _identity()
+    mutation(value, subclass)
+
+    with pytest.raises(ValueError, match="server identity is invalid"):
+        driver._pc_validated_server_identity(value)
 
 
 def test_driver_rejects_realized_revision_drift_without_leaking_auth_or_url(

@@ -210,28 +210,37 @@ def validated_server_identity_v1(value: object) -> dict[str, object]:
         "runtime_versions", "reasoning_parser", "tool_parser",
         "default_chat_template_kwargs", "max_model_len", "kv_cache_dtype", "mtp",
     }
-    if type(value) is not dict or set(value) != required:
+    if (type(value) is not dict or set(value) != required
+            or any(type(key) is not str for key in value)):
         raise ValueError("server identity is invalid")
     digest = lambda item: (type(item) is str and len(item) == 64
                            and all(char in "0123456789abcdef" for char in item))
     runtime = value.get("runtime_versions")
     kwargs = value.get("default_chat_template_kwargs")
     mtp = value.get("mtp")
-    if (value.get("model_revision") != QWEN38_MODEL_REVISION
+    if (type(value.get("model_revision")) is not str
+            or value.get("model_revision") != QWEN38_MODEL_REVISION
             or not digest(value.get("tokenizer_sha256"))
             or not digest(value.get("chat_template_sha256"))
             or type(runtime) is not dict
+            or any(type(key) is not str for key in runtime)
+            or any(type(item) is not str for item in runtime.values())
             or runtime != {
                 "vllm": "0.19.0", "torch": "2.10.0", "flashinfer": "0.6.6"}
+            or type(value.get("reasoning_parser")) is not str
             or value.get("reasoning_parser") != "qwen3"
+            or type(value.get("tool_parser")) is not str
             or value.get("tool_parser") != "qwen3_coder"
             or type(kwargs) is not dict
+            or any(type(key) is not str for key in kwargs)
             or set(kwargs) != {"preserve_thinking"}
             or kwargs.get("preserve_thinking") is not True
             or type(value.get("max_model_len")) is not int
             or value.get("max_model_len") != 65536
+            or type(value.get("kv_cache_dtype")) is not str
             or value.get("kv_cache_dtype") != "auto"
             or type(mtp) is not dict
+            or any(type(key) is not str for key in mtp)
             or set(mtp) != {"enabled", "num_speculative_tokens"}
             or mtp.get("enabled") is not False
             or type(mtp.get("num_speculative_tokens")) is not int
@@ -1194,7 +1203,10 @@ def run_with_deadline_observation(
             raise restore_failure
 
 
-def load_arm_provenance(manifest_path: Path, experimental_arm: str) -> dict[str, object]:
+def load_arm_provenance(
+    manifest_path: Path, experimental_arm: str,
+    expected_block_contract_sha256: str,
+) -> dict[str, object]:
     """Load immutable IDs and expectations; CLI arguments never supply them."""
     try:
         from qwen38_result_contract import (  # type: ignore[import-not-found]
@@ -1208,6 +1220,13 @@ def load_arm_provenance(manifest_path: Path, experimental_arm: str) -> dict[str,
     block = block_expectation_from_dict(payload["contract"])
     validate_request_control_block(block)
     block_digest = canonical_block_contract_sha256(block)
+    if (type(expected_block_contract_sha256) is not str
+            or len(expected_block_contract_sha256) != 64
+            or any(char not in "0123456789abcdef"
+                   for char in expected_block_contract_sha256)):
+        raise RuntimeError("parent anchor is invalid")
+    if block_digest != expected_block_contract_sha256:
+        raise RuntimeError("block contract does not match parent anchor")
     if payload.get("schema_version") != 2:
         raise RuntimeError("manifest schema version is invalid")
     if payload.get("block_contract_schema_version") != 1:
@@ -1592,6 +1611,10 @@ def _main_impl(
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--contract-manifest", type=Path,
                         help="immutable screen manifest written before launch")
+    parser.add_argument(
+        "--expected-block-contract-sha256", required=True,
+        help="parent-issued launch anchor for the immutable block contract",
+    )
     parser.add_argument("--experimental-arm",
                         help="experimental arm name in --contract-manifest")
     parser.add_argument("--games", default="",
@@ -1617,7 +1640,9 @@ def _main_impl(
         parser.error("--contract-manifest and --experimental-arm are required")
     try:
         provenance = load_arm_provenance(
-            args.contract_manifest, args.experimental_arm)
+            args.contract_manifest, args.experimental_arm,
+            args.expected_block_contract_sha256,
+        )
     except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
         parser.error(f"cannot load immutable arm provenance: {exc}")
     if provenance["runner_arm"] != args.arm:

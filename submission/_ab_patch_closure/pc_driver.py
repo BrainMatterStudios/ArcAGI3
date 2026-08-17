@@ -292,7 +292,7 @@ def _pc_compact_snapshot():
 # --- serving probe --------------------------------------------------------------
 
 
-def _pc_effective_config(tool_agent_module, solver, upscale):
+def _pc_effective_config(tool_agent_module, solver, upscale, server_identity_v1=None):
     """Snapshot values from imported analyzer objects, not intended env text."""
     max_output = int(getattr(tool_agent_module, "_LOCAL_ANALYZER_MAX_OUTPUT", 0))
     tool_steps = int(getattr(tool_agent_module, "_LOCAL_ANALYZER_TOOL_STEPS", 0))
@@ -366,6 +366,9 @@ def _pc_effective_config(tool_agent_module, solver, upscale):
             "stage1_schema_version": installation.get("schema_version"),
             "stage1_source_sha256": installation.get("source_sha256"),
         })
+    if server_identity_v1 is not None:
+        config["server_identity_v1"] = _pc_validated_server_identity(
+            server_identity_v1)
     return config
 
 
@@ -1068,7 +1071,8 @@ def _pc_validated_server_identity(value):
         "runtime_versions", "reasoning_parser", "tool_parser",
         "default_chat_template_kwargs", "max_model_len", "kv_cache_dtype", "mtp",
     }
-    valid = type(value) is dict and set(value) == keys
+    valid = (type(value) is dict and set(value) == keys
+             and all(type(key) is str for key in value))
     if valid:
         digest = lambda item: (type(item) is str and len(item) == 64
                                and all(char in "0123456789abcdef" for char in item))
@@ -1079,6 +1083,7 @@ def _pc_validated_server_identity(value):
                  and digest(value.get("chat_template_sha256"))
                  and type(value.get("runtime_versions")) is dict
                  and set(value["runtime_versions"]) == {"vllm", "torch", "flashinfer"}
+                 and all(type(key) is str for key in value["runtime_versions"])
                  and all(type(item) is str and item
                          for item in value["runtime_versions"].values())
                  and type(value.get("reasoning_parser")) is str
@@ -1086,6 +1091,8 @@ def _pc_validated_server_identity(value):
                  and type(value.get("tool_parser")) is str
                  and bool(value["tool_parser"])
                  and type(value.get("default_chat_template_kwargs")) is dict
+                 and all(type(key) is str
+                         for key in value["default_chat_template_kwargs"])
                  and value["default_chat_template_kwargs"] == {
                      "preserve_thinking": True}
                  and type(value.get("max_model_len")) is int
@@ -1094,6 +1101,7 @@ def _pc_validated_server_identity(value):
                  and bool(value["kv_cache_dtype"])
                  and type(value.get("mtp")) is dict
                  and set(value["mtp"]) == {"enabled", "num_speculative_tokens"}
+                 and all(type(key) is str for key in value["mtp"])
                  and type(value["mtp"].get("enabled")) is bool
                  and type(value["mtp"].get("num_speculative_tokens")) is int
                  and value["mtp"]["num_speculative_tokens"] >= 0)
@@ -1687,7 +1695,8 @@ async def _pc_main_impl(bm, target, working_dir, arm, arm_env, hypothesis, geome
             if hasattr(wave_bm.solver, "concurrency"):
                 wave_bm.solver.concurrency = int(geometry["concurrency"])
             identity["config"] = _pc_effective_config(
-                _ta, wave_bm.solver, _vision.current_grid_image_upscale())
+                _ta, wave_bm.solver, _vision.current_grid_image_upscale(),
+                identity["serving"].get("realized"))
             identity["model"] = identity["config"]["model"]
             arm_root = provenance.get("arm_root", working_dir)
             identity["runtime"] = {
@@ -1723,7 +1732,8 @@ async def _pc_main_impl(bm, target, working_dir, arm, arm_env, hypothesis, geome
             if sessions:
                 played_solver = sessions[0].solver
                 identity["config"] = _pc_effective_config(
-                    _ta, played_solver, _vision.current_grid_image_upscale())
+                    _ta, played_solver, _vision.current_grid_image_upscale(),
+                    identity["serving"].get("realized"))
                 effective_model = getattr(
                     getattr(sessions[0].analyzer, "_model", None), "model_id", None)
                 if effective_model:

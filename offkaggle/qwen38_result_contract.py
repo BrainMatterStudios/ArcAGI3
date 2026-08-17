@@ -74,7 +74,8 @@ def _valid_server_identity_v1(value: Any) -> bool:
         "runtime_versions", "reasoning_parser", "tool_parser",
         "default_chat_template_kwargs", "max_model_len", "kv_cache_dtype", "mtp",
     }
-    if type(value) is not dict or set(value) != keys:
+    if (type(value) is not dict or set(value) != keys
+            or any(type(key) is not str for key in value)):
         return False
     digest = lambda item: (type(item) is str and len(item) == 64
                            and all(char in "0123456789abcdef" for char in item))
@@ -82,22 +83,30 @@ def _valid_server_identity_v1(value: Any) -> bool:
     kwargs = value.get("default_chat_template_kwargs")
     mtp = value.get("mtp")
     return bool(
-        value.get("model_revision")
+        type(value.get("model_revision")) is str
+        and value.get("model_revision")
         == "017b9c7af6b5689d5dd426a76e0bc077eb5ca20a"
         and digest(value.get("tokenizer_sha256"))
         and digest(value.get("chat_template_sha256"))
         and type(runtime) is dict
+        and all(type(key) is str for key in runtime)
+        and all(type(item) is str for item in runtime.values())
         and runtime == {
             "vllm": "0.19.0", "torch": "2.10.0", "flashinfer": "0.6.6"}
+        and type(value.get("reasoning_parser")) is str
         and value.get("reasoning_parser") == "qwen3"
+        and type(value.get("tool_parser")) is str
         and value.get("tool_parser") == "qwen3_coder"
         and type(kwargs) is dict
+        and all(type(key) is str for key in kwargs)
         and set(kwargs) == {"preserve_thinking"}
         and kwargs.get("preserve_thinking") is True
         and type(value.get("max_model_len")) is int
         and value.get("max_model_len") == 65536
+        and type(value.get("kv_cache_dtype")) is str
         and value.get("kv_cache_dtype") == "auto"
         and type(mtp) is dict
+        and all(type(key) is str for key in mtp)
         and set(mtp) == {"enabled", "num_speculative_tokens"}
         and mtp.get("enabled") is False
         and type(mtp.get("num_speculative_tokens")) is int

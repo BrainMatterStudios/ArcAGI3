@@ -669,11 +669,19 @@ def manifest_for(
 
 def write_manifest(
     output_root: Path, specs: list[LaunchSpec], *, server_identity_v1: object | None = None,
+    expectation: BlockExpectation | None = None,
+    parent_anchor_out: dict[str, str] | None = None,
 ) -> Path:
     output_root.mkdir(parents=True, exist_ok=True)
     path = output_root / "screen_manifest.json"
-    expectation = build_block_expectation(
-        specs, server_identity_v1=server_identity_v1)
+    if expectation is None:
+        expectation = build_block_expectation(
+            specs, server_identity_v1=server_identity_v1)
+    elif server_identity_v1 is not None:
+        raise ValueError("prepared expectation cannot be combined with server identity")
+    parent_anchor = canonical_block_contract_sha256(expectation)
+    if parent_anchor_out is not None:
+        parent_anchor_out["block_contract_sha256"] = parent_anchor
     create_running_state(expectation, output_root / "screen_summary.json")
     atomic_write_json(path, manifest_for(specs, expectation))
     return path
@@ -811,12 +819,19 @@ def preflight_qwen38(base_url: str, token: str, timeout_s: float = 3600) -> None
     print("[screen] exact Qwen3.8 model and Python tool transport: OK", flush=True)
 
 
-def preflight_host(spec: LaunchSpec) -> None:
+def preflight_host(
+    spec: LaunchSpec, expected_block_contract_sha256: str | None = None,
+) -> None:
     """Exercise the exact runner/interpreter before waking remote GPU compute."""
     env = os.environ.copy()
     env.update(spec.env)
     completed = subprocess.run(
-        [*spec.argv, "--host-check"],
+        [
+            *spec.argv,
+            "--expected-block-contract-sha256",
+            expected_block_contract_sha256 or ("0" * 64),
+            "--host-check",
+        ],
         cwd=REPO,
         env=env,
         stdout=subprocess.PIPE,
@@ -830,7 +845,9 @@ def preflight_host(spec: LaunchSpec) -> None:
     print("[screen] local runner host preflight: OK", flush=True)
 
 
-def _run_legacy_block(specs: list[LaunchSpec]) -> dict[str, int]:
+def _run_legacy_block(
+    specs: list[LaunchSpec], expected_block_contract_sha256: str,
+) -> dict[str, int]:
     processes: dict[str, tuple[subprocess.Popen[str], Any]] = {}
     try:
         for spec in specs:
@@ -840,7 +857,11 @@ def _run_legacy_block(specs: list[LaunchSpec]) -> dict[str, int]:
             env = os.environ.copy()
             env.update(spec.env)
             process = subprocess.Popen(
-                list(spec.argv),
+                [
+                    *spec.argv,
+                    "--expected-block-contract-sha256",
+                    expected_block_contract_sha256,
+                ],
                 cwd=REPO,
                 env=env,
                 stdout=log_handle,
@@ -933,6 +954,8 @@ def _validate_launch_spec_roles(specs: list[LaunchSpec]) -> None:
 
 def run_block(
     specs: list[LaunchSpec],
+    *,
+    expected_block_contract_sha256: str | None = None,
     signing_authorities: Mapping[str, object] | None = None,
 ) -> dict[str, int]:
     try:
@@ -944,7 +967,7 @@ def run_block(
         spec for spec in specs if spec.attestation_public_contract is not None
     ]
     if not participating and signing_authorities is None:
-        return _run_legacy_block(specs)
+        return _run_legacy_block(specs, expected_block_contract_sha256 or ("0" * 64))
     authorities = signing_authorities if signing_authorities is not None else {}
     try:
         _validate_signing_authorities(specs, authorities)
@@ -970,7 +993,10 @@ def run_block(
                     "w", encoding="utf-8")
                 read_fd, write_fd = os.pipe()
                 runtime_argv = [
-                    *spec.argv, "--attestation-seed-fd", str(read_fd),
+                    *spec.argv,
+                    "--expected-block-contract-sha256",
+                    expected_block_contract_sha256 or ("0" * 64),
+                    "--attestation-seed-fd", str(read_fd),
                 ]
                 process = subprocess.Popen(
                     runtime_argv,
@@ -1148,9 +1174,18 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError("attestation authority preparation failed") from None
     try:
         try:
+            parent_anchor_out: dict[str, str] = {}
             manifest_path = write_manifest(
-                output_root, specs, server_identity_v1=server_identity_v1)
+                output_root, specs, server_identity_v1=server_identity_v1,
+                parent_anchor_out=parent_anchor_out,
+            )
+            parent_anchor = parent_anchor_out.get("block_contract_sha256")
+            if parent_anchor is None:
+                raise RuntimeError("manifest publisher omitted parent anchor")
             expectation = load_block_expectation(output_root)
+            if (type(expectation) is BlockExpectation
+                    and canonical_block_contract_sha256(expectation) != parent_anchor):
+                raise RuntimeError("published manifest differs from parent anchor")
         except BaseException:
             if authorities is None:
                 raise
@@ -1164,15 +1199,20 @@ def main(argv: list[str] | None = None) -> int:
         if not token:
             parser.error("ARC3_VLLM_TOKEN is required for --run-block")
         try:
-            preflight_host(specs[0])
+            preflight_host(specs[0], parent_anchor)
             preflight_qwen38(args.base_url, token, timeout_s=args.preflight_timeout)
         except BaseException:
             if authorities is None:
                 raise
             raise RuntimeError("screen preflight failed") from None
         statuses = (
-            run_block(specs, signing_authorities=authorities)
-            if authorities is not None else run_block(specs)
+            run_block(
+                specs, expected_block_contract_sha256=parent_anchor,
+                signing_authorities=authorities,
+            )
+            if authorities is not None else run_block(
+                specs, expected_block_contract_sha256=parent_anchor,
+            )
         )
         if any(status != 0 for status in statuses.values()):
             print(f"[screen] failed arm statuses: {statuses}", file=sys.stderr)
