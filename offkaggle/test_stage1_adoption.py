@@ -467,16 +467,17 @@ def test_receipt_backed_prior_reuse_and_creator_credit() -> None:
     item = _item()
     create = _update(0, [_add(item)])
     reuse = _update(1, [], used=["rule-1"], planned=[_action("UP")], predicted="avatar moves")
-    receipt = _receipt(item, reuse)
-    attempts = [_attempt(0), _attempt(1, 0), _attempt(1, 1)]
+    receipt = _receipt(item, reuse, turn_id=2, issued_sequence=203)
+    attempts = [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1)]
     turns = [
-        _turn(0, update=create),
-        _turn(1, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"]),
+        _turn(0),
+        _turn(1, update=create),
+        _turn(2, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"]),
     ]
     report = _evaluate(attempts, turns, [receipt])
     assert report.valid
-    assert report.direct_useful_turn_ids == ("session-a:1",)
-    assert report.retrospective_useful_turn_ids == ("session-a:0",)
+    assert report.direct_useful_turn_ids == ("session-a:2",)
+    assert report.retrospective_useful_turn_ids == ("session-a:1",)
     assert report.useful_turns == 2
 
 
@@ -485,7 +486,7 @@ def test_receipt_backed_prior_reuse_and_creator_credit() -> None:
     [
         lambda r, u, t: r.update(authority="fake"),
         lambda r, u, t: r.update(typed_state_revision=2),
-        lambda r, u, t: r.update(issued_sequence=191),
+        lambda r, u, t: r.update(issued_sequence=291),
         lambda r, u, t: r.update(item_id="foreign"),
         lambda r, u, t: r.update(result_digest="z" * 64),
         lambda r, u, t: r.update(canonical_args_digest="0" * 64),
@@ -498,12 +499,12 @@ def test_receipt_backed_prior_reuse_and_creator_credit() -> None:
 def test_forged_stale_late_foreign_or_action_mismatched_receipt_gets_no_credit(change) -> None:
     item = _item()
     reuse = _update(1, [], used=["rule-1"])
-    receipt = _receipt(item, reuse)
-    turn = _turn(1, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])
+    receipt = _receipt(item, reuse, turn_id=2, issued_sequence=203)
+    turn = _turn(2, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])
     change(receipt, reuse, turn)
     report = _evaluate(
-        [_attempt(0), _attempt(1, 0), _attempt(1, 1)],
-        [_turn(0, update=_update(0, [_add(item)])), turn],
+        [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1)],
+        [_turn(0), _turn(1, update=_update(0, [_add(item)])), turn],
         [receipt],
     )
     assert not report.direct_useful_turn_ids
@@ -526,15 +527,16 @@ def test_registry_receipts_are_one_use_and_turn_can_only_name_issued_receipts() 
     item = _item()
     reuse1 = _update(1, [], used=["rule-1"])
     reuse2 = _update(2, [], used=["rule-1"])
-    receipt = _receipt(item, reuse1)
-    attempts = [_attempt(0), _attempt(1, 0), _attempt(1, 1), _attempt(2, 0)]
+    receipt = _receipt(item, reuse1, turn_id=2, issued_sequence=203)
+    attempts = [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1), _attempt(3, 0)]
     turns = [
-        _turn(0, update=_update(0, [_add(item)])),
-        _turn(1, accepted_attempt=1, update=reuse1, receipt_ids=["receipt-1"]),
-        _turn(2, update=reuse2, receipt_ids=["receipt-1"]),
+        _turn(0),
+        _turn(1, update=_update(0, [_add(item)])),
+        _turn(2, accepted_attempt=1, update=reuse1, receipt_ids=["receipt-1"]),
+        _turn(3, update=reuse2, receipt_ids=["receipt-1"]),
     ]
     assert not _evaluate(attempts, turns, [receipt]).valid
-    turns[2]["receipt_ids"] = ["not-issued"]
+    turns[3]["receipt_ids"] = ["not-issued"]
     assert not _evaluate(attempts, turns, [receipt]).valid
 
 
@@ -569,10 +571,10 @@ def test_registry_envelope_is_tamper_evident_and_exact() -> None:
 def test_unused_issued_receipt_is_rejected_by_exact_registry_consumption() -> None:
     item = _item()
     reuse = _update(1, [], used=["rule-1"])
-    receipt = _receipt(item, reuse)
+    receipt = _receipt(item, reuse, turn_id=2, issued_sequence=203)
     report = _evaluate(
-        [_attempt(0), _attempt(1, 0), _attempt(1, 1)],
-        [_turn(0, update=_update(0, [_add(item)])), _turn(1, accepted_attempt=1, update=reuse)],
+        [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1)],
+        [_turn(0), _turn(1, update=_update(0, [_add(item)])), _turn(2, accepted_attempt=1, update=reuse)],
         [receipt],
     )
     assert not report.valid
@@ -624,14 +626,16 @@ def test_typed_state_and_evidence_snapshot_revisions_are_independent_domains() -
         reuse,
         typed_state_revision=1,
         evidence_snapshot_revision=17,
+        turn_id=2,
+        issued_sequence=203,
     )
     report = _evaluate(
-        [_attempt(0), _attempt(1, 0), _attempt(1, 1)],
-        [_turn(0, update=_update(0, [_add(item)])), _turn(1, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
+        [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1)],
+        [_turn(0), _turn(1, update=_update(0, [_add(item)])), _turn(2, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
         [receipt],
     )
     assert report.valid
-    assert report.direct_useful_turn_ids == ("session-a:1",)
+    assert report.direct_useful_turn_ids == ("session-a:2",)
 
 
 def test_session_is_bound_to_exactly_one_game_across_all_evidence() -> None:
@@ -645,10 +649,10 @@ def test_session_is_bound_to_exactly_one_game_across_all_evidence() -> None:
 def test_update_applies_before_reuse_so_same_update_retract_has_no_credit() -> None:
     item = _item()
     reuse = _update(1, [_retract("rule-1")], used=["rule-1"])
-    receipt = _receipt(item, reuse)
+    receipt = _receipt(item, reuse, turn_id=2, issued_sequence=203)
     report = _evaluate(
-        [_attempt(0), _attempt(1, 0), _attempt(1, 1)],
-        [_turn(0, update=_update(0, [_add(item)])), _turn(1, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
+        [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1)],
+        [_turn(0), _turn(1, update=_update(0, [_add(item)])), _turn(2, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
         [receipt],
     )
     assert report.valid
@@ -659,19 +663,20 @@ def test_same_identity_amend_and_explicit_typed_supersession_preserve_ancestry()
     original = _item()
     amended = _item(evidence=[0])
     replacement = _item("rule-2", statement="up reliably moves avatar")
-    attempts = [_attempt(0), _attempt(1), _attempt(2), _attempt(3, 0), _attempt(3, 1)]
+    attempts = [_attempt(0), _attempt(1), _attempt(2), _attempt(3), _attempt(4, 0), _attempt(4, 1)]
     reuse = _update(3, [], used=["rule-2"], planned=[_action("UP")], predicted="moves up")
-    receipt = _receipt(replacement, reuse, turn_id=3, typed_state_revision=3, issued_sequence=303)
+    receipt = _receipt(replacement, reuse, turn_id=4, typed_state_revision=3, issued_sequence=403)
     turns = [
-        _turn(0, update=_update(0, [_add(original)])),
-        _turn(1, update=_update(1, [_amend(amended)])),
-        _turn(2, update=_update(2, [_add(replacement, supersedes=["rule-1"])])),
-        _turn(3, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"], actions=[_action("UP")]),
+        _turn(0),
+        _turn(1, update=_update(0, [_add(original)])),
+        _turn(2, update=_update(1, [_amend(amended)])),
+        _turn(3, update=_update(2, [_add(replacement, supersedes=["rule-1"])])),
+        _turn(4, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"], actions=[_action("UP")]),
     ]
     report = _evaluate(attempts, turns, [receipt])
     assert report.valid
-    assert report.direct_useful_turn_ids == ("session-a:3",)
-    assert report.retrospective_useful_turn_ids == ("session-a:0", "session-a:1", "session-a:2")
+    assert report.direct_useful_turn_ids == ("session-a:4",)
+    assert report.retrospective_useful_turn_ids == ("session-a:1", "session-a:2", "session-a:3")
 
 
 def test_identity_changing_amend_requires_supersedes_current_and_clear_level_removes_item() -> None:
@@ -679,8 +684,8 @@ def test_identity_changing_amend_requires_supersedes_current_and_clear_level_rem
     changed = _item(statement="down moves avatar", scope="level")
     changed["condition"] = "down"
     bad = _evaluate(
-        [_attempt(0), _attempt(1)],
-        [_turn(0, update=_update(0, [_add(level_item)])), _turn(1, update=_update(1, [_amend(changed)]))],
+        [_attempt(0), _attempt(1), _attempt(2)],
+        [_turn(0), _turn(1, update=_update(0, [_add(level_item)])), _turn(2, update=_update(1, [_amend(changed)]))],
     )
     assert not bad.valid
 
@@ -689,15 +694,16 @@ def test_identity_changing_amend_requires_supersedes_current_and_clear_level_rem
         "reason": "level_transition",
         "base_revision": 1,
         "new_revision": 2,
-        "applied_sequence": 93,
+        "applied_sequence": 193,
         "authority_event_id": None,
     }
     reuse = _update(2, [], used=["rule-1"])
     report = _evaluate(
-        [_attempt(0), _attempt(1, 0), _attempt(1, 1)],
+        [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1)],
         [
-            _turn(0, update=_update(0, [_add(level_item)]), lifecycle=[clear]),
-            _turn(1, accepted_attempt=1, update=reuse),
+            _turn(0),
+            _turn(1, update=_update(0, [_add(level_item)]), lifecycle=[clear]),
+            _turn(2, accepted_attempt=1, update=reuse),
         ],
     )
     assert not report.valid  # accepted typed update cannot name an inactive cleared ID
@@ -707,37 +713,40 @@ def test_identity_changing_amend_with_explicit_marker_preserves_ancestry_until_r
     original = _item()
     changed = _item(statement="up moves avatar exactly one cell")
     reuse = _update(2, [], used=["rule-1"])
-    receipt = _receipt(changed, reuse, turn_id=2, typed_state_revision=2, issued_sequence=203)
+    receipt = _receipt(changed, reuse, turn_id=3, typed_state_revision=2, issued_sequence=303)
     report = _evaluate(
-        [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1)],
+        [_attempt(0), _attempt(1), _attempt(2), _attempt(3, 0), _attempt(3, 1)],
         [
-            _turn(0, update=_update(0, [_add(original)])),
-            _turn(1, update=_update(1, [_amend(changed, supersedes_current=True)])),
-            _turn(2, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"]),
+            _turn(0),
+            _turn(1, update=_update(0, [_add(original)])),
+            _turn(2, update=_update(1, [_amend(changed, supersedes_current=True)])),
+            _turn(3, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"]),
         ],
         [receipt],
     )
     assert report.valid
-    assert report.retrospective_useful_turn_ids == ("session-a:0", "session-a:1")
+    assert report.retrospective_useful_turn_ids == ("session-a:1", "session-a:2")
 
 
 def test_tombstone_and_reid_duplicate_are_rejected_by_actual_typed_ledger_replay() -> None:
     item = _item()
     tombstone = _evaluate(
-        [_attempt(0), _attempt(1), _attempt(2)],
+        [_attempt(0), _attempt(1), _attempt(2), _attempt(3)],
         [
-            _turn(0, update=_update(0, [_add(item)])),
-            _turn(1, update=_update(1, [_retract("rule-1")])),
-            _turn(2, update=_update(2, [_add(_item())])),
+            _turn(0),
+            _turn(1, update=_update(0, [_add(item)])),
+            _turn(2, update=_update(1, [_retract("rule-1")])),
+            _turn(3, update=_update(2, [_add(_item())])),
         ],
     )
     assert not tombstone.valid
 
     reid = _evaluate(
-        [_attempt(0), _attempt(1)],
+        [_attempt(0), _attempt(1), _attempt(2)],
         [
-            _turn(0, update=_update(0, [_add(item)])),
-            _turn(1, update=_update(1, [_add(_item("copy"))])),
+            _turn(0),
+            _turn(1, update=_update(0, [_add(item)])),
+            _turn(2, update=_update(1, [_add(_item("copy"))])),
         ],
     )
     assert not reid.valid
@@ -746,10 +755,10 @@ def test_tombstone_and_reid_duplicate_are_rejected_by_actual_typed_ledger_replay
 def test_receipt_query_attempt_must_itself_be_a_successful_tool_call() -> None:
     item = _item()
     reuse = _update(1, [], used=["rule-1"])
-    receipt = _receipt(item, reuse)
+    receipt = _receipt(item, reuse, turn_id=2, issued_sequence=203)
     report = _evaluate(
-        [_attempt(0), _attempt(1, 0, status="missing_tool_call"), _attempt(1, 1)],
-        [_turn(0, update=_update(0, [_add(item)])), _turn(1, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
+        [_attempt(0), _attempt(1), _attempt(2, 0, status="missing_tool_call"), _attempt(2, 1)],
+        [_turn(0), _turn(1, update=_update(0, [_add(item)])), _turn(2, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
         [receipt],
     )
     assert report.valid
@@ -762,10 +771,10 @@ def test_generic_metadata_relation_cannot_claim_causal_relevance() -> None:
     item["relation"] = "color"
     item["condition"] = "visible"
     reuse = _update(1, [], used=["rule-1"])
-    receipt = _receipt(item, reuse)
+    receipt = _receipt(item, reuse, turn_id=2, issued_sequence=203)
     report = _evaluate(
-        [_attempt(0), _attempt(1, 0), _attempt(1, 1)],
-        [_turn(0, update=_update(0, [_add(item)])), _turn(1, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
+        [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1)],
+        [_turn(0), _turn(1, update=_update(0, [_add(item)])), _turn(2, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
         [receipt],
     )
     assert report.valid
@@ -778,15 +787,15 @@ def test_causal_receipt_requires_grounded_action_condition_and_concrete_transiti
     if failure == "condition":
         item["condition"] = "down"
     reuse = _update(1, [], used=["rule-1"])
-    receipt = _receipt(item, reuse)
+    receipt = _receipt(item, reuse, turn_id=2, issued_sequence=203)
     if failure == "effect":
         effect = receipt["result_payload"]["effect"]
         effect["transition_index"] = 999
         receipt["result_payload"]["effect_signature"] = _digest(effect)
         receipt["result_digest"] = _digest(receipt["result_payload"])
     report = _evaluate(
-        [_attempt(0), _attempt(1, 0), _attempt(1, 1)],
-        [_turn(0, update=_update(0, [_add(item)])), _turn(1, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
+        [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1)],
+        [_turn(0), _turn(1, update=_update(0, [_add(item)])), _turn(2, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
         [receipt],
     )
     assert report.valid
@@ -930,7 +939,8 @@ def test_reset_and_level_completion_require_exactly_one_matching_clear_event() -
 
 
 def test_authenticated_engine_auto_reset_can_clear_between_analyzer_turns() -> None:
-    first_turn = _turn(0, update=_update(0, [_add(_item(scope="level"))]))
+    bootstrap = _turn(0)
+    first_turn = _turn(1, update=_update(0, [_add(_item(scope="level"))]))
     engine_event = _engine_auto_reset(first_turn)
     first_turn["lifecycle_events"] = [
         {
@@ -942,17 +952,23 @@ def test_authenticated_engine_auto_reset_can_clear_between_analyzer_turns() -> N
             "authority_event_id": engine_event["event_id"],
         }
     ]
-    second_turn = _turn(1, update=_update(2, []))
+    second_turn = _turn(2, update=_update(2, []))
     assert _evaluate(
-        [_attempt(0), _attempt(1)],
-        [first_turn, second_turn],
+        [_attempt(0), _attempt(1), _attempt(2)],
+        [bootstrap, first_turn, second_turn],
         engine_events=[engine_event],
     ).valid
 
-    assert not _evaluate([_attempt(0)], [first_turn], engine_events=[]).valid
+    assert not _evaluate(
+        [_attempt(0), _attempt(1)], [bootstrap, first_turn], engine_events=[]
+    ).valid
     forged = copy.deepcopy(engine_event)
     forged["session_id"] = "other"
-    assert not _evaluate([_attempt(0)], [first_turn], engine_events=[forged]).valid
+    assert not _evaluate(
+        [_attempt(0), _attempt(1)],
+        [bootstrap, first_turn],
+        engine_events=[forged],
+    ).valid
 
 
 def test_signed_action_outcome_payload_is_exact_and_one_transition_cannot_back_two_actions() -> None:
@@ -968,6 +984,35 @@ def test_signed_action_outcome_payload_is_exact_and_one_transition_cannot_back_t
     assert not _evaluate([_attempt(0)], [_turn(0)], outcomes=[malformed]).valid
 
     assert not _evaluate([_attempt(0)], [_turn(0)], outcomes=[]).valid
+
+
+def test_action7_planned_prefix_and_authenticated_outcome_roundtrip() -> None:
+    action = _action("ACTION7")
+    turn = _turn(
+        0,
+        update=_update(0, [], planned=[action]),
+        actions=[action],
+    )
+    assert _evaluate([_attempt(0)], [turn]).valid
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        {"action": "ACTION8"},
+        {"action": "ACTION7", "value": 1},
+    ],
+    ids=["unknown-action8", "nonempty-action7"],
+)
+def test_unknown_or_nonempty_action7_payload_is_rejected(
+    action: dict[str, object],
+) -> None:
+    turn = _turn(
+        0,
+        update=_update(0, [], planned=[action]),
+        actions=[action],
+    )
+    assert not _evaluate([_attempt(0)], [turn]).valid
 
 
 def test_reset_or_completion_must_be_final_and_cleanup_immediately_follows() -> None:
@@ -1160,6 +1205,59 @@ def test_actionless_turn_and_engine_auto_reset_do_not_advance_action_frontier() 
         mismatched,
         engine_events=[event],
     ).valid
+
+
+def test_actionless_bootstrap_turn_cannot_cite_future_transition_zero() -> None:
+    future_owner = [
+        {
+            "transition_index": 0,
+            "session_id": "session-a",
+            "game_id": "game-a",
+        }
+    ]
+    turn = _turn(
+        0,
+        actions=[],
+        update=_update(0, [_add(_item(evidence=[0]))]),
+    )
+    assert not _evaluate([_attempt(0)], [turn], owners=future_owner).valid
+
+
+def test_bootstrap_update_cannot_cite_its_own_later_action_transition_zero() -> None:
+    turn = _turn(0, update=_update(0, [_add(_item(evidence=[0]))]))
+    assert not _evaluate([_attempt(0)], [turn]).valid
+
+
+def test_randomized_bootstrap_future_owner_is_never_available_to_update() -> None:
+    rng = random.Random(20260819)
+    for case in range(80):
+        session = f"future-session-{case}"
+        game = f"future-game-{rng.randrange(7)}"
+        action_count = rng.randrange(4)
+        actions = [
+            _action(rng.choice(("UP", "DOWN", "LEFT", "RIGHT")))
+            for _ in range(action_count)
+        ]
+        item = _item(
+            item_id=f"future-rule-{case}",
+            evidence=[0],
+            kind=rng.choice(("confirmed_rule", "recent_effect", "level_geometry")),
+        )
+        turn = _turn(
+            0,
+            session=session,
+            game=game,
+            actions=actions,
+            update=_update(0, [_add(item)]),
+        )
+        owners = [
+            {"transition_index": 0, "session_id": session, "game_id": game}
+        ]
+        assert not _evaluate(
+            [_attempt(0, session=session, game=game)],
+            [turn],
+            owners=owners,
+        ).valid, case
 
 
 def test_randomized_cross_turn_transition_frontier_is_exact() -> None:

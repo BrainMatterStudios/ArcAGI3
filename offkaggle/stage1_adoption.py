@@ -55,7 +55,7 @@ MALFORMED_STATUSES: Final = frozenset(
     {"malformed_args", "invalid_python", "unknown_tool", "schema_rejected"}
 )
 ACTION_IDS: Final = frozenset(
-    {"UP", "DOWN", "LEFT", "RIGHT", "SPACE", "MOUSE", "RESET"}
+    {"UP", "DOWN", "LEFT", "RIGHT", "SPACE", "MOUSE", "RESET", "ACTION7"}
 )
 ITEM_KINDS: Final = frozenset(
     {
@@ -1524,25 +1524,45 @@ def evaluate_adoption(
             prior_action_transition = action_transition_frontiers.get(
                 turn.session_id, -1
             )
-            # Task 1 accepts only nonnegative observed transitions, so 0 is
-            # the frozen bootstrap value before the first executed action.
-            # Once action transition 0 exists, the field is the exact prior
-            # completed action frontier. Actionless turns and engine cleanup
-            # never advance it.
+            # The wire schema has no negative sentinel, so observed=0 is only
+            # its bootstrap representation before any action has completed.
+            # It MUST NOT be interpreted as evidence transition 0 existing;
+            # evidence availability below is derived from the signed frontier
+            # while it remains -1. Actionless turns and engine cleanup never
+            # advance that frontier.
             expected_observed = max(0, prior_action_transition)
             if turn.observed != expected_observed:
                 raise _InvalidEvidence(
                     "turn observed transition disagrees with the prior action frontier"
                 )
+            available_owners = {
+                (session, index): game
+                for (session, index), game in owners.items()
+                if session == turn.session_id and index <= prior_action_transition
+            }
             projection = projections.setdefault(
                 turn.session_id, _Projection(TypedStateLedger(turn.session_id))
             )
             prior_items = _active_items(projection.ledger)
             if turn.update is not None:
+                cited_evidence = {
+                    index
+                    for operation in turn.update.operations
+                    if operation.item is not None
+                    for index in operation.item.evidence_indices
+                }
+                if prior_action_transition < 0 and cited_evidence:
+                    raise _InvalidEvidence(
+                        "bootstrap update cites evidence before any action completed"
+                    )
+                # Never coerce the semantic -1 frontier to transition 0 when
+                # projecting evidence. The nonnegative observed field passed
+                # to Task 1 below is wire compatibility only; the empty/closed
+                # owner projection is the authority for admissible evidence.
                 owner_projection = {
                     index: session
-                    for (session, index), game in owners.items()
-                    if session == turn.session_id and game == turn.game_id
+                    for (session, index), game in available_owners.items()
+                    if game == turn.game_id
                 }
                 result = projection.ledger.apply_update(
                     turn.update.raw,
@@ -1580,7 +1600,7 @@ def evaluate_adoption(
                         candidate_groups[turn.key],
                         prior_items,
                         active_items,
-                        owners,
+                        available_owners,
                     )
                 }
                 if causal_items:
