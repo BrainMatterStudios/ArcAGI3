@@ -1159,3 +1159,213 @@ def test_verifier_preflights_envelope_key_types_before_set_comparison() -> None:
 
     if not violations:
         pytest.fail("malformed envelope was accepted", pytrace=False)
+
+
+def _b2_one_shot_signer() -> tuple[object, dict[str, object]]:
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+    signer = read_one_shot_signer(
+        _descriptor(bytes(authority.raw_seed_once())), public,
+    )
+    return signer, public
+
+
+def test_b2_discard_is_idempotent_and_permanently_burns_signing_authority() -> None:
+    """B2 deliberately specifies idempotent discard, including repeat cleanup."""
+    signer, public = _b2_one_shot_signer()
+
+    assert signer.discard() is None
+    assert signer.discard() is None
+    error = _capture_error(
+        lambda: signer.sign({"schema_version": 1, "domain": "after-discard"}),
+    )
+
+    _require_generic_message(error, "signer already used")
+    _require_no_traceback_authority(error, str(public["public_key"]))
+
+
+def test_b2_discard_after_successful_signature_is_safe_and_idempotent() -> None:
+    signer, public = _b2_one_shot_signer()
+    envelope = signer.sign({"schema_version": 1, "domain": "signed-first"})
+
+    assert verify_signed_payload(
+        envelope, public, {"schema_version": 1, "domain": "signed-first"},
+    ) == ()
+    assert signer.discard() is None
+    assert signer.discard() is None
+
+
+def test_b2_concurrent_discard_vs_sign_has_exactly_one_terminal_outcome() -> None:
+    for attempt in range(16):
+        signer, public = _b2_one_shot_signer()
+        barrier = threading.Barrier(2)
+
+        def sign() -> tuple[str, object]:
+            barrier.wait()
+            try:
+                return "signed", signer.sign({
+                    "schema_version": 1, "domain": "discard-race", "attempt": attempt,
+                })
+            except BaseException as error:
+                return "rejected", error
+
+        def discard() -> tuple[str, object]:
+            barrier.wait()
+            try:
+                return "discarded", signer.discard()
+            except BaseException as error:
+                return "discard_failed", error
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sign_future = pool.submit(sign)
+            discard_future = pool.submit(discard)
+            sign_outcome, discard_outcome = sign_future.result(), discard_future.result()
+
+        assert discard_outcome == ("discarded", None)
+        assert sign_outcome[0] in {"signed", "rejected"}
+        if sign_outcome[0] == "signed":
+            assert verify_signed_payload(
+                sign_outcome[1], public,
+                {"schema_version": 1, "domain": "discard-race", "attempt": attempt},
+            ) == ()
+        else:
+            assert isinstance(sign_outcome[1], RuntimeError)
+            _require_generic_message(sign_outcome[1], "signer already used")
+        reuse = _capture_error(
+            lambda: signer.sign({"schema_version": 1, "domain": "reuse"}),
+        )
+        _require_generic_message(reuse, "signer already used")
+
+
+@pytest.mark.parametrize("phase", ["enter", "exit"])
+def test_b2_discard_lock_failure_is_generic_burns_and_hides_authority(
+    phase: str,
+) -> None:
+    signer, public = _b2_one_shot_signer()
+    signer._lock = _FailingLock(phase)
+
+    error = _capture_error(signer.discard)
+
+    if type(error) is not RuntimeError:
+        pytest.fail("discard leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "discard failed")
+    _require_no_traceback_authority(error, str(public["public_key"]))
+    signer._lock = threading.Lock()
+    reuse = _capture_error(
+        lambda: signer.sign({"schema_version": 1, "domain": "after-lock-failure"}),
+    )
+    _require_generic_message(reuse, "signer already used")
+
+
+def test_b2_discard_helper_failure_is_generic_burns_and_hides_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    signer, public = _b2_one_shot_signer()
+
+    def fail_discard(*args: object) -> None:
+        raise RuntimeError("discard helper backend detail")
+
+    monkeypatch.setattr(
+        attestation, "_discard_signing_authority", fail_discard, raising=False,
+    )
+    error = _capture_error(signer.discard)
+
+    if type(error) is not RuntimeError:
+        pytest.fail("discard helper leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "discard failed")
+    _require_no_traceback_authority(error, str(public["public_key"]))
+    reuse = _capture_error(
+        lambda: signer.sign({"schema_version": 1, "domain": "after-helper-failure"}),
+    )
+    _require_generic_message(reuse, "signer already used")
+
+
+def test_b2_arm_authority_discard_is_idempotent_and_never_exports_seed() -> None:
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+
+    assert authority.discard() is None
+    assert authority.discard() is None
+    error = _capture_error(authority.raw_seed_once)
+
+    _require_generic_message(error, "seed export already used")
+    _require_no_traceback_authority(error, str(public["public_key"]))
+
+
+def test_b2_arm_authority_discard_after_seed_export_is_safe() -> None:
+    authority = generate_arm_signer()
+    seed = authority.raw_seed_once()
+    seed[:] = b"\x00" * len(seed)
+
+    assert authority.discard() is None
+    assert authority.discard() is None
+
+
+def test_b2_concurrent_arm_authority_discard_vs_export_has_one_outcome() -> None:
+    authority = generate_arm_signer()
+    barrier = threading.Barrier(2)
+
+    def export():
+        barrier.wait()
+        try:
+            return authority.raw_seed_once()
+        except RuntimeError as error:
+            return error
+
+    def discard():
+        barrier.wait()
+        return authority.discard()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        export_future = pool.submit(export)
+        discard_future = pool.submit(discard)
+        exported = export_future.result()
+        discarded = discard_future.result()
+
+    assert discarded is None
+    if type(exported) is bytearray:
+        assert len(exported) == 32
+        exported[:] = b"\x00" * len(exported)
+    else:
+        assert type(exported) is RuntimeError
+        _require_generic_message(exported, "seed export already used")
+    assert authority.discard() is None
+
+
+@pytest.mark.parametrize("phase", ["enter", "exit"])
+def test_b2_arm_authority_discard_lock_failure_burns_and_hides_seed(
+    phase: str,
+) -> None:
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+    authority._lock = _FailingLock(phase)
+
+    error = _capture_error(authority.discard)
+
+    if type(error) is not RuntimeError:
+        pytest.fail("authority discard leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "authority discard failed")
+    _require_no_traceback_authority(error, str(public["public_key"]))
+    authority._lock = threading.Lock()
+    reuse = _capture_error(authority.raw_seed_once)
+    _require_generic_message(reuse, "seed export already used")
+
+
+def test_b2_arm_authority_discard_helper_failure_burns_and_hides_seed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+
+    def fail_discard(*args: object) -> None:
+        raise RuntimeError("authority discard backend detail")
+
+    monkeypatch.setattr(attestation, "_discard_arm_seed", fail_discard)
+    error = _capture_error(authority.discard)
+
+    if type(error) is not RuntimeError:
+        pytest.fail("authority discard leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "authority discard failed")
+    _require_no_traceback_authority(error, str(public["public_key"]))
+    reuse = _capture_error(authority.raw_seed_once)
+    _require_generic_message(reuse, "seed export already used")

@@ -8,7 +8,7 @@ vision variable. The manifest is written before any network request.
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -133,6 +133,64 @@ REMAINING_GLOBAL_GATES = [
 ]
 
 
+def generate_arm_signer() -> Any:
+    """Lazily construct an authority so legacy imports stay crypto-free."""
+    try:
+        from qwen38_attestation import generate_arm_signer as factory  # type: ignore[import-not-found]
+    except ModuleNotFoundError:
+        from offkaggle.qwen38_attestation import generate_arm_signer as factory
+    return factory()
+
+
+def _validated_attestation_public_contract(
+    contract: Mapping[str, object] | None,
+) -> dict[str, object]:
+    required = frozenset({
+        "schema_version", "algorithm", "public_key", "key_id",
+    })
+    if type(contract) is not dict or len(contract) != len(required):
+        raise ValueError("invalid attestation public contract")
+    if any(type(key) is not str or key not in required for key in contract):
+        raise ValueError("invalid attestation public contract")
+    schema_version = contract.get("schema_version")
+    algorithm = contract.get("algorithm")
+    public_key = contract.get("public_key")
+    key_id = contract.get("key_id")
+    if (type(schema_version) is not int or schema_version != 1
+            or type(algorithm) is not str or algorithm != "Ed25519"
+            or type(public_key) is not str or len(public_key) != 64
+            or type(key_id) is not str or len(key_id) != 64):
+        raise ValueError("invalid attestation public contract")
+    try:
+        raw_public = bytes.fromhex(public_key)
+    except ValueError:
+        raise ValueError("invalid attestation public contract") from None
+    if (len(raw_public) != 32
+            or raw_public.hex() != public_key
+            or key_id != key_id.lower()
+            or hashlib.sha256(raw_public).hexdigest() != key_id):
+        raise ValueError("invalid attestation public contract")
+    return dict(contract)
+
+
+def _discard_arm_authority(authority: object) -> None:
+    try:
+        authority.discard()  # type: ignore[attr-defined]
+    except BaseException:
+        pass
+
+
+def _discard_arm_authorities(authorities: Mapping[str, object] | None) -> None:
+    if authorities is None:
+        return
+    seen: set[int] = set()
+    for authority in authorities.values():
+        if id(authority) in seen:
+            continue
+        seen.add(id(authority))
+        _discard_arm_authority(authority)
+
+
 @dataclass(frozen=True)
 class LaunchSpec:
     name: str
@@ -148,6 +206,7 @@ class LaunchSpec:
     upscale: int
     endpoint: str = ""
     runner_arm: str = "shipped"
+    attestation_public_contract: Mapping[str, object] | None = None
 
 
 def validate_screen_budget(specs: list[LaunchSpec]) -> None:
@@ -456,6 +515,22 @@ def build_block_expectation(
     specs: list[LaunchSpec], *, block_id: str | None = None, created_utc: str | None = None,
 ) -> BlockExpectation:
     """Pre-register a non-promotion queue-stress block before any launch."""
+    _validate_launch_spec_roles(specs)
+    public_contracts: dict[str, dict[str, object]] = {}
+    public_keys: set[str] = set()
+    key_ids: set[str] = set()
+    for spec in specs:
+        if spec.attestation_public_contract is None:
+            continue
+        contract = _validated_attestation_public_contract(
+            spec.attestation_public_contract)
+        public_key = str(contract["public_key"])
+        key_id = str(contract["key_id"])
+        if public_key in public_keys or key_id in key_ids:
+            raise ValueError("duplicate attestation public identity")
+        public_keys.add(public_key)
+        key_ids.add(key_id)
+        public_contracts[spec.name] = contract
     created = created_utc or datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     created_dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
     environment = screen_environment_identity()
@@ -500,7 +575,10 @@ def build_block_expectation(
             config=registered_identity_config(
                 temperature=spec.temperature, seed=spec.seed, upscale=spec.upscale,
                 per_game_s=spec.per_game_s, concurrency=spec.concurrency,
-                **({} if spec.runner_arm == "shipped" else {"arm": spec.runner_arm})),
+                **({} if spec.runner_arm == "shipped" else {"arm": spec.runner_arm}),
+                **({"attestation_public_contract": public_contracts.get(spec.name)}
+                   if spec.runner_arm == "stage1" else {}),
+            ),
             mandatory_hashes=mandatory_hashes,
             arm_root=spec.output_root,
             result_root=spec.output_root,
@@ -544,7 +622,10 @@ def manifest_for(
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "arms": [
             {
-                **asdict(spec),
+                **{
+                    key: value for key, value in asdict(spec).items()
+                    if not (key == "attestation_public_contract" and value is None)
+                },
                 "argv": list(spec.argv),
                 "output_root": str(spec.output_root),
                 "games": list(spec.games),
@@ -719,7 +800,7 @@ def preflight_host(spec: LaunchSpec) -> None:
     print("[screen] local runner host preflight: OK", flush=True)
 
 
-def run_block(specs: list[LaunchSpec]) -> dict[str, int]:
+def _run_legacy_block(specs: list[LaunchSpec]) -> dict[str, int]:
     processes: dict[str, tuple[subprocess.Popen[str], Any]] = {}
     try:
         for spec in specs:
@@ -749,6 +830,191 @@ def run_block(specs: list[LaunchSpec]) -> dict[str, int]:
             for process, _ in processes.values():
                 if process.poll() is None:
                     process.terminate()
+        for _, handle in processes.values():
+            handle.close()
+
+
+def _write_seed_exact(write_fd: int, seed: bytearray) -> None:
+    offset = 0
+    interrupts = 0
+    while offset < len(seed):
+        try:
+            written = os.write(write_fd, memoryview(seed)[offset:])
+        except InterruptedError:
+            interrupts += 1
+            if interrupts > 4:
+                raise OSError("seed write interrupted") from None
+            continue
+        if type(written) is not int or written <= 0:
+            raise OSError("seed write made no progress")
+        offset += written
+
+
+def _validate_signing_authorities(
+    specs: list[LaunchSpec], signing_authorities: Mapping[str, object],
+) -> None:
+    expected = {spec.name for spec in specs if spec.attestation_public_contract is not None}
+    if set(signing_authorities) != expected:
+        raise ValueError("signing authority mapping must exactly match participating arms")
+    seen_authorities: set[int] = set()
+    seen_public: set[str] = set()
+    seen_key_ids: set[str] = set()
+    for spec in specs:
+        if spec.name not in expected:
+            continue
+        authority = signing_authorities[spec.name]
+        try:
+            observed = _validated_attestation_public_contract(
+                authority.public_contract())  # type: ignore[attr-defined]
+            expected_contract = _validated_attestation_public_contract(
+                spec.attestation_public_contract)
+        except BaseException:
+            raise ValueError("signing authority public contract is invalid") from None
+        if observed != expected_contract:
+            raise ValueError("signing authority does not match public contract")
+        public_key = str(observed["public_key"])
+        key_id = str(observed["key_id"])
+        if (id(authority) in seen_authorities or public_key in seen_public
+                or key_id in seen_key_ids):
+            raise ValueError("duplicate signing authority")
+        seen_authorities.add(id(authority))
+        seen_public.add(public_key)
+        seen_key_ids.add(key_id)
+
+
+def _validate_launch_spec_roles(specs: list[LaunchSpec]) -> None:
+    roles = {spec.runner_arm for spec in specs}
+    has_stage1 = "stage1" in roles
+    has_legacy = bool(roles.intersection({"shipped", "base"}))
+    if has_stage1 and has_legacy:
+        raise ValueError("mixed Stage1 and legacy LaunchSpec roles are invalid")
+    for spec in specs:
+        if spec.runner_arm == "stage1":
+            if spec.attestation_public_contract is None:
+                raise ValueError("Stage1 LaunchSpec requires a public contract")
+            _validated_attestation_public_contract(
+                spec.attestation_public_contract)
+        elif spec.runner_arm in {"shipped", "base"}:
+            if spec.attestation_public_contract is not None:
+                raise ValueError("legacy LaunchSpec rejects an attestation contract")
+        else:
+            raise ValueError("LaunchSpec runner role is invalid")
+
+
+def run_block(
+    specs: list[LaunchSpec],
+    signing_authorities: Mapping[str, object] | None = None,
+) -> dict[str, int]:
+    try:
+        _validate_launch_spec_roles(specs)
+    except BaseException:
+        _discard_arm_authorities(signing_authorities)
+        raise ValueError("LaunchSpec role/contract validation failed") from None
+    participating = [
+        spec for spec in specs if spec.attestation_public_contract is not None
+    ]
+    if not participating and signing_authorities is None:
+        return _run_legacy_block(specs)
+    authorities = signing_authorities if signing_authorities is not None else {}
+    try:
+        _validate_signing_authorities(specs, authorities)
+    except BaseException:
+        _discard_arm_authorities(authorities)
+        raise ValueError("signing authority mapping is invalid") from None
+
+    processes: dict[str, tuple[subprocess.Popen[str], Any]] = {}
+    status: dict[str, int] = {}
+    phase = "launch"
+    try:
+        for spec in specs:
+            if spec.attestation_public_contract is None:
+                raise ValueError("mixed legacy and attested launch specs are unsupported")
+            spec.output_root.mkdir(parents=True, exist_ok=True)
+            log_handle = None
+            read_fd: int | None = None
+            write_fd: int | None = None
+            process: subprocess.Popen[str] | None = None
+            seed: bytearray | None = None
+            try:
+                log_handle = (spec.output_root / "screen_runner.log").open(
+                    "w", encoding="utf-8")
+                read_fd, write_fd = os.pipe()
+                runtime_argv = [
+                    *spec.argv, "--attestation-seed-fd", str(read_fd),
+                ]
+                process = subprocess.Popen(
+                    runtime_argv,
+                    cwd=REPO,
+                    env={**os.environ, **spec.env},
+                    stdout=log_handle,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    close_fds=True,
+                    pass_fds=(read_fd,),
+                )
+                processes[spec.name] = (process, log_handle)
+                log_handle = None
+                owned_read_fd = read_fd
+                read_fd = None
+                os.close(owned_read_fd)
+                phase = "seed"
+                seed = authorities[spec.name].raw_seed_once()  # type: ignore[attr-defined]
+                if type(seed) is not bytearray or len(seed) != 32:
+                    raise OSError("authority returned invalid seed")
+                _write_seed_exact(write_fd, seed)
+                print(f"[screen] launched {spec.name} pid={process.pid}", flush=True)
+                phase = "launch"
+            finally:
+                if seed is not None:
+                    try:
+                        seed[:] = b"\x00" * len(seed)
+                    except BaseException:
+                        pass
+                    seed = None
+                if read_fd is not None:
+                    owned_read_fd = read_fd
+                    read_fd = None
+                    try:
+                        os.close(owned_read_fd)
+                    except OSError:
+                        pass
+                if write_fd is not None:
+                    owned_write_fd = write_fd
+                    write_fd = None
+                    try:
+                        os.close(owned_write_fd)
+                    except OSError:
+                        pass
+                if log_handle is not None:
+                    log_handle.close()
+
+        for name, (process, _) in processes.items():
+            phase = "wait"
+            result = process.wait()
+            status[name] = result
+            print(f"[screen] {name} exited rc={result}", flush=True)
+            if result != 0:
+                for other_name, (other, _) in processes.items():
+                    if other_name != name and other.poll() is None:
+                        other.terminate()
+                        status[other_name] = other.wait()
+                break
+        return status
+    except BaseException:
+        for process, _ in processes.values():
+            try:
+                if process.poll() is None:
+                    process.terminate()
+                process.wait()
+            except BaseException:
+                pass
+        if phase == "seed":
+            raise RuntimeError("arm seed transfer failed") from None
+        if phase == "wait":
+            raise RuntimeError("child wait failed") from None
+        raise RuntimeError("arm launch failed") from None
+    finally:
+        _discard_arm_authorities(authorities)
         for _, handle in processes.values():
             handle.close()
 
@@ -824,31 +1090,64 @@ def main(argv: list[str] | None = None) -> int:
         per_game_s=args.per_game_s,
         runner_arm=args.runner_arm,
     )
-    manifest_path = write_manifest(output_root, specs)
-    expectation = load_block_expectation(output_root)
-    print(f"[screen] manifest: {manifest_path}")
-    if args.dry_run:
-        print(json.dumps(manifest_for(specs, expectation), indent=2))
-        return 0
+    authorities: dict[str, object] | None = None
+    if args.runner_arm == "stage1":
+        authorities = {}
+        try:
+            for spec in specs:
+                authorities[spec.name] = generate_arm_signer()
+            specs = [
+                replace(
+                    spec,
+                    attestation_public_contract=authorities[spec.name].public_contract(),  # type: ignore[attr-defined]
+                )
+                for spec in specs
+            ]
+        except BaseException:
+            _discard_arm_authorities(authorities)
+            raise RuntimeError("attestation authority preparation failed") from None
+    try:
+        try:
+            manifest_path = write_manifest(output_root, specs)
+            expectation = load_block_expectation(output_root)
+        except BaseException:
+            if authorities is None:
+                raise
+            raise RuntimeError("manifest preparation failed") from None
+        print(f"[screen] manifest: {manifest_path}")
+        if args.dry_run:
+            print(json.dumps(manifest_for(specs, expectation), indent=2))
+            return 0
 
-    token = os.environ.get("ARC3_VLLM_TOKEN", "")
-    if not token:
-        parser.error("ARC3_VLLM_TOKEN is required for --run-block")
-    preflight_host(specs[0])
-    preflight_qwen38(args.base_url, token, timeout_s=args.preflight_timeout)
-    statuses = run_block(specs)
-    if any(status != 0 for status in statuses.values()):
-        print(f"[screen] failed arm statuses: {statuses}", file=sys.stderr)
-        return 2
-    result_paths = {
-        arm.experimental_arm: find_arm_result(arm.arm_root, arm.runner_arm)
-        for arm in expectation.arms
-    }
-    summary = summarize_block(expectation, result_paths)
-    if summary["status"] == COMPLETE_VALID_STATUS:
-        write_complete_valid_summary(output_root / "screen_summary.json", expectation.block_id, summary)
-    print(json.dumps(summary, indent=2))
-    return 0 if summary["status"] == COMPLETE_VALID_STATUS else 2
+        token = os.environ.get("ARC3_VLLM_TOKEN", "")
+        if not token:
+            parser.error("ARC3_VLLM_TOKEN is required for --run-block")
+        try:
+            preflight_host(specs[0])
+            preflight_qwen38(args.base_url, token, timeout_s=args.preflight_timeout)
+        except BaseException:
+            if authorities is None:
+                raise
+            raise RuntimeError("screen preflight failed") from None
+        statuses = (
+            run_block(specs, signing_authorities=authorities)
+            if authorities is not None else run_block(specs)
+        )
+        if any(status != 0 for status in statuses.values()):
+            print(f"[screen] failed arm statuses: {statuses}", file=sys.stderr)
+            return 2
+        result_paths = {
+            arm.experimental_arm: find_arm_result(arm.arm_root, arm.runner_arm)
+            for arm in expectation.arms
+        }
+        summary = summarize_block(expectation, result_paths)
+        if summary["status"] == COMPLETE_VALID_STATUS:
+            write_complete_valid_summary(
+                output_root / "screen_summary.json", expectation.block_id, summary)
+        print(json.dumps(summary, indent=2))
+        return 0 if summary["status"] == COMPLETE_VALID_STATUS else 2
+    finally:
+        _discard_arm_authorities(authorities)
 
 
 if __name__ == "__main__":

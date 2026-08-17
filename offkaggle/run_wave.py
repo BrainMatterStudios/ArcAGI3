@@ -78,6 +78,45 @@ DEFAULT_OUT = REPO / "offkaggle/results"
 RESULT_FILENAME = "patch_closure_result.json"  # pc_driver's own artifact name
 DEADLINE_REPORT_FILENAME = "deadline_policy_report.json"
 ARMS = ("shipped", "base", "stage1")
+_ATTESTATION_UNSET = object()
+_RUNNER_SETUP_FAILED = object()
+_RUNNER_EXECUTION_FAILED = object()
+
+
+def read_one_shot_signer(fd: int, expected: Mapping[str, object]) -> object:
+    """Lazy crypto boundary used only by explicit Stage1 protocol runs."""
+    try:
+        from offkaggle.qwen38_attestation import read_one_shot_signer as reader
+    except ModuleNotFoundError:
+        from qwen38_attestation import read_one_shot_signer as reader  # type: ignore[import-not-found]
+    return reader(fd, expected)
+
+
+class _Stage1SignerOwner:
+    __slots__ = ("_signer",)
+
+    def __init__(self, signer: object) -> None:
+        self._signer: object | None = signer
+
+    def __repr__(self) -> str:
+        return "<_Stage1SignerOwner>"
+
+    def sign(self, payload: Mapping[str, object]) -> dict[str, object]:
+        signer = self._signer
+        if signer is None:
+            raise RuntimeError("signer already used") from None
+        return signer.sign(payload)  # type: ignore[attr-defined,no-any-return]
+
+    def discard(self) -> None:
+        signer = self._signer
+        self._signer = None
+        if signer is None:
+            return
+        try:
+            signer.discard()  # type: ignore[attr-defined]
+        except BaseException:
+            pass
+        signer = None
 
 # Candidate sensitivity inputs for the local observation sidecar.  These do
 # not alter the scored notebook or its registered no-soft-end-time policy.
@@ -385,6 +424,9 @@ def identity_code_paths(runner: Path, *, arm: str | None = None) -> dict[str, Pa
     }
     if arm == "stage1":
         paths["stage1_patch"] = REPO / "submission/_qwen38_stage1/stage1_patch.py"
+        paths["qwen38_attestation"] = REPO / "offkaggle/qwen38_attestation.py"
+        paths["dependency_manifest"] = REPO / "pyproject.toml"
+        paths["dependency_lock"] = REPO / "uv.lock"
     return paths
 
 
@@ -597,13 +639,44 @@ def module_from_verified_bytes(name: str, path: Path, source: bytes):
     return module
 
 
+def _validated_stage1_public_contract(value: object) -> dict[str, object]:
+    required = frozenset({"schema_version", "algorithm", "public_key", "key_id"})
+    if type(value) is not dict or len(value) != len(required):
+        raise ValueError("invalid Stage1 attestation public contract")
+    if any(type(key) is not str or key not in required for key in value):
+        raise ValueError("invalid Stage1 attestation public contract")
+    if (type(value.get("schema_version")) is not int
+            or value.get("schema_version") != 1
+            or type(value.get("algorithm")) is not str
+            or value.get("algorithm") != "Ed25519"):
+        raise ValueError("invalid Stage1 attestation public contract")
+    public_key = value.get("public_key")
+    key_id = value.get("key_id")
+    if (type(public_key) is not str or len(public_key) != 64
+            or type(key_id) is not str or len(key_id) != 64
+            or public_key != public_key.lower() or key_id != key_id.lower()):
+        raise ValueError("invalid Stage1 attestation public contract")
+    try:
+        raw_public = bytes.fromhex(public_key)
+    except ValueError:
+        raise ValueError("invalid Stage1 attestation public contract") from None
+    if (len(raw_public) != 32
+            or raw_public.hex() != public_key
+            or hashlib.sha256(raw_public).hexdigest() != key_id):
+        raise ValueError("invalid Stage1 attestation public contract")
+    return dict(value)
+
+
 def registered_identity_config(
     *, temperature: float, seed: int, upscale: int, per_game_s: int, concurrency: int,
     arm: str = "shipped",
+    attestation_public_contract: object = _ATTESTATION_UNSET,
 ) -> dict[str, object]:
     """Immutable expectations later checked against effective runtime evidence."""
     if arm not in ARMS:
         raise ValueError(f"unknown arm {arm!r} (choose from {ARMS})")
+    if arm != "stage1" and attestation_public_contract is not _ATTESTATION_UNSET:
+        raise ValueError("attestation public contract is Stage1-only")
     config = {
         "model": QWEN38_MODEL_NAME,
         "tool_schema_sha256": registered_tool_schema_sha256(arm),
@@ -642,12 +715,20 @@ def registered_identity_config(
         },
     }
     if arm == "stage1":
+        if (attestation_public_contract is _ATTESTATION_UNSET
+                or attestation_public_contract is None):
+            raise ValueError("Stage1 attestation public contract must be explicit")
         source = _regular_bytes(REPO / "submission/_qwen38_stage1/stage1_patch.py")
         config.update({
             "stage1_enabled": True,
             "stage1_schema_version": 1,
             "stage1_source_sha256": hashlib.sha256(source).hexdigest(),
         })
+        contract = _validated_stage1_public_contract(
+            attestation_public_contract)
+        config["stage1_adoption_v1"] = {
+            "attestation_public_contract": contract,
+        }
     return config
 
 
@@ -1325,7 +1406,11 @@ def _post_asserts(arm: str, result: dict, geometry: dict) -> None:
 # --- main -------------------------------------------------------------------
 
 
-def main(argv: list[str] | None = None) -> int:
+def _main_impl(
+    argv: list[str] | None = None,
+    *,
+    _signer_holder: dict[str, _Stage1SignerOwner] | None = None,
+) -> int | object:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--arm", required=True, choices=ARMS)
@@ -1354,7 +1439,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--host-check", action="store_true",
         help="load the exact local harness and scored artifacts, then exit before networking")
+    parser.add_argument(
+        "--attestation-seed-fd", action="append", type=int,
+        help="Stage1-only inherited descriptor containing one 32-byte signing seed",
+    )
     args = parser.parse_args(argv)
+    if args.arm != "stage1" and args.attestation_seed_fd:
+        parser.error("attestation descriptor is allowed only for Stage1 protocol runs")
     if not args.token and not args.host_check:
         parser.error("--token or $ARC3_VLLM_TOKEN is required")
     if args.contract_manifest is None or not args.experimental_arm:
@@ -1380,6 +1471,46 @@ def main(argv: list[str] | None = None) -> int:
         validate_cli_endpoint(base_url, provenance["endpoint_fingerprint"])
     except ValueError as exc:
         parser.error(str(exc))
+    signer_owner: _Stage1SignerOwner | None = None
+    if args.arm == "stage1":
+        try:
+            expected_config = provenance["expected_config"]
+            if type(expected_config) is not dict:
+                raise ValueError("invalid Stage1 attestation public contract")
+            adoption = expected_config.get("stage1_adoption_v1")
+            if (type(adoption) is not dict
+                    or len(adoption) != 1
+                    or any(type(key) is not str
+                           or key != "attestation_public_contract"
+                           for key in adoption)):
+                raise ValueError("invalid Stage1 attestation public contract")
+            public_contract = _validated_stage1_public_contract(
+                adoption.get("attestation_public_contract"))
+        except (KeyError, TypeError, ValueError):
+            parser.error("invalid Stage1 attestation public contract")
+        descriptors = args.attestation_seed_fd or []
+        if args.host_check:
+            if descriptors:
+                parser.error("host-check does not accept an attestation descriptor")
+        else:
+            if not descriptors:
+                parser.error("missing required Stage1 attestation descriptor")
+            if len(descriptors) != 1:
+                parser.error("duplicate attestation descriptor; exactly one is required")
+            read_failed = False
+            signer = None
+            try:
+                signer = read_one_shot_signer(descriptors[0], public_contract)
+            except BaseException:
+                read_failed = True
+                signer = None
+            if read_failed or signer is None:
+                parser.error(
+                    "attestation descriptor must contain exactly 32 matching seed bytes")
+            signer_owner = _Stage1SignerOwner(signer)
+            signer = None
+            if _signer_holder is not None:
+                _signer_holder["owner"] = signer_owner
     identity_paths = identity_code_paths(Path(__file__).resolve(), arm=args.arm)
     execution_inputs = verified_execution_inputs(identity_paths)
     source_graph = capture_verified_source_graph(verified_source_roots(arm=args.arm))
@@ -1466,7 +1597,17 @@ def main(argv: list[str] | None = None) -> int:
         tool_reserve_s=LOCAL_TOOL_RESERVE_S,
         cancellation_grace_s=LOCAL_CANCELLATION_GRACE_S,
     )
-    state = _setup_arm(args.arm, out_dir, execution_inputs, snapshot_root)
+    setup_failed = False
+    state = None
+    try:
+        state = _setup_arm(args.arm, out_dir, execution_inputs, snapshot_root)
+    except BaseException:
+        if signer_owner is None:
+            raise
+        setup_failed = True
+        state = None
+    if setup_failed or state is None:
+        return _RUNNER_SETUP_FAILED
     deadline_budget.mark_setup_complete()
     imported_modules = (
         "patch_closure_config", "shipped_screen_config", "build_patch_closure",
@@ -1502,29 +1643,41 @@ def main(argv: list[str] | None = None) -> int:
         artifact = out_dir / RESULT_FILENAME
         assert artifact.is_file(), f"driver did not write {artifact}"
 
-    result = run_with_deadline_observation(
-        solver=state["bm"].solver,
-        budget=deadline_budget,
-        run=lambda: state["drv"].pc_main(
-            bm=SimpleNamespace(solver=state["bm"].solver),
-            target=state["target"],
-            working_dir=out_dir,
-            arm=args.arm,
-            arm_env=contract["arm_env"],
-            hypothesis=contract["hypothesis"],
-            geometry=geometry,
-            source_base_sha256=state["source_hash"],
-            patch_sha256=patch_sha,
-            reading=contract["reading"],
-            behav_report=state["behav_probe"].report,
-            behav_assert=state["behav_probe"].assert_observed,
-            provenance=provenance,
-            identity_re_attest=re_attest_identity),
-        post_validate=validate_completed_result,
-        report_path=out_dir / DEADLINE_REPORT_FILENAME,
-        policy_sha256=bound_code_hashes["deadline_policy"],
-        toolkit_revision=revision,
-    )
+    execution_failed = False
+    result = None
+    try:
+        result = run_with_deadline_observation(
+            solver=state["bm"].solver,
+            budget=deadline_budget,
+            run=lambda: state["drv"].pc_main(
+                bm=SimpleNamespace(solver=state["bm"].solver),
+                target=state["target"],
+                working_dir=out_dir,
+                arm=args.arm,
+                arm_env=contract["arm_env"],
+                hypothesis=contract["hypothesis"],
+                geometry=geometry,
+                source_base_sha256=state["source_hash"],
+                patch_sha256=patch_sha,
+                reading=contract["reading"],
+                behav_report=state["behav_probe"].report,
+                behav_assert=state["behav_probe"].assert_observed,
+                provenance=provenance,
+                identity_re_attest=re_attest_identity,
+                **({"sign_projection": signer_owner.sign}
+                   if signer_owner is not None else {})),
+            post_validate=validate_completed_result,
+            report_path=out_dir / DEADLINE_REPORT_FILENAME,
+            policy_sha256=bound_code_hashes["deadline_policy"],
+            toolkit_revision=revision,
+        )
+    except BaseException:
+        if signer_owner is None:
+            raise
+        execution_failed = True
+        result = None
+    if execution_failed:
+        return _RUNNER_EXECUTION_FAILED
 
     artifact = out_dir / RESULT_FILENAME
     print(f"\n[wave] DONE arm={args.arm} in {round((time.time() - t0) / 60, 1)} min")
@@ -1533,6 +1686,21 @@ def main(argv: list[str] | None = None) -> int:
           "  .venv/bin/python submission/_ab_patch_closure/classify_shipped.py "
           "<shipped>/patch_closure_result.json <base>/patch_closure_result.json")
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    signer_holder: dict[str, _Stage1SignerOwner] = {}
+    try:
+        result = _main_impl(argv, _signer_holder=signer_holder)
+        if result is _RUNNER_SETUP_FAILED:
+            raise RuntimeError("runner setup failed") from None
+        if result is _RUNNER_EXECUTION_FAILED:
+            raise RuntimeError("runner execution failed") from None
+        return int(result)
+    finally:
+        owner = signer_holder.pop("owner", None)
+        if owner is not None:
+            owner.discard()
 
 
 if __name__ == "__main__":

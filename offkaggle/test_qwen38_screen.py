@@ -5,16 +5,21 @@ import asyncio
 import builtins
 import copy
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import fields, make_dataclass, replace
+import errno
 import hashlib
 import io
 import importlib
 import importlib.util
+import inspect
 import json
 import math
+import os
 import pickle
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import types
 from types import SimpleNamespace
 
@@ -550,9 +555,10 @@ def test_stage1_registration_is_explicit_and_legacy_contract_is_unchanged() -> N
     )
     assert not any(key.startswith("stage1_") for key in legacy)
 
+    public = _b2_public_contracts_and_authorities(["candidate"])[0]["candidate"]
     candidate = run_wave.registered_identity_config(
         arm="stage1", temperature=0.6, seed=38101, upscale=4,
-        per_game_s=3600, concurrency=7,
+        per_game_s=3600, concurrency=7, attestation_public_contract=public,
     )
     assert candidate["stage1_enabled"] is True
     assert candidate["stage1_schema_version"] == 1
@@ -605,9 +611,10 @@ def test_stage1_registration_reads_schema_without_importing_patch(
 
     monkeypatch.setattr(builtins, "__import__", guarded_import)
 
+    public = _b2_public_contracts_and_authorities(["candidate"])[0]["candidate"]
     config = run_wave.registered_identity_config(
         arm="stage1", temperature=0.6, seed=38101, upscale=4,
-        per_game_s=3600, concurrency=7,
+        per_game_s=3600, concurrency=7, attestation_public_contract=public,
     )
 
     assert config["stage1_enabled"] is True
@@ -832,6 +839,9 @@ def test_screen_stage1_arm_flows_into_commands_manifest_config_and_hashes(
     )
     assert all(spec.runner_arm == "stage1" for spec in specs)
     assert all(spec.argv[spec.argv.index("--arm") + 1] == "stage1" for spec in specs)
+    contracts, _ = _b2_public_contracts_and_authorities(
+        [spec.name for spec in specs])
+    specs = _b2_specs_with_public_contracts(specs, contracts)
 
     full_ids = tuple(f"{stem}-hash" for stem in screen.FOCUS_GAMES)
     monkeypatch.setattr(screen, "screen_environment_identity", lambda: {
@@ -865,6 +875,9 @@ def test_stage1_manifest_round_trip_supports_real_runner_host_check(
         base_url="https://example--q38.modal.run/v1", output_root=output_root,
         seed=38101, runner_arm="stage1",
     )
+    contracts, _ = _b2_public_contracts_and_authorities(
+        [spec.name for spec in specs])
+    specs = _b2_specs_with_public_contracts(specs, contracts)
 
     screen.write_manifest(output_root, specs)
     expectation = screen.load_block_expectation(output_root)
@@ -2888,3 +2901,1957 @@ def test_write_manifest_clears_stale_success_before_manifest_publication(
     state = json.loads(summary_path.read_text(encoding="utf-8"))
     assert state["status"] == "running/incomplete"
     assert state["block_id"] != "stale"
+
+
+def _b2_stage1_specs(screen, tmp_path: Path) -> list[object]:
+    return screen.build_screen_commands(
+        python=Path("python3"), runner=Path("offkaggle/run_wave.py"),
+        base_url="https://example--q38.modal.run/v1", output_root=tmp_path,
+        seed=38101, runner_arm="stage1",
+    )
+
+
+def _b2_public_contracts_and_authorities(names: list[str]):
+    from offkaggle.qwen38_attestation import generate_arm_signer
+
+    authorities = {name: generate_arm_signer() for name in names}
+    contracts = {name: authority.public_contract()
+                 for name, authority in authorities.items()}
+    return contracts, authorities
+
+
+def _b2_specs_with_public_contracts(specs, contracts):
+    if specs and "attestation_public_contract" in {
+        field.name for field in fields(type(specs[0]))
+    }:
+        return [replace(
+            spec, attestation_public_contract=contracts[spec.name],
+        ) for spec in specs]
+    fixture_type = make_dataclass(
+        "_B2BoundLaunchSpec",
+        [(field.name, field.type) for field in fields(type(specs[0]))]
+        + [("attestation_public_contract", dict[str, object])],
+        frozen=True,
+    )
+    return [fixture_type(
+        **spec.__dict__, attestation_public_contract=contracts[spec.name],
+    ) for spec in specs]
+
+
+def _b2_find_public_contract(value: object) -> dict[str, object] | None:
+    required = {"schema_version", "algorithm", "public_key", "key_id"}
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if type(current) is dict:
+            if set(current) == required:
+                return current
+            pending.extend(current.values())
+        elif type(current) in (list, tuple):
+            pending.extend(current)
+    return None
+
+
+def _b2_capture_error(operation):
+    try:
+        operation()
+    except BaseException as error:
+        return error
+    pytest.fail("expected operation to fail", pytrace=False)
+
+
+def _b2_traceback_retains_authority(error: BaseException, public_hex: str) -> bool:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    pending: list[tuple[object, int]] = []
+    errors = [error]
+    seen_errors: set[int] = set()
+    while errors:
+        current = errors.pop()
+        if id(current) in seen_errors:
+            continue
+        seen_errors.add(id(current))
+        pending.append((current, 0))
+        pending.extend((item, 0) for item in current.args)
+        traceback = current.__traceback__
+        while traceback is not None:
+            pending.extend((item, 0) for item in traceback.tb_frame.f_locals.values())
+            traceback = traceback.tb_next
+        if current.__cause__ is not None:
+            errors.append(current.__cause__)
+        if current.__context__ is not None:
+            errors.append(current.__context__)
+
+    seen: set[int] = set()
+    while pending:
+        value, depth = pending.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        candidate = None
+        if isinstance(value, Ed25519PrivateKey):
+            candidate = value
+        elif type(value) in (bytes, bytearray, memoryview) and len(value) == 32:
+            try:
+                candidate = Ed25519PrivateKey.from_private_bytes(bytes(value))
+            except (TypeError, ValueError):
+                pass
+        elif type(value) is str:
+            raw_candidate = None
+            try:
+                if len(value) == 64:
+                    raw_candidate = bytes.fromhex(value)
+                else:
+                    raw_candidate = base64.b64decode(value, validate=True)
+            except (ValueError, TypeError):
+                pass
+            if raw_candidate is not None and len(raw_candidate) == 32:
+                try:
+                    candidate = Ed25519PrivateKey.from_private_bytes(raw_candidate)
+                except (TypeError, ValueError):
+                    pass
+        if candidate is not None:
+            observed = candidate.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            ).hex()
+            if observed == public_hex:
+                return True
+        if depth >= 3:
+            continue
+        if type(value) is dict:
+            pending.extend((item, depth + 1) for item in value.keys())
+            pending.extend((item, depth + 1) for item in value.values())
+        elif type(value) in (list, tuple, set):
+            pending.extend((item, depth + 1) for item in value)
+        else:
+            if isinstance(value, BaseException):
+                pending.extend((item, depth + 1) for item in value.args)
+            attributes = getattr(value, "__dict__", None)
+            if type(attributes) is dict:
+                pending.extend((item, depth + 1) for item in attributes.values())
+            bound_self = getattr(value, "__self__", None)
+            if bound_self is not None:
+                pending.append((bound_self, depth + 1))
+            closure = getattr(value, "__closure__", None)
+            if type(closure) is tuple:
+                for cell in closure:
+                    try:
+                        pending.append((cell.cell_contents, depth + 1))
+                    except ValueError:
+                        pass
+            for slot in getattr(type(value), "__slots__", ()):
+                if type(slot) is str and hasattr(value, slot):
+                    pending.append((getattr(value, slot), depth + 1))
+    return False
+
+
+@pytest.mark.parametrize("representation", ["raw", "hex", "base64"])
+@pytest.mark.parametrize(
+    "location", ["args", "nested_args", "attribute", "dict_key", "closure"],
+)
+def test_b2_leak_oracle_detects_exception_attributes_and_mapping_keys(
+    representation: str, location: str,
+) -> None:
+    authority = _b2_public_contracts_and_authorities(["arm"])[1]["arm"]
+    public_hex = str(authority.public_contract()["public_key"])
+    seed = authority.raw_seed_once()
+    if representation == "raw":
+        exposed: object = bytes(seed)
+    elif representation == "hex":
+        exposed = bytes(seed).hex()
+    else:
+        exposed = base64.b64encode(bytes(seed)).decode("ascii")
+    seed[:] = b"\x00" * len(seed)
+    if location == "args":
+        error = RuntimeError(exposed)
+    elif location == "nested_args":
+        error = RuntimeError({"nested": [exposed]})
+    else:
+        error = RuntimeError("generic")
+        if location == "attribute":
+            error.private_seed = exposed
+        elif location == "dict_key":
+            error.private_seed = {exposed: "attacker-controlled-key"}
+        else:
+            error.callback = lambda: exposed
+
+    if not _b2_traceback_retains_authority(error, public_hex):
+        pytest.fail("traceback leak oracle missed recoverable signing material", pytrace=False)
+
+
+def test_b2_leak_oracle_detects_seed_memoryview() -> None:
+    authority = _b2_public_contracts_and_authorities(["arm"])[1]["arm"]
+    public_hex = str(authority.public_contract()["public_key"])
+    seed = authority.raw_seed_once()
+    retained = memoryview(bytes(seed))
+    seed[:] = b"\x00" * len(seed)
+    error = RuntimeError("generic")
+    error.private_seed = retained
+
+    if not _b2_traceback_retains_authority(error, public_hex):
+        pytest.fail("traceback leak oracle missed memoryview signing material", pytrace=False)
+
+
+def test_b2_stage1_manifest_precommits_unique_exact_public_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    specs = _b2_stage1_specs(screen, tmp_path)
+    contracts, _ = _b2_public_contracts_and_authorities(
+        [spec.name for spec in specs])
+    bound_specs = _b2_specs_with_public_contracts(specs, contracts)
+    full_ids = tuple(f"{stem}-hash" for stem in screen.FOCUS_GAMES)
+    monkeypatch.setattr(screen, "screen_environment_identity", lambda: {
+        "full_game_ids": full_ids,
+        "environment_manifest_sha256": "e" * 64,
+        "toolkit_revision": "toolkit-rev",
+    })
+    monkeypatch.setattr(screen, "identity_code_hashes", lambda *args, **kwargs: {
+        "runner": "a" * 64, "attestation": "b" * 64,
+        "dependency_lock": "c" * 64,
+    })
+
+    expectation = screen.build_block_expectation(
+        bound_specs, block_id="b2-public", created_utc="2026-08-17T12:00:00Z")
+    observed = [_b2_find_public_contract(arm.config) for arm in expectation.arms]
+
+    assert observed == [contracts[spec.name] for spec in specs]
+    assert len({item["public_key"] for item in observed if item is not None}) == len(specs)
+    assert len({item["key_id"] for item in observed if item is not None}) == len(specs)
+    assert all("stage1_adoption_v1" in arm.config for arm in expectation.arms)
+
+
+def test_b2_public_identity_changes_arm_and_block_contract_digests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    specs = _b2_stage1_specs(screen, tmp_path)
+    names = [spec.name for spec in specs]
+    first_contracts, _ = _b2_public_contracts_and_authorities(names)
+    second_contracts = dict(first_contracts)
+    second_contracts[names[0]] = _b2_public_contracts_and_authorities(
+        [names[0]])[0][names[0]]
+    full_ids = tuple(f"{stem}-hash" for stem in screen.FOCUS_GAMES)
+    monkeypatch.setattr(screen, "screen_environment_identity", lambda: {
+        "full_game_ids": full_ids, "environment_manifest_sha256": "e" * 64,
+        "toolkit_revision": "toolkit-rev",
+    })
+    monkeypatch.setattr(screen, "identity_code_hashes", lambda *args, **kwargs: {
+        "runner": "a" * 64, "attestation": "b" * 64,
+        "dependency_lock": "c" * 64,
+    })
+    monkeypatch.setattr(screen.uuid, "uuid4", lambda: "fixed-run-identity")
+    first = screen.build_block_expectation(
+        _b2_specs_with_public_contracts(specs, first_contracts),
+        block_id="same-block", created_utc="2026-08-17T12:00:00Z")
+    second = screen.build_block_expectation(
+        _b2_specs_with_public_contracts(specs, second_contracts),
+        block_id="same-block", created_utc="2026-08-17T12:00:00Z")
+
+    assert screen.canonical_contract_sha256(first.arms[0]) != screen.canonical_contract_sha256(
+        second.arms[0])
+    assert screen.canonical_block_contract_sha256(first) != screen.canonical_block_contract_sha256(
+        second)
+
+
+def test_b2_manifest_launchspec_argv_and_env_are_secret_and_fd_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    specs = _b2_stage1_specs(screen, tmp_path)
+    contracts, authorities = _b2_public_contracts_and_authorities(
+        [spec.name for spec in specs])
+    secret_hexes: list[str] = []
+    for authority in authorities.values():
+        seed = authority.raw_seed_once()
+        secret_hexes.append(bytes(seed).hex())
+        seed[:] = b"\x00" * len(seed)
+    bound_specs = _b2_specs_with_public_contracts(specs, contracts)
+    full_ids = tuple(f"{stem}-hash" for stem in screen.FOCUS_GAMES)
+    monkeypatch.setattr(screen, "screen_environment_identity", lambda: {
+        "full_game_ids": full_ids, "environment_manifest_sha256": "e" * 64,
+        "toolkit_revision": "toolkit-rev",
+    })
+    monkeypatch.setattr(screen, "identity_code_hashes", lambda *args, **kwargs: {
+        "runner": "a" * 64, "attestation": "b" * 64,
+        "dependency_lock": "c" * 64,
+    })
+    expectation = screen.build_block_expectation(
+        bound_specs, block_id="secret-free", created_utc="2026-08-17T12:00:00Z")
+    manifest = screen.manifest_for(bound_specs, expectation)
+    serialized = json.dumps(manifest, sort_keys=True)
+
+    manifest_path = screen.write_manifest(tmp_path, bound_specs)
+    written = manifest_path.read_text(encoding="utf-8")
+
+    for public_form in (serialized, written):
+        assert "attestation-seed-fd" not in public_form
+        assert '"private_key"' not in public_form.casefold()
+        assert '"private_seed"' not in public_form.casefold()
+        assert all(secret not in public_form for secret in secret_hexes)
+    assert all(not any(arg.isdecimal() and "fd" in spec.argv[index - 1].casefold()
+                       for index, arg in enumerate(spec.argv) if index)
+               for spec in specs)
+
+
+@pytest.mark.parametrize("runner_arm", ["shipped", "base"])
+def test_b2_legacy_manifest_omits_attestation_field_instead_of_serializing_null(
+    tmp_path: Path, runner_arm: str,
+) -> None:
+    screen = load_screen_module()
+    specs = screen.build_screen_commands(
+        python=Path("python3"), runner=Path("offkaggle/run_wave.py"),
+        base_url="https://example--q38.modal.run/v1", output_root=tmp_path,
+        seed=38101, runner_arm=runner_arm,
+    )
+    manifest = screen.manifest_for(specs)
+
+    for arm in manifest["arms"]:
+        assert "attestation_public_contract" not in arm
+        assert "stage1_adoption_v1" not in arm
+
+
+def test_b2_manifest_rejects_duplicate_exact_attestation_identity(
+    tmp_path: Path,
+) -> None:
+    screen = load_screen_module()
+    specs = _b2_stage1_specs(screen, tmp_path)
+    contracts, _ = _b2_public_contracts_and_authorities([spec.name for spec in specs])
+    contracts[specs[1].name] = dict(contracts[specs[0].name])
+
+    with pytest.raises(ValueError, match="duplicate"):
+        screen.build_block_expectation(_b2_specs_with_public_contracts(specs, contracts))
+
+
+def test_b2_manifest_validates_key_id_before_identity_uniqueness(
+    tmp_path: Path,
+) -> None:
+    screen = load_screen_module()
+    specs = _b2_stage1_specs(screen, tmp_path)
+    contracts, _ = _b2_public_contracts_and_authorities([spec.name for spec in specs])
+    contracts[specs[1].name] = {
+        **contracts[specs[1].name], "key_id": contracts[specs[0].name]["key_id"],
+    }
+
+    with pytest.raises(ValueError, match="public|contract|key"):
+        screen.build_block_expectation(_b2_specs_with_public_contracts(specs, contracts))
+
+
+class _B2Process:
+    pid = 4242
+
+    def __init__(
+        self, *, returncode: int | None = 0, wait_error: BaseException | None = None,
+        held_fd: int | None = None, capture_seed: bool = False,
+    ) -> None:
+        self.returncode = returncode
+        self.wait_error = wait_error
+        self.held_fd = held_fd
+        self.capture_seed = capture_seed
+        self.captured_seed = bytearray()
+        self.terminated = 0
+        self.waited = 0
+
+    def wait(self) -> int:
+        self.waited += 1
+        if self.held_fd is not None:
+            if self.capture_seed:
+                while True:
+                    chunk = os.read(self.held_fd, 64)
+                    if not chunk:
+                        break
+                    self.captured_seed.extend(chunk)
+            os.close(self.held_fd)
+            self.held_fd = None
+        if self.wait_error is not None:
+            raise self.wait_error
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated += 1
+        if self.held_fd is not None:
+            os.close(self.held_fd)
+            self.held_fd = None
+        self.returncode = -15
+
+
+def test_b2_run_block_transports_seed_only_in_runtime_argv_and_intended_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    raw_specs = _b2_stage1_specs(screen, tmp_path)[:1]
+    contracts, authorities = _b2_public_contracts_and_authorities([raw_specs[0].name])
+    specs = _b2_specs_with_public_contracts(raw_specs, contracts)
+    popen_calls: list[tuple[list[str], dict[str, object]]] = []
+    child_processes: list[_B2Process] = []
+    original_write = os.write
+    original_close = os.close
+    close_counts: dict[int, int] = {}
+    exported_buffers: list[bytearray] = []
+    secret_hexes: list[str] = []
+    write_fds: list[int] = []
+    writes = 0
+    authority_type = type(next(iter(authorities.values())))
+    original_export = authority_type.raw_seed_once
+
+    def capture_export(authority):
+        exported = original_export(authority)
+        exported_buffers.append(exported)
+        secret_hexes.append(bytes(exported).hex())
+        return exported
+
+    def fake_popen(argv, **kwargs):
+        os.fstat(kwargs["pass_fds"][0])
+        popen_calls.append((list(argv), kwargs))
+        process = _B2Process(
+            held_fd=os.dup(kwargs["pass_fds"][0]), capture_seed=True,
+        )
+        child_processes.append(process)
+        return process
+
+    def partial_write(fd: int, payload: bytes | bytearray) -> int:
+        nonlocal writes
+        writes += 1
+        write_fds.append(fd)
+        if writes == 1:
+            raise InterruptedError(errno.EINTR, "interrupted")
+        count = min(7, len(payload))
+        return original_write(fd, payload[:count])
+
+    def tracked_close(fd: int) -> None:
+        close_counts[fd] = close_counts.get(fd, 0) + 1
+        original_close(fd)
+
+    monkeypatch.setattr(screen.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(screen.os, "write", partial_write)
+    monkeypatch.setattr(screen.os, "close", tracked_close)
+    monkeypatch.setattr(authority_type, "raw_seed_once", capture_export)
+
+    assert screen.run_block(specs, signing_authorities=authorities) == {
+        specs[0].name: 0,
+    }
+    runtime_argv, kwargs = popen_calls[0]
+    assert runtime_argv[:len(specs[0].argv)] == list(specs[0].argv)
+    assert runtime_argv[len(specs[0].argv)] == "--attestation-seed-fd"
+    read_fd = int(runtime_argv[-1])
+    assert kwargs["close_fds"] is True
+    assert kwargs["pass_fds"] == (read_fd,)
+    assert "--attestation-seed-fd" not in specs[0].argv
+    runtime_public_text = json.dumps({
+        "argv": runtime_argv, "env": kwargs["env"],
+    }, sort_keys=True)
+    if any(secret in runtime_public_text for secret in secret_hexes):
+        pytest.fail("runtime argv or environment exposed signing seed material", pytrace=False)
+    assert close_counts[read_fd] == 1
+    assert close_counts[write_fds[0]] == 1
+    assert writes >= 6
+    if not exported_buffers or any(exported_buffers[0]):
+        pytest.fail("exported signing seed buffer was not zeroed", pytrace=False)
+    if len(child_processes) != 1 or len(child_processes[0].captured_seed) != 32:
+        pytest.fail("child did not receive exactly one 32-byte signing seed", pytrace=False)
+
+
+def test_b2_each_child_receives_its_unique_matching_seed_and_eof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    screen = load_screen_module()
+    raw_specs = _b2_stage1_specs(screen, tmp_path)[:2]
+    names = [spec.name for spec in raw_specs]
+    contracts, authorities = _b2_public_contracts_and_authorities(names)
+    specs = _b2_specs_with_public_contracts(raw_specs, contracts)
+    children: list[_B2Process] = []
+
+    def fake_popen(argv, **kwargs):
+        child = _B2Process(
+            held_fd=os.dup(kwargs["pass_fds"][0]), capture_seed=True,
+        )
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(screen.subprocess, "Popen", fake_popen)
+    assert screen.run_block(specs, signing_authorities=authorities) == {
+        name: 0 for name in names
+    }
+
+    if len(children) != 2 or any(len(child.captured_seed) != 32 for child in children):
+        pytest.fail("each child must receive exactly 32 seed bytes followed by EOF", pytrace=False)
+    observed_public: list[str] = []
+    for child in children:
+        key = Ed25519PrivateKey.from_private_bytes(bytes(child.captured_seed))
+        observed_public.append(key.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        ).hex())
+        child.captured_seed[:] = b"\x00" * len(child.captured_seed)
+    expected_public = [str(contracts[name]["public_key"]) for name in names]
+    if observed_public != expected_public or len(set(observed_public)) != len(names):
+        pytest.fail("child signing seeds did not match unique precommitted identities", pytrace=False)
+
+
+def test_b2_legacy_run_block_uses_exact_argv_without_descriptor_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    spec = screen.build_screen_commands(
+        python=Path("python3"), runner=Path("offkaggle/run_wave.py"),
+        base_url="https://example--q38.modal.run/v1", output_root=tmp_path,
+        seed=38101, runner_arm="shipped",
+    )[0]
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_popen(argv, **kwargs):
+        if "pass_fds" in kwargs or any("attestation" in item for item in argv):
+            pytest.fail("legacy launch received descriptor transport", pytrace=False)
+        calls.append((list(argv), kwargs))
+        return _B2Process()
+
+    monkeypatch.setattr(
+        screen.os, "pipe", lambda: pytest.fail("legacy launch created a seed pipe"),
+    )
+    monkeypatch.setattr(screen.subprocess, "Popen", fake_popen)
+
+    assert screen.run_block([spec]) == {spec.name: 0}
+    assert calls[0][0] == list(spec.argv)
+    assert "pass_fds" not in calls[0][1]
+    assert "close_fds" not in calls[0][1]
+
+
+@pytest.mark.parametrize("case", ["missing", "extra", "wrong", "duplicate"])
+def test_b2_run_block_rejects_nonexact_authority_mapping_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    screen = load_screen_module()
+    raw_specs = _b2_stage1_specs(screen, tmp_path)[:2]
+    names = [spec.name for spec in raw_specs]
+    contracts, authorities = _b2_public_contracts_and_authorities(names)
+    specs = _b2_specs_with_public_contracts(raw_specs, contracts)
+    if case == "missing":
+        supplied = {names[0]: authorities[names[0]]}
+    elif case == "extra":
+        supplied = {**authorities, "not-an-arm": authorities[names[0]]}
+    elif case == "wrong":
+        supplied = {names[0]: authorities[names[1]], names[1]: authorities[names[0]]}
+    else:
+        supplied = {name: authorities[names[0]] for name in names}
+    launched = []
+    monkeypatch.setattr(
+        screen.subprocess, "Popen", lambda *args, **kwargs: launched.append(args),
+    )
+
+    with pytest.raises(ValueError, match="authority|signing|duplicate|exact"):
+        screen.run_block(specs, signing_authorities=supplied)
+    assert launched == []
+    # run_block can burn only authorities actually handed across its boundary;
+    # the controller owns and discards any omitted authority in its finally path.
+    for authority in set(supplied.values()):
+        with pytest.raises(RuntimeError, match="already used"):
+            authority.raw_seed_once()
+
+
+def test_b2_popen_failure_discards_all_authorities_without_traceback_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    raw_specs = _b2_stage1_specs(screen, tmp_path)[:2]
+    names = [spec.name for spec in raw_specs]
+    contracts, authorities = _b2_public_contracts_and_authorities(names)
+    specs = _b2_specs_with_public_contracts(raw_specs, contracts)
+    public_hexes = [str(contracts[name]["public_key"]) for name in names]
+    original_pipe = os.pipe
+    original_close = os.close
+    opened_fds: list[int] = []
+    close_counts: dict[int, int] = {}
+
+    def tracked_pipe():
+        pair = original_pipe()
+        opened_fds.extend(pair)
+        return pair
+
+    def tracked_close(fd: int) -> None:
+        close_counts[fd] = close_counts.get(fd, 0) + 1
+        original_close(fd)
+
+    def fail_popen(*args, **kwargs):
+        raise OSError("backend launch path and descriptor detail")
+
+    monkeypatch.setattr(screen.os, "pipe", tracked_pipe)
+    monkeypatch.setattr(screen.os, "close", tracked_close)
+    monkeypatch.setattr(screen.subprocess, "Popen", fail_popen)
+    error = _b2_capture_error(
+        lambda: screen.run_block(specs, signing_authorities=authorities),
+    )
+
+    assert type(error) is RuntimeError
+    assert str(error) == "arm launch failed"
+    assert opened_fds and all(close_counts[fd] == 1 for fd in opened_fds)
+    assert all(not _b2_traceback_retains_authority(error, public_hex)
+               for public_hex in public_hexes)
+    for authority in authorities.values():
+        with pytest.raises(RuntimeError, match="already used"):
+            authority.raw_seed_once()
+
+
+def test_b2_epipe_is_generic_zeroes_export_and_discards_unused_authorities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    raw_specs = _b2_stage1_specs(screen, tmp_path)[:2]
+    names = [spec.name for spec in raw_specs]
+    contracts, authorities = _b2_public_contracts_and_authorities(names)
+    specs = _b2_specs_with_public_contracts(raw_specs, contracts)
+    authority_type = type(next(iter(authorities.values())))
+    original_export = authority_type.raw_seed_once
+    exported: list[bytearray] = []
+    process = _B2Process(returncode=None)
+
+    def capture_export(authority):
+        seed = original_export(authority)
+        exported.append(seed)
+        return seed
+
+    monkeypatch.setattr(authority_type, "raw_seed_once", capture_export)
+    def fake_popen(*args, **kwargs):
+        process.held_fd = os.dup(kwargs["pass_fds"][0])
+        return process
+
+    monkeypatch.setattr(screen.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        screen.os, "write",
+        lambda *args, **kwargs: (_ for _ in ()).throw(BrokenPipeError(errno.EPIPE, "pipe")),
+    )
+    error = _b2_capture_error(
+        lambda: screen.run_block(specs, signing_authorities=authorities),
+    )
+
+    assert type(error) is RuntimeError
+    assert str(error) == "arm seed transfer failed"
+    if not exported or any(exported[0]):
+        pytest.fail("exported signing seed buffer was not zeroed", pytrace=False)
+    assert process.terminated == 1
+    for authority in authorities.values():
+        with pytest.raises(RuntimeError, match="already used"):
+            authority.raw_seed_once()
+
+
+def test_b2_invalid_export_is_owned_zeroed_and_absent_from_failure_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    raw_spec = _b2_stage1_specs(screen, tmp_path)[0]
+    contracts, real_authorities = _b2_public_contracts_and_authorities([raw_spec.name])
+    specs = _b2_specs_with_public_contracts([raw_spec], contracts)
+    real_authority = real_authorities[raw_spec.name]
+    full_seed = real_authority.raw_seed_once()
+    invalid_seed = bytearray(full_seed[:-1])
+    full_seed[:] = b"\x00" * len(full_seed)
+    original_bytes = bytes(invalid_seed)
+    process = _B2Process(returncode=None)
+
+    class InvalidExportAuthority:
+        def public_contract(self):
+            return real_authority.public_contract()
+
+        def raw_seed_once(self):
+            return invalid_seed
+
+        def discard(self):
+            real_authority.discard()
+
+    def fake_popen(*args, **kwargs):
+        process.held_fd = os.dup(kwargs["pass_fds"][0])
+        return process
+
+    monkeypatch.setattr(screen.subprocess, "Popen", fake_popen)
+    error = _b2_capture_error(lambda: screen.run_block(
+        specs, signing_authorities={raw_spec.name: InvalidExportAuthority()},
+    ))
+
+    assert type(error) is RuntimeError
+    assert str(error) == "arm seed transfer failed"
+    if any(invalid_seed):
+        pytest.fail("invalid exported seed buffer was not zeroed", pytrace=False)
+    retained_original = False
+    pending_errors: list[BaseException] = [error]
+    seen_errors: set[int] = set()
+    while pending_errors:
+        current = pending_errors.pop()
+        if id(current) in seen_errors:
+            continue
+        seen_errors.add(id(current))
+        traceback = current.__traceback__
+        while traceback is not None:
+            if any(
+                type(value) in (bytes, bytearray, memoryview)
+                and bytes(value) == original_bytes
+                for value in traceback.tb_frame.f_locals.values()
+            ):
+                retained_original = True
+            traceback = traceback.tb_next
+        if current.__cause__ is not None:
+            pending_errors.append(current.__cause__)
+        if current.__context__ is not None:
+            pending_errors.append(current.__context__)
+    assert retained_original is False
+    assert process.terminated == 1
+
+
+@pytest.mark.parametrize("failure_mode", ["zero_write", "partial_then_epipe"])
+def test_b2_seed_write_failures_close_both_fds_once_and_hide_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str,
+) -> None:
+    screen = load_screen_module()
+    raw_spec = _b2_stage1_specs(screen, tmp_path)[0]
+    contracts, authorities = _b2_public_contracts_and_authorities([raw_spec.name])
+    specs = _b2_specs_with_public_contracts([raw_spec], contracts)
+    authority = authorities[raw_spec.name]
+    public_hex = str(contracts[raw_spec.name]["public_key"])
+    authority_type = type(authority)
+    original_export = authority_type.raw_seed_once
+    original_write = os.write
+    original_close = os.close
+    exported: list[bytearray] = []
+    close_counts: dict[int, int] = {}
+    read_fds: list[int] = []
+    write_fds: list[int] = []
+    writes = 0
+
+    def capture_export(item):
+        seed = original_export(item)
+        exported.append(seed)
+        return seed
+
+    def fake_popen(argv, **kwargs):
+        read_fd = kwargs["pass_fds"][0]
+        read_fds.append(read_fd)
+        return _B2Process(returncode=None, held_fd=os.dup(read_fd))
+
+    def failing_write(fd: int, payload: bytes | bytearray) -> int:
+        nonlocal writes
+        writes += 1
+        write_fds.append(fd)
+        if failure_mode == "zero_write":
+            return 0
+        if writes == 1:
+            return original_write(fd, payload[:9])
+        raise BrokenPipeError(errno.EPIPE, "backend pipe detail")
+
+    def tracked_close(fd: int) -> None:
+        close_counts[fd] = close_counts.get(fd, 0) + 1
+        original_close(fd)
+
+    monkeypatch.setattr(authority_type, "raw_seed_once", capture_export)
+    monkeypatch.setattr(screen.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(screen.os, "write", failing_write)
+    monkeypatch.setattr(screen.os, "close", tracked_close)
+    error = _b2_capture_error(
+        lambda: screen.run_block(specs, signing_authorities=authorities),
+    )
+
+    assert type(error) is RuntimeError
+    assert str(error) == "arm seed transfer failed"
+    assert read_fds and close_counts[read_fds[0]] == 1
+    assert write_fds and close_counts[write_fds[0]] == 1
+    if not exported or any(exported[0]):
+        pytest.fail("exported signing seed buffer was not zeroed", pytrace=False)
+    assert not _b2_traceback_retains_authority(error, public_hex)
+    with pytest.raises(RuntimeError, match="already used"):
+        authority.raw_seed_once()
+
+
+def test_b2_repeated_eintr_has_bounded_retry_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    raw_spec = _b2_stage1_specs(screen, tmp_path)[0]
+    contracts, authorities = _b2_public_contracts_and_authorities([raw_spec.name])
+    specs = _b2_specs_with_public_contracts([raw_spec], contracts)
+    authority = authorities[raw_spec.name]
+    authority_type = type(authority)
+    original_export = authority_type.raw_seed_once
+    exported: list[bytearray] = []
+    write_calls = 0
+    process = _B2Process(returncode=None)
+
+    def capture_export(item):
+        seed = original_export(item)
+        exported.append(seed)
+        return seed
+
+    def fake_popen(*args, **kwargs):
+        process.held_fd = os.dup(kwargs["pass_fds"][0])
+        return process
+
+    def interrupted_write(*args, **kwargs):
+        nonlocal write_calls
+        write_calls += 1
+        raise InterruptedError(errno.EINTR, "persistent interrupt detail")
+
+    monkeypatch.setattr(authority_type, "raw_seed_once", capture_export)
+    monkeypatch.setattr(screen.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(screen.os, "write", interrupted_write)
+    error = _b2_capture_error(
+        lambda: screen.run_block(specs, signing_authorities=authorities),
+    )
+
+    assert type(error) is RuntimeError
+    assert str(error) == "arm seed transfer failed"
+    assert 1 < write_calls <= 8
+    if not exported or any(exported[0]):
+        pytest.fail("exported signing seed buffer was not zeroed", pytrace=False)
+    assert not _b2_traceback_retains_authority(
+        error, str(contracts[raw_spec.name]["public_key"]))
+
+
+@pytest.mark.parametrize("failure_point", ["pipe", "popen", "write"])
+def test_b2_launch_failure_closes_unregistered_log_handle_exactly_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_point: str,
+) -> None:
+    screen = load_screen_module()
+    raw_spec = _b2_stage1_specs(screen, tmp_path)[0]
+    contracts, authorities = _b2_public_contracts_and_authorities([raw_spec.name])
+    specs = _b2_specs_with_public_contracts([raw_spec], contracts)
+
+    class LogHandle:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+    handle = LogHandle()
+    monkeypatch.setattr(Path, "open", lambda *args, **kwargs: handle)
+    if failure_point == "pipe":
+        monkeypatch.setattr(
+            screen.os, "pipe", lambda: (_ for _ in ()).throw(OSError("pipe detail")),
+        )
+    elif failure_point == "popen":
+        monkeypatch.setattr(
+            screen.subprocess, "Popen",
+            lambda *args, **kwargs: (_ for _ in ()).throw(OSError("popen detail")),
+        )
+    else:
+        process = _B2Process(returncode=None)
+
+        def fake_popen(*args, **kwargs):
+            process.held_fd = os.dup(kwargs["pass_fds"][0])
+            return process
+
+        monkeypatch.setattr(screen.subprocess, "Popen", fake_popen)
+        monkeypatch.setattr(
+            screen.os, "write",
+            lambda *args, **kwargs: (_ for _ in ()).throw(BrokenPipeError(errno.EPIPE, "write")),
+        )
+
+    _b2_capture_error(lambda: screen.run_block(specs, signing_authorities=authorities))
+    assert handle.close_calls == 1
+
+
+def test_b2_parent_read_fd_close_failure_is_single_attempt_and_aba_safe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    raw_spec = _b2_stage1_specs(screen, tmp_path)[0]
+    contracts, authorities = _b2_public_contracts_and_authorities([raw_spec.name])
+    specs = _b2_specs_with_public_contracts([raw_spec], contracts)
+    original_close = os.close
+    read_fd: int | None = None
+    close_attempts: dict[int, int] = {}
+    process = _B2Process(returncode=None)
+
+    def fake_popen(*args, **kwargs):
+        nonlocal read_fd
+        read_fd = kwargs["pass_fds"][0]
+        process.held_fd = os.dup(read_fd)
+        return process
+
+    def close_consumed_then_failed(fd: int) -> None:
+        close_attempts[fd] = close_attempts.get(fd, 0) + 1
+        if fd == read_fd and close_attempts[fd] == 1:
+            original_close(fd)
+            raise OSError(errno.EINTR, "close consumed descriptor")
+        original_close(fd)
+
+    monkeypatch.setattr(screen.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(screen.os, "close", close_consumed_then_failed)
+
+    with pytest.raises(RuntimeError, match="arm launch failed"):
+        screen.run_block(specs, signing_authorities=authorities)
+    assert read_fd is not None and close_attempts[read_fd] == 1
+
+
+@pytest.mark.parametrize("case", ["stage1_missing", "legacy_public", "mixed"])
+def test_b2_run_block_prevalidates_every_launchspec_role_before_side_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    screen = load_screen_module()
+    if case == "stage1_missing":
+        specs = _b2_stage1_specs(screen, tmp_path)[:1]
+        authorities = None
+    elif case == "legacy_public":
+        legacy = screen.build_screen_commands(
+            python=Path("python3"), runner=Path("offkaggle/run_wave.py"),
+            base_url="https://example--q38.modal.run/v1", output_root=tmp_path,
+            seed=38101, runner_arm="shipped",
+        )[:1]
+        contracts, authorities = _b2_public_contracts_and_authorities([legacy[0].name])
+        specs = _b2_specs_with_public_contracts(legacy, contracts)
+    else:
+        raw = _b2_stage1_specs(screen, tmp_path)[:2]
+        contracts, all_authorities = _b2_public_contracts_and_authorities(
+            [spec.name for spec in raw])
+        bound = _b2_specs_with_public_contracts(raw[:1], contracts)
+        specs = [*bound, raw[1]]
+        authorities = {raw[0].name: all_authorities[raw[0].name]}
+    side_effects: list[str] = []
+    raw_seed_calls = 0
+    discard_calls = 0
+    supplied_values = list((authorities or {}).values())
+    if supplied_values:
+        authority_type = type(supplied_values[0])
+        original_raw_seed_once = authority_type.raw_seed_once
+        original_discard = authority_type.discard
+
+        def observed_raw_seed_once(authority):
+            nonlocal raw_seed_calls
+            raw_seed_calls += 1
+            return original_raw_seed_once(authority)
+
+        def observed_discard(authority):
+            nonlocal discard_calls
+            discard_calls += 1
+            return original_discard(authority)
+
+        monkeypatch.setattr(authority_type, "raw_seed_once", observed_raw_seed_once)
+        monkeypatch.setattr(authority_type, "discard", observed_discard)
+    original_pipe = os.pipe
+    monkeypatch.setattr(
+        screen.os, "pipe", lambda: side_effects.append("pipe") or original_pipe(),
+    )
+    monkeypatch.setattr(
+        screen.subprocess, "Popen",
+        lambda *args, **kwargs: side_effects.append("popen") or _B2Process(),
+    )
+
+    with pytest.raises(ValueError, match="LaunchSpec|role|Stage1|legacy|mixed|contract"):
+        screen.run_block(specs, signing_authorities=authorities)
+    assert side_effects == []
+    assert all(not spec.output_root.exists() for spec in specs)
+    assert raw_seed_calls == 0
+    assert discard_calls == len({id(item) for item in supplied_values})
+
+
+def test_b2_pipe_creation_failure_is_generic_and_discards_every_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    raw_specs = _b2_stage1_specs(screen, tmp_path)[:2]
+    names = [spec.name for spec in raw_specs]
+    contracts, authorities = _b2_public_contracts_and_authorities(names)
+    specs = _b2_specs_with_public_contracts(raw_specs, contracts)
+    launched: list[object] = []
+    monkeypatch.setattr(
+        screen.os, "pipe",
+        lambda: (_ for _ in ()).throw(OSError("pipe backend detail")),
+    )
+    monkeypatch.setattr(
+        screen.subprocess, "Popen",
+        lambda *args, **kwargs: launched.append((args, kwargs)),
+    )
+    error = _b2_capture_error(
+        lambda: screen.run_block(specs, signing_authorities=authorities),
+    )
+
+    assert type(error) is RuntimeError
+    assert str(error) == "arm launch failed"
+    assert launched == []
+    assert all(not _b2_traceback_retains_authority(
+        error, str(contracts[name]["public_key"])) for name in names)
+    for authority in authorities.values():
+        with pytest.raises(RuntimeError, match="already used"):
+            authority.raw_seed_once()
+
+
+def test_b2_child_nonzero_terminates_siblings_and_burns_all_authorities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    raw_specs = _b2_stage1_specs(screen, tmp_path)[:2]
+    names = [spec.name for spec in raw_specs]
+    contracts, authorities = _b2_public_contracts_and_authorities(names)
+    specs = _b2_specs_with_public_contracts(raw_specs, contracts)
+    failed = _B2Process(returncode=9)
+    sibling = _B2Process(returncode=None)
+    processes = iter((failed, sibling))
+
+    def fake_popen(*args, **kwargs):
+        process = next(processes)
+        process.held_fd = os.dup(kwargs["pass_fds"][0])
+        return process
+
+    monkeypatch.setattr(
+        screen.subprocess, "Popen", fake_popen,
+    )
+
+    statuses = screen.run_block(specs, signing_authorities=authorities)
+
+    assert statuses[names[0]] == 9
+    assert sibling.terminated == 1
+    assert sibling.waited >= 1
+    for authority in authorities.values():
+        with pytest.raises(RuntimeError, match="already used"):
+            authority.raw_seed_once()
+
+
+def test_b2_child_wait_failure_is_generic_and_cleans_every_child_and_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    raw_specs = _b2_stage1_specs(screen, tmp_path)[:2]
+    names = [spec.name for spec in raw_specs]
+    contracts, authorities = _b2_public_contracts_and_authorities(names)
+    specs = _b2_specs_with_public_contracts(raw_specs, contracts)
+    broken = _B2Process(
+        returncode=None, wait_error=OSError("wait backend process detail"),
+    )
+    sibling = _B2Process(returncode=None)
+    processes = iter((broken, sibling))
+
+    def fake_popen(*args, **kwargs):
+        process = next(processes)
+        process.held_fd = os.dup(kwargs["pass_fds"][0])
+        return process
+
+    monkeypatch.setattr(
+        screen.subprocess, "Popen", fake_popen,
+    )
+    error = _b2_capture_error(
+        lambda: screen.run_block(specs, signing_authorities=authorities),
+    )
+
+    assert type(error) is RuntimeError
+    assert str(error) == "child wait failed"
+    assert broken.terminated == 1
+    assert sibling.terminated == 1
+    assert all(not _b2_traceback_retains_authority(
+        error, str(contracts[name]["public_key"])) for name in names)
+    for authority in authorities.values():
+        with pytest.raises(RuntimeError, match="already used"):
+            authority.raw_seed_once()
+
+
+def test_b2_partial_launch_failure_terminates_child_and_discards_unused_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    raw_specs = _b2_stage1_specs(screen, tmp_path)[:2]
+    names = [spec.name for spec in raw_specs]
+    contracts, authorities = _b2_public_contracts_and_authorities(names)
+    specs = _b2_specs_with_public_contracts(raw_specs, contracts)
+    first = _B2Process(returncode=None)
+    calls = 0
+
+    def fake_popen(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("second child failed")
+        first.held_fd = os.dup(kwargs["pass_fds"][0])
+        return first
+
+    monkeypatch.setattr(screen.subprocess, "Popen", fake_popen)
+
+    with pytest.raises(RuntimeError, match="arm launch failed"):
+        screen.run_block(specs, signing_authorities=authorities)
+    assert first.terminated == 1
+    assert first.waited >= 1
+    with pytest.raises(RuntimeError, match="already used"):
+        authorities[names[1]].raw_seed_once()
+
+
+def _b2_assert_authorities_burned(authorities: list[object]) -> None:
+    if len(authorities) != 4:
+        pytest.fail("controller did not create one authority per Stage1 arm", pytrace=False)
+    for authority in authorities:
+        with pytest.raises(RuntimeError, match="already used"):
+            authority.raw_seed_once()
+
+
+def test_b2_controller_manifest_failure_discards_all_precommitted_authorities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from offkaggle.qwen38_attestation import generate_arm_signer
+
+    screen = load_screen_module()
+    created: list[object] = []
+    public_hexes: list[str] = []
+
+    def factory():
+        authority = generate_arm_signer()
+        created.append(authority)
+        public_hexes.append(str(authority.public_contract()["public_key"]))
+        return authority
+
+    monkeypatch.setattr(screen, "generate_arm_signer", factory, raising=False)
+    monkeypatch.setattr(
+        screen, "write_manifest",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            OSError("manifest backend detail")),
+    )
+    error = _b2_capture_error(lambda: screen.main([
+        "--run-block", "--runner-arm", "stage1",
+        "--base-url", "https://example--q38.modal.run/v1",
+        "--output-root", str(tmp_path),
+    ]))
+
+    assert isinstance(error, RuntimeError)
+    assert all(not _b2_traceback_retains_authority(error, public_hex)
+               for public_hex in public_hexes)
+    _b2_assert_authorities_burned(created)
+
+
+@pytest.mark.parametrize("failure_point", ["host", "remote"])
+def test_b2_controller_preflight_failure_discards_all_unused_authorities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_point: str,
+) -> None:
+    from offkaggle.qwen38_attestation import generate_arm_signer
+
+    screen = load_screen_module()
+    created: list[object] = []
+    public_hexes: list[str] = []
+
+    def factory():
+        authority = generate_arm_signer()
+        created.append(authority)
+        public_hexes.append(str(authority.public_contract()["public_key"]))
+        return authority
+
+    monkeypatch.setenv("ARC3_VLLM_TOKEN", "test-placeholder")
+    monkeypatch.setattr(screen, "generate_arm_signer", factory, raising=False)
+    monkeypatch.setattr(
+        screen, "write_manifest", lambda root, specs, **kwargs: root / "screen_manifest.json",
+    )
+    monkeypatch.setattr(
+        screen, "load_block_expectation", lambda root: SimpleNamespace(arms=()),
+    )
+    if failure_point == "host":
+        monkeypatch.setattr(
+            screen, "preflight_host",
+            lambda spec: (_ for _ in ()).throw(RuntimeError("host preflight detail")),
+        )
+        monkeypatch.setattr(
+            screen, "preflight_qwen38",
+            lambda *args, **kwargs: pytest.fail("remote preflight ran after host failure"),
+        )
+    else:
+        monkeypatch.setattr(screen, "preflight_host", lambda spec: None)
+        monkeypatch.setattr(
+            screen, "preflight_qwen38",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                RuntimeError("remote preflight detail")),
+        )
+    monkeypatch.setattr(
+        screen, "run_block", lambda *args, **kwargs: pytest.fail(
+            "children launched after preflight failure"),
+    )
+    error = _b2_capture_error(lambda: screen.main([
+        "--run-block", "--runner-arm", "stage1",
+        "--base-url", "https://example--q38.modal.run/v1",
+        "--output-root", str(tmp_path),
+    ]))
+
+    assert isinstance(error, RuntimeError)
+    assert all(not _b2_traceback_retains_authority(error, public_hex)
+               for public_hex in public_hexes)
+    _b2_assert_authorities_burned(created)
+
+
+def test_b2_stage1_main_precommits_public_contracts_and_hands_same_authorities_to_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from offkaggle.qwen38_attestation import generate_arm_signer
+
+    screen = load_screen_module()
+    created: list[object] = []
+    manifest_contracts: dict[str, object] = {}
+    handed_off: dict[str, object] = {}
+
+    def factory():
+        authority = generate_arm_signer()
+        created.append(authority)
+        return authority
+
+    def write_manifest(root, specs, **kwargs):
+        assert len(created) == len(specs) == 4
+        for spec in specs:
+            contract = _b2_find_public_contract(spec.__dict__)
+            assert contract is not None
+            manifest_contracts[spec.name] = contract
+        return root / "screen_manifest.json"
+
+    def run_block(specs, *, signing_authorities):
+        handed_off.update(signing_authorities)
+        return {spec.name: 9 for spec in specs}
+
+    monkeypatch.setenv("ARC3_VLLM_TOKEN", "test-placeholder")
+    monkeypatch.setattr(screen, "generate_arm_signer", factory, raising=False)
+    monkeypatch.setattr(screen, "write_manifest", write_manifest)
+    monkeypatch.setattr(
+        screen, "load_block_expectation", lambda root: SimpleNamespace(arms=()),
+    )
+    monkeypatch.setattr(screen, "preflight_host", lambda spec: None)
+    monkeypatch.setattr(screen, "preflight_qwen38", lambda *args, **kwargs: None)
+    monkeypatch.setattr(screen, "run_block", run_block)
+
+    result = screen.main([
+        "--run-block", "--runner-arm", "stage1",
+        "--base-url", "https://example--q38.modal.run/v1",
+        "--output-root", str(tmp_path),
+    ])
+
+    assert result == 2
+    assert list(handed_off) == [spec[0] for spec in screen.ARM_VALUES]
+    assert list(handed_off.values()) == created
+    assert {
+        name: authority.public_contract() for name, authority in handed_off.items()
+    } == manifest_contracts
+
+
+def test_b2_stage1_dry_run_discards_every_precommitted_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from offkaggle.qwen38_attestation import generate_arm_signer
+
+    screen = load_screen_module()
+    created: list[object] = []
+
+    def factory():
+        authority = generate_arm_signer()
+        created.append(authority)
+        return authority
+
+    monkeypatch.setattr(screen, "generate_arm_signer", factory, raising=False)
+    monkeypatch.setattr(
+        screen, "write_manifest", lambda root, specs, **kwargs: root / "screen_manifest.json",
+    )
+    monkeypatch.setattr(
+        screen, "load_block_expectation", lambda root: SimpleNamespace(arms=()),
+    )
+    monkeypatch.setattr(screen, "manifest_for", lambda specs, expectation: {"ok": True})
+
+    assert screen.main([
+        "--dry-run", "--runner-arm", "stage1",
+        "--base-url", "https://example--q38.modal.run/v1",
+        "--output-root", str(tmp_path),
+    ]) == 0
+    _b2_assert_authorities_burned(created)
+
+
+@pytest.mark.parametrize("runner_arm", ["shipped", "base"])
+def test_b2_legacy_main_never_generates_or_hands_off_signing_authorities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runner_arm: str,
+) -> None:
+    screen = load_screen_module()
+    run_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    monkeypatch.setenv("ARC3_VLLM_TOKEN", "test-placeholder")
+    monkeypatch.setattr(
+        screen, "generate_arm_signer",
+        lambda: pytest.fail("legacy controller generated an attestation authority"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        screen, "write_manifest", lambda root, specs, **kwargs: root / "screen_manifest.json",
+    )
+    monkeypatch.setattr(
+        screen, "load_block_expectation", lambda root: SimpleNamespace(arms=()),
+    )
+    monkeypatch.setattr(screen, "preflight_host", lambda spec: None)
+    monkeypatch.setattr(screen, "preflight_qwen38", lambda *args, **kwargs: None)
+
+    def run_block(*args, **kwargs):
+        run_calls.append((args, kwargs))
+        return {spec.name: 9 for spec in args[0]}
+
+    monkeypatch.setattr(screen, "run_block", run_block)
+
+    assert screen.main([
+        "--run-block", "--runner-arm", runner_arm,
+        "--base-url", "https://example--q38.modal.run/v1",
+        "--output-root", str(tmp_path),
+    ]) == 2
+    assert len(run_calls) == 1
+    assert run_calls[0][1] == {}
+
+
+def test_b2_mixed_shipped_and_base_legacy_block_keeps_exact_popen_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    raw_specs = _b2_stage1_specs(screen, tmp_path)[:2]
+    specs = [
+        replace(raw_specs[0], runner_arm="shipped", attestation_public_contract=None),
+        replace(raw_specs[1], runner_arm="base", attestation_public_contract=None),
+    ]
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_popen(argv, **kwargs):
+        calls.append((list(argv), kwargs))
+        return _B2Process(returncode=0)
+
+    monkeypatch.setattr(screen.subprocess, "Popen", fake_popen)
+
+    assert screen.run_block(specs) == {spec.name: 0 for spec in specs}
+    assert [argv for argv, _ in calls] == [list(spec.argv) for spec in specs]
+    for spec, (_, kwargs) in zip(specs, calls, strict=True):
+        assert kwargs["cwd"] == screen.REPO
+        assert kwargs["env"] == {**os.environ, **spec.env}
+        assert "pass_fds" not in kwargs
+        assert "close_fds" not in kwargs
+
+
+@pytest.mark.parametrize("phase", ["manifest", "preflight"])
+def test_b2_legacy_controller_preserves_manifest_and_preflight_exception_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    screen = load_screen_module()
+    spec = replace(
+        _b2_stage1_specs(screen, tmp_path)[0],
+        runner_arm="shipped", attestation_public_contract=None,
+    )
+    injected = OSError(f"legacy {phase} backend detail")
+    monkeypatch.setattr(screen, "build_screen_commands", lambda **kwargs: [spec])
+    monkeypatch.setenv("ARC3_VLLM_TOKEN", "test-placeholder")
+    if phase == "manifest":
+        monkeypatch.setattr(
+            screen, "write_manifest",
+            lambda *args, **kwargs: (_ for _ in ()).throw(injected),
+        )
+    else:
+        monkeypatch.setattr(screen, "write_manifest", lambda *args, **kwargs: tmp_path / "manifest.json")
+        monkeypatch.setattr(screen, "load_block_expectation", lambda *args: SimpleNamespace(arms=()))
+        monkeypatch.setattr(
+            screen, "preflight_host",
+            lambda *args, **kwargs: (_ for _ in ()).throw(injected),
+        )
+        monkeypatch.setattr(
+            screen, "preflight_qwen38",
+            lambda *args, **kwargs: pytest.fail("remote preflight followed a host failure"),
+        )
+
+    with pytest.raises(OSError) as caught:
+        screen.main([
+            "--run-block", "--runner-arm", "shipped",
+            "--base-url", "https://example--q38.modal.run/v1",
+            "--output-root", str(tmp_path),
+        ])
+
+    assert caught.value is injected
+
+
+def test_b2_stage1_identity_binds_attestation_source_and_locked_dependency() -> None:
+    paths = run_wave.identity_code_paths(_RUN_WAVE_PATH.resolve(), arm="stage1")
+    resolved = {path.resolve(strict=False) for path in paths.values()}
+
+    assert Path(__file__).with_name("qwen38_attestation.py").resolve() in resolved
+    assert Path(__file__).parents[1].joinpath("pyproject.toml").resolve() in resolved
+    assert Path(__file__).parents[1].joinpath("uv.lock").resolve() in resolved
+
+    hashes = run_wave.identity_code_hashes(_RUN_WAVE_PATH.resolve(), arm="stage1")
+    for target in (
+        Path(__file__).with_name("qwen38_attestation.py"),
+        Path(__file__).parents[1] / "pyproject.toml",
+        Path(__file__).parents[1] / "uv.lock",
+    ):
+        name = next(
+            key for key, value in paths.items()
+            if value.resolve(strict=False) == target.resolve(strict=False)
+        )
+        assert hashes[name] == hashlib.sha256(target.read_bytes()).hexdigest()
+
+
+def test_b2_stage1_config_requires_and_binds_exact_public_contract() -> None:
+    contracts, _ = _b2_public_contracts_and_authorities(["arm"])
+    public = contracts["arm"]
+    kwargs = {
+        "temperature": 0.6, "seed": 38101, "upscale": 4,
+        "per_game_s": 3600, "concurrency": 7, "arm": "stage1",
+    }
+
+    with pytest.raises((TypeError, ValueError), match="public|attestation"):
+        run_wave.registered_identity_config(**kwargs)
+    first = run_wave.registered_identity_config(
+        **kwargs, attestation_public_contract=public)
+    other = _b2_public_contracts_and_authorities(["arm"])[0]["arm"]
+    second = run_wave.registered_identity_config(
+        **kwargs, attestation_public_contract=other)
+
+    assert _b2_find_public_contract(first["stage1_adoption_v1"]) == public
+    assert hashlib.sha256(json.dumps(first, sort_keys=True).encode()).digest() != hashlib.sha256(
+        json.dumps(second, sort_keys=True).encode()).digest()
+
+
+def test_b2_public_contract_validators_reject_noncanonical_short_hex_decode() -> None:
+    raw_public = b"\xaa" * 31
+    malformed = {
+        "schema_version": 1,
+        "algorithm": "Ed25519",
+        "public_key": raw_public.hex() + "  ",
+        "key_id": hashlib.sha256(raw_public).hexdigest(),
+    }
+    screen = load_screen_module()
+
+    with pytest.raises(ValueError, match="invalid"):
+        screen._validated_attestation_public_contract(malformed)
+    with pytest.raises(ValueError, match="invalid"):
+        run_wave._validated_stage1_public_contract(malformed)
+
+
+def test_b2_expectation_rejects_legacy_contract_before_identity_side_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    raw_spec = _b2_stage1_specs(screen, tmp_path)[0]
+    public = _b2_public_contracts_and_authorities([raw_spec.name])[0][raw_spec.name]
+    invalid = replace(
+        raw_spec, runner_arm="shipped", attestation_public_contract=public,
+    )
+    monkeypatch.setattr(
+        screen, "screen_environment_identity",
+        lambda: pytest.fail("identity ran before role/contract validation"),
+    )
+
+    with pytest.raises(ValueError, match="legacy|contract|role"):
+        screen.build_block_expectation([invalid])
+
+
+def test_b2_real_pc_driver_accepts_inert_signing_callback_without_serializing_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = load_pc_driver_module()
+    signature = inspect.signature(driver._pc_main_impl)
+    assert "sign_projection" in signature.parameters
+    marker = "CALLBACK-OBJECT-MUST-NOT-BE-SERIALIZED"
+
+    def sign_projection(payload):
+        raise AssertionError(marker)
+
+    monkeypatch.setattr(
+        driver, "_pc_verify_arm_env",
+        lambda *args: (_ for _ in ()).throw(RuntimeError("controlled early stop")),
+    )
+    result = asyncio.run(driver.pc_main(
+        bm=SimpleNamespace(solver=SimpleNamespace()), target=None, working_dir=tmp_path,
+        arm="stage1", arm_env={}, hypothesis="test", geometry={},
+        source_base_sha256="a", patch_sha256="b", dry_run=True,
+        sign_projection=sign_projection,
+    ))
+
+    assert result["error"]["code"] == "pc_stage_failed"
+    assert marker not in json.dumps(result, sort_keys=True)
+    assert marker not in (tmp_path / "patch_closure_result.json").read_text(encoding="utf-8")
+
+
+def test_b2_child_parser_exposes_explicit_attestation_descriptor_selector(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as caught:
+        run_wave.main(["--help"])
+
+    assert caught.value.code == 0
+    assert "--attestation-seed-fd" in capsys.readouterr().out
+
+
+def _b2_child_provenance(tmp_path: Path, public: dict[str, object]) -> dict[str, object]:
+    return {
+        "runner_arm": "stage1",
+        "expected_model": run_wave.SERVED_MODEL_NAME,
+        "arm_root": str(tmp_path / "arm"),
+        "endpoint_fingerprint": run_wave.endpoint_fingerprint(
+            "https://example--q38.modal.run/v1"),
+        "expected_config": {
+            "stage1_adoption_v1": {"attestation_public_contract": public},
+        },
+        "expected_hashes": {},
+        "environment_ids": [],
+        "clone_map": [],
+    }
+
+
+def _b2_child_argv(tmp_path: Path, descriptors: list[int], *, host_check: bool = False):
+    argv = [
+        "--arm", "stage1", "--base-url", "https://example--q38.modal.run/v1",
+        "--token", "test-placeholder", "--contract-manifest", str(tmp_path / "manifest.json"),
+        "--experimental-arm", "control", "--out", str(tmp_path / "arm"),
+        "--skip-preflight",
+    ]
+    for descriptor in descriptors:
+        argv.extend(["--attestation-seed-fd", str(descriptor)])
+    if host_check:
+        argv.append("--host-check")
+    return argv
+
+
+def _b2_open_seed_descriptor(payload: bytes) -> int:
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, payload)
+    finally:
+        os.close(write_fd)
+    return read_fd
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("missing", "missing|required"),
+        ("short", "short|32"),
+        ("extra", "extra|32"),
+        ("wrong", "public|key|match"),
+        ("closed", "descriptor|32"),
+        ("duplicate", "duplicate|exactly one"),
+    ],
+)
+def test_b2_stage1_rejects_bad_descriptor_before_setup_or_external_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], case: str, message: str,
+) -> None:
+    import offkaggle.qwen38_attestation as child_attestation
+    from offkaggle.qwen38_attestation import generate_arm_signer
+
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+    seed = authority.raw_seed_once()
+    descriptors: list[int] = []
+    if case == "short":
+        descriptors.append(_b2_open_seed_descriptor(bytes(seed[:-1])))
+    elif case == "extra":
+        descriptors.append(_b2_open_seed_descriptor(bytes(seed) + b"x"))
+    elif case == "wrong":
+        other = generate_arm_signer()
+        other_seed = other.raw_seed_once()
+        descriptors.append(_b2_open_seed_descriptor(bytes(other_seed)))
+        other_seed[:] = b"\x00" * len(other_seed)
+    elif case == "closed":
+        closed_fd = _b2_open_seed_descriptor(bytes(seed))
+        os.close(closed_fd)
+        descriptors.append(closed_fd)
+    elif case == "duplicate":
+        descriptors.extend([
+            _b2_open_seed_descriptor(bytes(seed)),
+            _b2_open_seed_descriptor(bytes(seed)),
+        ])
+    seed[:] = b"\x00" * len(seed)
+    events: list[str] = []
+    attestation_close_counts: dict[int, int] = {}
+    real_attestation_close = child_attestation._close
+
+    def observed_attestation_close(fd: int) -> None:
+        attestation_close_counts[fd] = attestation_close_counts.get(fd, 0) + 1
+        real_attestation_close(fd)
+
+    def forbidden(label: str):
+        def fail(*args, **kwargs):
+            events.append(label)
+            raise AssertionError(f"{label} ran before descriptor rejection")
+        return fail
+
+    monkeypatch.setattr(run_wave, "load_arm_provenance", lambda *args: _b2_child_provenance(
+        tmp_path, public))
+    monkeypatch.setattr(run_wave, "identity_code_paths", forbidden("identity"))
+    monkeypatch.setattr(run_wave, "_setup_arm", forbidden("setup"))
+    monkeypatch.setattr(run_wave, "_preflight", forbidden("preflight"))
+    monkeypatch.setattr(run_wave, "_install_paths", forbidden("sandbox-install"))
+    monkeypatch.setattr(run_wave.subprocess, "Popen", forbidden("subprocess"))
+    monkeypatch.setattr(run_wave.threading, "Thread", forbidden("thread"))
+    monkeypatch.setattr(run_wave.urllib.request, "urlopen", forbidden("network"))
+    monkeypatch.setattr(child_attestation, "_close", observed_attestation_close)
+    try:
+        with pytest.raises(SystemExit):
+            run_wave.main(_b2_child_argv(tmp_path, descriptors))
+    finally:
+        for descriptor in descriptors:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+    stderr = capsys.readouterr().err.casefold()
+    assert "attestation" in stderr or "descriptor" in stderr
+    assert any(token in stderr for token in message.split("|"))
+    assert events == []
+    if case in {"short", "extra", "wrong", "closed"}:
+        assert attestation_close_counts == {descriptors[0]: 1}
+
+
+@pytest.mark.parametrize("runner_arm", ["shipped", "base"])
+def test_b2_legacy_child_rejects_attestation_descriptor_before_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], runner_arm: str,
+) -> None:
+    descriptor = _b2_open_seed_descriptor(b"x" * 32)
+    events: list[str] = []
+    monkeypatch.setattr(
+        run_wave, "_setup_arm", lambda *args, **kwargs: events.append("setup"),
+    )
+    argv = _b2_child_argv(tmp_path, [descriptor])
+    argv[argv.index("stage1")] = runner_arm
+    try:
+        with pytest.raises(SystemExit):
+            run_wave.main(argv)
+    finally:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+
+    assert events == []
+    assert "attestation" in capsys.readouterr().err.casefold()
+
+
+def test_b2_host_check_requires_no_seed_but_rejects_invalid_public_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    public = _b2_public_contracts_and_authorities(["arm"])[0]["arm"]
+    malformed = {**public, "key_id": "0" * 64}
+    events: list[str] = []
+    monkeypatch.setattr(run_wave, "load_arm_provenance", lambda *args: _b2_child_provenance(
+        tmp_path, malformed))
+    def identity_forbidden(*args, **kwargs):
+        events.append("identity")
+        raise AssertionError("identity ran before public-contract rejection")
+
+    monkeypatch.setattr(run_wave, "identity_code_paths", identity_forbidden)
+
+    with pytest.raises(SystemExit):
+        run_wave.main(_b2_child_argv(tmp_path, [], host_check=True))
+
+    stderr = capsys.readouterr().err.casefold()
+    assert "public" in stderr or "contract" in stderr or "attestation" in stderr
+    assert events == []
+
+
+def _b2_patch_child_to_setup_boundary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provenance: dict[str, object],
+) -> None:
+    graph_digest = "f" * 64
+    environment_digest = "e" * 64
+    revision = "toolkit-revision"
+    provenance["expected_hashes"] = {
+        "patch_closure_config": hashlib.sha256(b"").hexdigest(),
+        "shipped_screen_config": hashlib.sha256(b"").hexdigest(),
+        "deadline_policy": hashlib.sha256(b"").hexdigest(),
+        "verified_source_graph": graph_digest,
+        "environment_manifest_sha256": environment_digest,
+        "toolkit_revision_sha256": hashlib.sha256(revision.encode()).hexdigest(),
+    }
+    monkeypatch.setattr(run_wave, "load_arm_provenance", lambda *args: provenance)
+    dummy_path = tmp_path / "verified-input.py"
+    dummy_path.write_bytes(b"")
+    monkeypatch.setattr(run_wave, "identity_code_paths", lambda *args, **kwargs: {
+        "patch_closure_config": dummy_path,
+        "shipped_screen_config": dummy_path,
+        "deadline_policy": dummy_path,
+    })
+    monkeypatch.setattr(run_wave, "verified_execution_inputs", lambda paths: {
+        "patch_closure_config": b"", "shipped_screen_config": b"", "deadline_policy": b"",
+    })
+    monkeypatch.setattr(run_wave, "verified_source_roots", lambda **kwargs: {})
+    monkeypatch.setattr(run_wave, "capture_verified_source_graph", lambda roots: {})
+    monkeypatch.setattr(run_wave, "verified_source_graph_sha256", lambda graph: graph_digest)
+    monkeypatch.setattr(run_wave, "result_dir", lambda *args: tmp_path / "result")
+    monkeypatch.setattr(run_wave, "materialize_verified_source_graph", lambda *args: None)
+    monkeypatch.setattr(run_wave, "_install_paths", lambda *args, **kwargs: None)
+    class DeadlineJob:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+    class DeadlineBudget:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def mark_setup_complete(self) -> None:
+            pass
+
+    deadline_policy = SimpleNamespace(
+        DeadlineJob=DeadlineJob, DeadlineBudget=DeadlineBudget,
+    )
+    monkeypatch.setattr(
+        run_wave, "module_from_verified_bytes",
+        lambda name, *args, **kwargs: deadline_policy if name == "deadline_policy" else SimpleNamespace(),
+    )
+    monkeypatch.setattr(run_wave, "verify_loaded_snapshot_modules", lambda *args: None)
+    monkeypatch.setattr(run_wave, "verify_imported_snapshot_origins", lambda *args: None)
+    monkeypatch.setattr(run_wave, "validated_env_overrides", lambda value: value)
+    monkeypatch.setattr(run_wave, "parse_focus_games", lambda value: ())
+
+    def install_env(*args, **kwargs):
+        os.environ["ARC_ENVIRONMENTS_DIR"] = str(tmp_path)
+
+    monkeypatch.setattr(run_wave, "_install_env", install_env)
+    monkeypatch.setattr(run_wave, "toolkit_revision", lambda: revision)
+    monkeypatch.setattr(run_wave, "environment_manifest_sha256", lambda root: environment_digest)
+    monkeypatch.setattr(run_wave, "full_environment_ids", lambda root: ())
+
+
+@pytest.mark.parametrize("phase", ["setup", "driver"])
+def test_b2_legacy_runner_preserves_failure_identity_and_omits_signing_callback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
+    provenance = _b2_child_provenance(tmp_path, {})
+    provenance["runner_arm"] = "shipped"
+    provenance["expected_config"] = {}
+    _b2_patch_child_to_setup_boundary(monkeypatch, tmp_path, provenance)
+    injected = OSError(f"legacy {phase} backend detail")
+    pc_calls: list[dict[str, object]] = []
+
+    def pc_main(**kwargs):
+        pc_calls.append(kwargs)
+        raise injected
+
+    state = {
+        "bm": SimpleNamespace(solver=object()),
+        "drv": SimpleNamespace(pc_main=pc_main),
+        "target": object(), "source_hash": "a" * 64, "patch_hash": "b" * 64,
+        "behav_probe": SimpleNamespace(report={}, assert_observed=lambda: None),
+    }
+    if phase == "setup":
+        monkeypatch.setattr(
+            run_wave, "_setup_arm",
+            lambda *args, **kwargs: (_ for _ in ()).throw(injected),
+        )
+    else:
+        monkeypatch.setattr(run_wave, "_setup_arm", lambda *args, **kwargs: state)
+        monkeypatch.setattr(run_wave, "arm_contract", lambda arm: {
+            "patch_sha256": "b" * 64, "arm_env": {},
+            "hypothesis": "test", "reading": {},
+        })
+        monkeypatch.setitem(
+            sys.modules, "patch_closure_config",
+            SimpleNamespace(GEOMETRY={"clones": 28, "per_game_s": 7920, "concurrency": 28}),
+        )
+        monkeypatch.setattr(
+            run_wave, "run_with_deadline_observation",
+            lambda **kwargs: kwargs["run"](),
+        )
+    argv = _b2_child_argv(tmp_path, [])
+    argv[argv.index("stage1")] = "shipped"
+
+    with pytest.raises(OSError) as caught:
+        run_wave.main(argv)
+
+    assert caught.value is injected
+    if phase == "driver":
+        assert len(pc_calls) == 1
+        assert "sign_projection" not in pc_calls[0]
+
+
+def test_b2_valid_stage1_seed_is_read_verified_and_closed_before_setup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from offkaggle.qwen38_attestation import read_one_shot_signer as real_read
+
+    contracts, authorities = _b2_public_contracts_and_authorities(["arm"])
+    public = contracts["arm"]
+    seed = authorities["arm"].raw_seed_once()
+    injected_secret = bytes(seed)
+    descriptor = _b2_open_seed_descriptor(bytes(seed))
+    seed[:] = b"\x00" * len(seed)
+    provenance = _b2_child_provenance(tmp_path, public)
+    _b2_patch_child_to_setup_boundary(monkeypatch, tmp_path, provenance)
+    events: list[str] = []
+    signers: list[object] = []
+
+    def observed_read(fd: int, expected):
+        events.append("read")
+        signer = real_read(fd, expected)
+        signers.append(signer)
+        try:
+            os.fstat(fd)
+        except OSError:
+            events.append("closed")
+        return signer
+
+    def fail_setup(*args, **kwargs):
+        events.append("setup")
+        error = OSError("setup backend detail")
+        error.private_seed = {injected_secret: "backend marker"}
+        raise error
+
+    monkeypatch.setattr(run_wave, "read_one_shot_signer", observed_read, raising=False)
+    monkeypatch.setattr(run_wave, "_setup_arm", fail_setup)
+    error = _b2_capture_error(
+        lambda: run_wave.main(_b2_child_argv(tmp_path, [descriptor])),
+    )
+
+    assert events == ["read", "closed", "setup"]
+    assert type(error) is RuntimeError
+    assert str(error) == "runner setup failed"
+    assert not _b2_traceback_retains_authority(error, str(public["public_key"]))
+    assert len(signers) == 1
+    with pytest.raises(RuntimeError, match="already used"):
+        signers[0].sign({"schema_version": 1, "domain": "after-setup-failure"})
+
+
+def test_b2_runner_hands_signing_callback_to_pc_main_and_burns_it_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from offkaggle.qwen38_attestation import (
+        read_one_shot_signer as real_read,
+        verify_signed_payload,
+    )
+
+    contracts, authorities = _b2_public_contracts_and_authorities(["arm"])
+    public = contracts["arm"]
+    seed = authorities["arm"].raw_seed_once()
+    injected_secret = bytes(seed)
+    descriptor = _b2_open_seed_descriptor(bytes(seed))
+    seed[:] = b"\x00" * len(seed)
+    provenance = _b2_child_provenance(tmp_path, public)
+    _b2_patch_child_to_setup_boundary(monkeypatch, tmp_path, provenance)
+    signers: list[object] = []
+    callbacks: list[object] = []
+    events: list[str] = []
+
+    def observed_read(fd: int, expected):
+        signer = real_read(fd, expected)
+        signers.append(signer)
+        events.append("read")
+        return signer
+
+    def pc_main(**kwargs):
+        events.append("pc_main")
+        candidates = [
+            value for name, value in kwargs.items()
+            if "sign" in name.casefold() and callable(value)
+        ]
+        if len(candidates) != 1:
+            pytest.fail("pc_main did not receive exactly one signing callback", pytrace=False)
+        callbacks.extend(candidates)
+        payload = {
+            "schema_version": 1,
+            "domain": "arcagi3.qwen38.arm-projection.v1",
+            "block_id": "b2-callback-probe",
+        }
+        envelope = candidates[0](payload)
+        if verify_signed_payload(envelope, public, payload):
+            pytest.fail("pc_main signing callback did not use precommitted identity", pytrace=False)
+        with pytest.raises(RuntimeError, match="already used"):
+            candidates[0](payload)
+        error = OSError("driver backend detail")
+        error.private_seed = {injected_secret: "backend marker"}
+        raise error
+
+    state = {
+        "bm": SimpleNamespace(solver=object()),
+        "drv": SimpleNamespace(pc_main=pc_main),
+        "target": object(), "source_hash": "a" * 64,
+        "behav_probe": SimpleNamespace(report={}, assert_observed=lambda: None),
+    }
+    monkeypatch.setattr(run_wave, "read_one_shot_signer", observed_read, raising=False)
+    monkeypatch.setattr(
+        run_wave, "_setup_arm", lambda *args, **kwargs: events.append("setup") or state,
+    )
+    monkeypatch.setattr(run_wave, "arm_contract", lambda arm: {
+        "patch_sha256": "b" * 64, "arm_env": {}, "hypothesis": "test", "reading": {},
+    })
+    monkeypatch.setitem(
+        sys.modules, "patch_closure_config",
+        SimpleNamespace(GEOMETRY={"clones": 28, "per_game_s": 7920, "concurrency": 28}),
+    )
+    monkeypatch.setattr(
+        run_wave, "run_with_deadline_observation", lambda **kwargs: kwargs["run"](),
+    )
+    error = _b2_capture_error(
+        lambda: run_wave.main(_b2_child_argv(tmp_path, [descriptor])),
+    )
+
+    assert events == ["read", "setup", "pc_main"]
+    assert type(error) is RuntimeError
+    assert str(error) == "runner execution failed"
+    assert not _b2_traceback_retains_authority(error, str(public["public_key"]))
+    assert len(signers) == len(callbacks) == 1
+    with pytest.raises(RuntimeError, match="already used"):
+        callbacks[0]({"schema_version": 1, "domain": "after-driver-failure"})
+
+
+def test_b2_host_check_validates_public_contract_without_reading_a_seed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    public = _b2_public_contracts_and_authorities(["arm"])[0]["arm"]
+    provenance = _b2_child_provenance(tmp_path, public)
+    _b2_patch_child_to_setup_boundary(monkeypatch, tmp_path, provenance)
+    events: list[str] = []
+    monkeypatch.setattr(
+        run_wave, "read_one_shot_signer",
+        lambda *args, **kwargs: pytest.fail("host-check requested a signing seed"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        run_wave, "_setup_arm",
+        lambda *args, **kwargs: events.append("setup") or {},
+    )
+
+    assert run_wave.main(_b2_child_argv(tmp_path, [], host_check=True)) == 0
+    assert events == ["setup"]
+
+
+@pytest.mark.parametrize("malformation", ["missing", "wrong"])
+def test_b2_invalid_stage1_public_contract_is_rejected_before_seed_read_or_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], malformation: str,
+) -> None:
+    contracts, _ = _b2_public_contracts_and_authorities(["arm"])
+    public = contracts["arm"]
+    provenance = _b2_child_provenance(tmp_path, public)
+    if malformation == "missing":
+        provenance["expected_config"] = {"stage1_adoption_v1": {}}
+    else:
+        provenance["expected_config"] = {
+            "stage1_adoption_v1": {
+                "attestation_public_contract": {**public, "key_id": "0" * 64},
+            },
+        }
+    events: list[str] = []
+    monkeypatch.setattr(run_wave, "load_arm_provenance", lambda *args: provenance)
+    monkeypatch.setattr(
+        run_wave, "read_one_shot_signer",
+        lambda *args, **kwargs: events.append("read"), raising=False,
+    )
+    monkeypatch.setattr(
+        run_wave, "_setup_arm", lambda *args, **kwargs: events.append("setup"),
+    )
+    def identity_forbidden(*args, **kwargs):
+        events.append("identity")
+        raise AssertionError("identity ran before public-contract rejection")
+
+    monkeypatch.setattr(run_wave, "identity_code_paths", identity_forbidden)
+    with pytest.raises(SystemExit):
+        run_wave.main(_b2_child_argv(tmp_path, [], host_check=True))
+
+    assert events == []
+    stderr = capsys.readouterr().err.casefold()
+    assert "public contract" in stderr or "attestation public" in stderr
+
+def test_b2_legacy_runner_import_stays_attestation_and_crypto_free() -> None:
+    command = [sys.executable, "-c", "\n".join([
+        "import sys",
+        "import offkaggle.run_wave",
+        "import offkaggle.qwen38_screen",
+        "assert 'offkaggle.qwen38_attestation' not in sys.modules",
+        "assert not any(name == 'cryptography' or name.startswith('cryptography.') for name in sys.modules)",
+    ])]
+    completed = subprocess.run(
+        command, cwd=Path(__file__).parents[1], capture_output=True, text=True,
+    )
+
+    assert completed.returncode == 0, completed.stderr

@@ -1255,12 +1255,17 @@ async def _pc_main_impl(bm, target, working_dir, arm, arm_env, hypothesis, geome
                   source_base_sha256, patch_sha256,
                   behav_report=None, behav_assert=None,
                   dry_run=False, dry_exercise=None, reading=None, provenance=None,
-                  identity_re_attest=None, _request_restore_holder=None):
+                  identity_re_attest=None, sign_projection=None,
+                  _request_restore_holder=None):
     """Run ONE arm at the given geometry and write patch_closure_result.json.
 
     `dry_exercise(sessions)` is a dry-run-only seam invoked after the wave and
     before diagnostics collection (deterministic mechanism exercises); the GPU
     kernels never pass it.
+
+    `sign_projection` is an optional runner-owned one-shot callback. Slice B2
+    accepts and retains the seam without invoking or serializing it; the signed
+    projection lifecycle is implemented by the later result-finalization slice.
     """
     from pathlib import Path
 
@@ -1272,6 +1277,8 @@ async def _pc_main_impl(bm, target, working_dir, arm, arm_env, hypothesis, geome
         raise RuntimeError("[pc] external manifest provenance is required")
     if not dry_run and not callable(identity_re_attest):
         raise RuntimeError("[pc] identity re-attestation callback is required")
+    if sign_projection is not None and not callable(sign_projection):
+        raise RuntimeError("[pc] signing callback must be callable")
     provenance = dict(provenance or {})
     if provenance:
         _pc_path_under(working_dir, provenance["arm_root"], "result working directory")

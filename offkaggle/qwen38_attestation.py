@@ -200,6 +200,17 @@ class ArmSigner:
             raise RuntimeError("seed export already used") from None
         raise RuntimeError("seed export failed") from None
 
+    def discard(self) -> None:
+        """Idempotently destroy an unexported seed without exporting it."""
+        failed = False
+        try:
+            _discard_arm_seed(self)
+        except BaseException:
+            failed = True
+        if failed:
+            _burn_arm_seed(self)
+            raise RuntimeError("authority discard failed") from None
+
 
 def _build_public_contract(public_hex: str, key_id: str) -> dict[str, object]:
     return {
@@ -226,6 +237,16 @@ def _burn_arm_seed(authority: ArmSigner) -> None:
         except BaseException:
             pass
     seed = None
+
+
+def _discard_arm_seed(authority: ArmSigner) -> None:
+    seed: bytearray | None = None
+    with authority._lock:
+        seed = authority._seed
+        authority._seed = None
+        if type(seed) is _BYTEARRAY_TYPE:
+            seed[:] = b"\x00" * len(seed)
+        seed = None
 
 
 def _attempt_seed_export(authority: ArmSigner) -> tuple[str, bytearray | None]:
@@ -303,6 +324,17 @@ class OneShotSigner:
             raise RuntimeError("signing failed") from None
         return envelope
 
+    def discard(self) -> None:
+        """Idempotently destroy this signer's remaining authority."""
+        failed = False
+        try:
+            _discard_signing_authority(self)
+        except BaseException:
+            failed = True
+        if failed:
+            _burn_signing_authority(self)
+            raise RuntimeError("discard failed") from None
+
 
 def _burn_signing_authority(signer: OneShotSigner) -> None:
     try:
@@ -313,6 +345,12 @@ def _burn_signing_authority(signer: OneShotSigner) -> None:
         object.__setattr__(signer, "_used", True)
     except BaseException:
         pass
+
+
+def _discard_signing_authority(signer: OneShotSigner) -> None:
+    with signer._lock:
+        signer._signing_key = None
+        signer._used = True
 
 
 def _consume_signing_authority(
