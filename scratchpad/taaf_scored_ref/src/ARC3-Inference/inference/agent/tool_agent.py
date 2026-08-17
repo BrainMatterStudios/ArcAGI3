@@ -31,7 +31,11 @@ from inference.agent.vision_context import (
 
 from inference.agent.python_tool_sandbox import run_sandboxed_python
 from inference.agent.runtime_state import Frame, HistoryEntry, RUNTIME_STATE_FILENAME, load_runtime_state
-from inference.utils.openai_compat import build_chat_payload, build_headers
+from inference.utils.openai_compat import (
+    build_chat_payload,
+    build_headers,
+    load_request_controls_v1_from_environment,
+)
 
 log = logging.getLogger(__name__)
 
@@ -135,6 +139,16 @@ def _get_env_float(name: str, default: float) -> float:
 
 
 _LOCAL_ANALYZER_MAX_OUTPUT = _get_env_int("LOCAL_ANALYZER_MAX_OUTPUT", 0)
+_REQUEST_CONTROLS_V1 = load_request_controls_v1_from_environment()
+if (
+    _REQUEST_CONTROLS_V1 is not None
+    and _REQUEST_CONTROLS_V1.enabled
+    and os.environ.get("LOCAL_ANALYZER_MAX_OUTPUT", "") not in {"", "0"}
+):
+    raise ValueError(
+        "LOCAL_ANALYZER_MAX_OUTPUT must be absent or exactly 0 when "
+        "LOCAL_ANALYZER_REQUEST_CONTROLS_V1 is enabled"
+    )
 _LOCAL_ANALYZER_CONTEXT_WINDOW = _get_env_int("LOCAL_ANALYZER_CONTEXT_WINDOW", 32768)
 _LOCAL_ANALYZER_TIMEOUT = _get_env_float("LOCAL_ANALYZER_TIMEOUT", 0.0)
 _LOCAL_ANALYZER_TOOL_STEPS = _get_env_int("LOCAL_ANALYZER_TOOL_STEPS", 12)
@@ -933,8 +947,12 @@ class ToolAgent:
         self._python_timeout = min(30, max(1, _LOCAL_ANALYZER_TOOL_TIMEOUT))
         self._yield_seconds = None if _LOCAL_ANALYZER_YIELD_SECONDS <= 0 else float(_LOCAL_ANALYZER_YIELD_SECONDS)
         configured_max_output = _LOCAL_ANALYZER_MAX_OUTPUT
-        self._max_output_tokens = None if configured_max_output <= 0 else max(1, configured_max_output)
-        self._reply_reserve_tokens = self._max_output_tokens or 512
+        if _REQUEST_CONTROLS_V1 is not None and _REQUEST_CONTROLS_V1.enabled:
+            self._max_output_tokens = _REQUEST_CONTROLS_V1.max_output_tokens
+            self._reply_reserve_tokens = _REQUEST_CONTROLS_V1.prompt_reply_reserve_tokens
+        else:
+            self._max_output_tokens = None if configured_max_output <= 0 else max(1, configured_max_output)
+            self._reply_reserve_tokens = self._max_output_tokens or 512
         self._tool_output_tokens = max(64, _LOCAL_ANALYZER_TOOL_OUTPUT_TOKENS)
         self._tool_output_chars = max(256, self._tool_output_tokens * 4)
         self._save_request_logs = bool(save_request_logs)
@@ -1290,7 +1308,11 @@ class ToolAgent:
             provider=self._model.provider,
             model=self._model.model_id,
             messages=messages,
-            max_tokens=self._max_output_tokens,
+            max_tokens=(
+                None
+                if _REQUEST_CONTROLS_V1 is not None and _REQUEST_CONTROLS_V1.enabled
+                else self._max_output_tokens
+            ),
             temperature=_LOCAL_ANALYZER_TEMPERATURE,
             top_p=_LOCAL_ANALYZER_TOP_P,
             top_k=_LOCAL_ANALYZER_TOP_K,
@@ -1298,6 +1320,7 @@ class ToolAgent:
             tools=tools,
             tool_choice=_request_tool_choice(tools),
             seed=_LOCAL_ANALYZER_SEED,
+            request_controls_v1=_REQUEST_CONTROLS_V1,
         )
         def post_chat(request_payload: dict[str, Any]) -> requests.Response:
             return requests.post(
