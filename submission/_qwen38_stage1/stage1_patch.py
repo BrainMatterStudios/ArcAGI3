@@ -1117,8 +1117,6 @@ def _validate_evidence_request(request: object, expected_nonce: str) -> dict[str
     _bounded_json_tree(request)
     if type(request) is not dict or frozenset(request) != _EVIDENCE_REQUEST_KEYS:
         raise ValueError("evidence query must match its exact request schema")
-    if len(_json_bytes(request)) > _MAX_EVIDENCE_REQUEST_BYTES:
-        raise ValueError("evidence query exceeds the 16 KiB request ceiling")
     if type(request["schema_version"]) is not int or request["schema_version"] != 1:
         raise ValueError("evidence query schema_version is unsupported")
     request_id = request["request_id"]
@@ -1129,7 +1127,10 @@ def _validate_evidence_request(request: object, expected_nonce: str) -> dict[str
         or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", request_id) is None
     ):
         raise ValueError("evidence query request_id is invalid")
-    if type(request["nonce"]) is not str or not hmac.compare_digest(request["nonce"], expected_nonce):
+    nonce = request["nonce"]
+    if type(nonce) is not str or re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
+        raise ValueError("evidence query nonce is invalid")
+    if not hmac.compare_digest(nonce, expected_nonce):
         raise ValueError("evidence query nonce is invalid")
     revision = request["evidence_snapshot_revision"]
     if type(revision) is not int or revision < 0:
@@ -1138,6 +1139,8 @@ def _validate_evidence_request(request: object, expected_nonce: str) -> dict[str
         raise ValueError("evidence query kind is unsupported")
     if type(request["params"]) is not dict:
         raise ValueError("evidence query params must be an exact object")
+    if len(_json_bytes(request)) > _MAX_EVIDENCE_REQUEST_BYTES:
+        raise ValueError("evidence query exceeds the 16 KiB request ceiling")
     return request
 
 
@@ -1325,7 +1328,11 @@ def _maybe_issue_causal_receipt(
             and item.item_kind in {"confirmed_rule", "recent_effect", "contradiction", "failed_plan", "level_geometry"}
             and _canonical_text(item.relation) == "blocks"
             and _canonical_text(item.condition) == _action_condition(first_action)
-            and _canonical_text(item.subject_role) is not None
+            # `action` is a reserved host-derived role: the exact stored
+            # transition action below is its identity and applicability proof.
+            # Model-proposed scene roles (avatar/inventory/etc.) remain
+            # non-crediting unless a future host authority grounds them.
+            and _canonical_text(item.subject_role) == "action"
             and transition_index in item.evidence_indices
             and tuple(sorted(item.evidence_indices)) == item.evidence_indices
         ):
@@ -1333,29 +1340,7 @@ def _maybe_issue_causal_receipt(
     if len(candidates) != 1:
         return None
     item = candidates[0]
-    role = _canonical_text(item.subject_role)
-    role_result = state.evidence.query(
-        {
-            "schema_version": 1,
-            "snapshot_revision": snapshot_revision,
-            "query": "same_role",
-            "params": {"role": role},
-        }
-    )
-    if not role_result.get("ok") or type(role_result.get("data")) is not dict:
-        return None
-    role_data = role_result["data"]
-    if role_data.get("status") != "available" or type(role_data.get("bindings")) is not list:
-        return None
-    bound_evidence = {
-        index
-        for binding in role_data["bindings"]
-        if type(binding) is dict and type(binding.get("evidence_indices")) is list
-        for index in binding["evidence_indices"]
-        if type(index) is int
-    }
-    if not set(item.evidence_indices) <= bound_evidence:
-        return None
+    role = "action"
     receipt_key = (attempt_index, item.item_id, transition_index)
     if receipt_key in turn["_candidate_receipts"]:
         return None

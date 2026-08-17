@@ -1676,15 +1676,6 @@ def test_host_grounded_precondition_query_earns_direct_and_retrospective_credit(
         "batch_position": {"index": 1, "size": 1},
     }
     assert state.evidence.append_transition(unchanged, [[1]]).accepted
-    assert state.evidence.bind_roles(
-        {
-            "schema_version": 1,
-            "snapshot_revision": 1,
-            "bindings": [
-                {"role": "avatar", "value": {"color": 1}, "evidence_indices": [0]}
-            ],
-        }
-    ).accepted
     assert state.evidence.append_transition(unchanged, [[1]]).accepted
     state.initialized = True
     state.transition_count = 2
@@ -1696,15 +1687,24 @@ def test_host_grounded_precondition_query_earns_direct_and_retrospective_credit(
         "scope": "level",
         "statement": "up is blocked here",
         "evidence_indices": [0],
-        "subject_role": "avatar",
+        "subject_role": "action",
         "relation": "blocks",
         "condition": "up",
+    }
+    avatar_item = {
+        **item,
+        "item_id": "avatar-wall-up",
+        "statement": "the avatar may be blocked moving up",
+        "subject_role": "avatar",
     }
     create_update = {
         "schema_version": 1,
         "base_revision": 0,
         "observed_through_transition": 0,
-        "operations": [{"operation": "add", "item": item}],
+        "operations": [
+            {"operation": "add", "item": item},
+            {"operation": "add", "item": avatar_item},
+        ],
         "used_item_ids": [],
         "planned_action_prefix": [{"action": "UP"}],
         "predicted_effect": "test the remembered blockage",
@@ -1743,7 +1743,7 @@ def test_host_grounded_precondition_query_earns_direct_and_retrospective_credit(
             "schema_version": 1,
             "request_id": "ritual-frame",
             "nonce": nonce,
-            "evidence_snapshot_revision": 3,
+            "evidence_snapshot_revision": 2,
             "query": "frame",
             "params": {"frame_indices": [0]},
         },
@@ -1760,7 +1760,24 @@ def test_host_grounded_precondition_query_earns_direct_and_retrospective_credit(
             "schema_version": 1,
             "request_id": "wrong-condition",
             "nonce": nonce,
-            "evidence_snapshot_revision": 3,
+            "evidence_snapshot_revision": 2,
+            "query": "transition",
+            "params": {"transition_indices": [0]},
+        },
+        expected_nonce=nonce,
+        seen_request_ids=seen,
+    )
+    avatar_update = copy.deepcopy(reuse_update)
+    avatar_update["used_item_ids"] = ["avatar-wall-up"]
+    module._TLS.pending_update = avatar_update
+    avatar_role = module._handle_evidence_query(
+        context,
+        state,
+        {
+            "schema_version": 1,
+            "request_id": "model-only-avatar",
+            "nonce": nonce,
+            "evidence_snapshot_revision": 2,
             "query": "transition",
             "params": {"transition_indices": [0]},
         },
@@ -1775,7 +1792,7 @@ def test_host_grounded_precondition_query_earns_direct_and_retrospective_credit(
             "schema_version": 1,
             "request_id": "causal-transition",
             "nonce": nonce,
-            "evidence_snapshot_revision": 3,
+            "evidence_snapshot_revision": 2,
             "query": "transition",
             "params": {"transition_indices": [0]},
         },
@@ -1787,11 +1804,12 @@ def test_host_grounded_precondition_query_earns_direct_and_retrospective_credit(
 
     assert ritual["ok"] is True and ritual["receipt_id"] is None
     assert wrong_condition["ok"] is True and wrong_condition["receipt_id"] is None
+    assert avatar_role["ok"] is True and avatar_role["receipt_id"] is None
     assert causal["ok"] is True and causal["receipt_id"]
     assert state.registry_path.exists(), "receipt must be durable before the action continuation"
     receipt = state.query_receipts[0]
     assert receipt["result_payload"]["effect"]["changed"] is False
-    assert receipt["result_payload"]["role"] == "avatar"
+    assert receipt["result_payload"]["role"] == "action"
     assert "verifier" not in json.dumps(causal).lower()
     registry_bytes = state.registry_path.read_bytes()
     assert state.verifier_key not in registry_bytes
@@ -1891,6 +1909,258 @@ def test_host_grounded_precondition_query_earns_direct_and_retrospective_credit(
     assert report.valid, report.validation_errors
     assert report.direct_useful_turn_ids == (f"{state.session_id}:2",)
     assert report.retrospective_useful_turn_ids == (f"{state.session_id}:1",)
+
+
+def test_live_pinned_adapter_seals_reachable_action_role_receipt_and_scores_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Exercise model response -> child query -> continuation action -> sealed replay."""
+
+    source_root = (
+        Path(__file__).parents[2]
+        / "scratchpad"
+        / "taaf_scored_ref"
+        / "src"
+        / "ARC3-Inference"
+    )
+    monkeypatch.syspath_prepend(str(source_root))
+    sandbox = importlib.import_module("inference.agent.python_tool_sandbox")
+    module = _module()
+    create_update = {
+        "schema_version": 1,
+        "base_revision": 0,
+        "observed_through_transition": 0,
+        "operations": [
+            {
+                "operation": "add",
+                "item": {
+                    "item_id": "blocked-up",
+                    "item_kind": "confirmed_rule",
+                    "scope": "level",
+                    "statement": "the recorded up action made no progress",
+                    "evidence_indices": [0],
+                    "subject_role": "action",
+                    "relation": "blocks",
+                    "condition": "up",
+                },
+            }
+        ],
+        "used_item_ids": [],
+        "planned_action_prefix": [{"action": "UP"}],
+        "predicted_effect": "confirm that up remains blocked",
+    }
+    reuse_update = {
+        "schema_version": 1,
+        "base_revision": 1,
+        "observed_through_transition": 1,
+        "operations": [],
+        "used_item_ids": ["blocked-up"],
+        "planned_action_prefix": [{"action": "UP"}],
+        "predicted_effect": "up remains blocked",
+    }
+    scripts = {
+        (0, 0): {"code": "action('UP')"},
+        (1, 0): {"code": "action('UP')", "state_update": create_update},
+        (2, 0): {
+            "code": (
+                "query_result = evidence_query('transition', {'transition_indices': [0]})\n"
+                "result = {'ok': query_result['ok'], 'receipt_id': query_result['receipt_id']}"
+            ),
+            "state_update": reuse_update,
+        },
+        (2, 1): {"code": "action('UP')"},
+    }
+
+    class BaseAgent:
+        def __init__(self):
+            self._summarized_knowledge = {}
+            self._history_messages = []
+            self._session_total_tokens = 0
+            self._session_generated_tokens = 0
+            self._last_step_summary = None
+            self._last_action_result = None
+            self._base_turn = 0
+            self._base_completion = 0
+            self.tool_payloads = []
+
+        def _ensure_session(self, state_path):
+            self._base_state_path = state_path
+
+        def _tools(self, state_path):
+            return [{"type": "function", "function": {"name": "python", "description": "pinned"}}]
+
+        def _build_user_prompt(self, *args, **kwargs):
+            return "Only tool: `python`. It receives `current_frame` and `action(actions)`."
+
+        def _build_user_message(self, user_prompt, current_frame):
+            return {"role": "user", "content": str(user_prompt)}
+
+        def _persistent_history_messages(self, messages, **kwargs):
+            return []
+
+        def _chat_completion(self, messages, **kwargs):
+            arguments = scripts[(self._base_turn, self._base_completion)]
+            call = {
+                "id": f"turn-{self._base_turn}-attempt-{self._base_completion}",
+                "type": "function",
+                "function": {
+                    "name": "python",
+                    "arguments": json.dumps(arguments, separators=(",", ":")),
+                },
+            }
+            self._base_completion += 1
+            return SimpleNamespace(
+                message={"tool_calls": [call]},
+                finish_reason="tool_calls",
+                usage={},
+            )
+
+        def _run_python_tool(self, state_path, arguments):
+            result = tool_agent.run_sandboxed_python(
+                code=arguments["code"],
+                timeout_seconds=5,
+                initial_state=self._state_provider(),
+                action_handler=self._action_handler,
+            )
+            self.tool_payloads.append(copy.deepcopy(result))
+            return _Dispatch(
+                json.dumps(result, sort_keys=True),
+                step_executed=any(
+                    type(item) is dict and item.get("executed") is True
+                    for item in result.get("action_results", [])
+                ),
+            )
+
+        def _dispatch_tool(self, state_path, name, arguments):
+            if name != "python":
+                return _Dispatch(json.dumps({"error": "unknown"}))
+            return self._run_python_tool(state_path, arguments)
+
+        def analyze(self, state_path, *args, **kwargs):
+            self._ensure_session(state_path)
+            self._base_completion = 0
+            messages = [
+                {"role": "system", "content": "system"},
+                self._build_user_message(f"turn {self._base_turn}", None),
+            ]
+            executed = False
+            attempt_total = 2 if self._base_turn == 2 else 1
+            for _ in range(attempt_total):
+                response = self._chat_completion(messages, tools=self._tools(state_path))
+                calls = response.message["tool_calls"]
+                messages.append({"role": "assistant", "tool_calls": copy.deepcopy(calls)})
+                for call in calls:
+                    dispatched = self._dispatch_tool(
+                        state_path,
+                        call["function"]["name"],
+                        json.loads(call["function"]["arguments"]),
+                    )
+                    executed = executed or dispatched.step_executed
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "content": dispatched.content,
+                        }
+                    )
+            self._base_turn += 1
+            return SimpleNamespace(step_executed=executed, retryable_failure=False)
+
+    class Session:
+        def __init__(self, state_path: Path) -> None:
+            self.state_path = state_path
+            self.grid = [[1]]
+            self.analyzer = tool_agent.ToolAgent()
+            self.analyzer._action_handler = self._handle_action
+            self.analyzer._state_provider = self._sandbox_state
+
+        def current_frame(self):
+            return SimpleNamespace(grid=self.grid, level=1)
+
+        def _sandbox_state(self):
+            return {
+                "current_frame": {
+                    "ascii": "1",
+                    "step": self.analyzer._base_turn,
+                    "level": 1,
+                    "shape": [1, 1],
+                    "grid": self.grid,
+                },
+                "history": [],
+                "valid_actions": ["UP", "ACTION7", "RESET"],
+                "last_action_result": {},
+            }
+
+        def play(self):
+            for _ in range(3):
+                self.analyzer.analyze(self.state_path, 0)
+
+        def _handle_action(self, actions):
+            assert actions == [{"action": "UP"}]
+            action = SimpleNamespace(id=SimpleNamespace(name="ACTION1"), data={})
+            payload = self._execute_action(action, batch_index=1, batch_size=1)
+            return {"action_result": payload, "state": self._sandbox_state()}
+
+        def _execute_action(self, action, **kwargs):
+            return {
+                "executed": True,
+                "action_name": "ACTION1",
+                "action_data": {},
+                "level": 1,
+                "score": 0,
+                "reward": 0.0,
+                "valid_actions": ["UP", "ACTION7", "RESET"],
+                "done": False,
+                "game_over": False,
+                "level_completed": False,
+                "run_complete": False,
+                "batch_index": kwargs["batch_index"],
+                "batch_size": kwargs["batch_size"],
+            }
+
+        def _execute_auto_reset(self):
+            return None
+
+        def step_env(self, arguments):
+            return {}
+
+    tool_agent = SimpleNamespace(
+        ToolAgent=BaseAgent,
+        run_sandboxed_python=sandbox.run_sandboxed_python,
+        _ToolDispatchResult=_Dispatch,
+        current_grid_image_enabled=lambda: False,
+    )
+    solver = SimpleNamespace(ToolAgent=BaseAgent, _HarnessGameSession=Session)
+    module.install(
+        enabled=True,
+        tool_agent_module=tool_agent,
+        solver_module=solver,
+        sandbox_module=sandbox,
+        artifact_root=tmp_path / "artifacts",
+    )
+    session = Session(tmp_path / "live-receipt.json")
+
+    session.play()
+
+    root = session._stage1_artifact_dir
+    loaded = module.load_sealed_adoption_artifacts(root)
+    verifier_key = session.analyzer._stage1_session_state.verifier_key
+    report = evaluate_adoption(
+        loaded["attempts"],
+        loaded["turns"],
+        loaded["registry"],
+        loaded["evidence_owners"],
+        loaded["attempts"],
+        verifier_key,
+    )
+    query_payload = session.analyzer.tool_payloads[2]["result"]
+
+    assert query_payload["ok"] is True and query_payload["receipt_id"]
+    assert loaded["registry"]["query_receipts"][0]["result_payload"]["role"] == "action"
+    assert report.valid, report.validation_errors
+    session_id = session.analyzer._stage1_session_state.session_id
+    assert report.direct_useful_turn_ids == (f"{session_id}:2",)
+    assert report.retrospective_useful_turn_ids == (f"{session_id}:1",)
 
 
 def test_evidence_response_accepts_exact_256k_and_replaces_one_byte_overflow() -> None:
@@ -2042,6 +2312,52 @@ def test_evidence_query_rejects_oversized_request_and_wrong_nonce_total(tmp_path
 
     assert oversized["ok"] is False and "16 KiB" in oversized["error"]
     assert rejected_nonce["ok"] is False and "nonce" in rejected_nonce["error"]
+
+
+@pytest.mark.parametrize(
+    "malformed_nonce",
+    ["é" * 16, "\ud800", None, 7, "a" * 31, "a" * 33, "g" * 32, "A" * 32],
+    ids=["unicode", "surrogate", "none", "wrong-type", "short", "long", "alphabet", "uppercase"],
+)
+def test_malformed_nonce_is_an_ordinary_rejection_without_session_invalidation(
+    tmp_path: Path, malformed_nonce: object
+) -> None:
+    module = _module()
+    context = module._Context(tmp_path)
+    state = context.session(tmp_path / "nonce.json")
+    state.evidence = module.EvidenceStore(tmp_path / "evidence", state.session_id)
+    state.evidence.record_initial_frame(
+        [[1]],
+        {
+            "level": 1,
+            "score": 0,
+            "valid_actions": ["UP"],
+            "done": False,
+            "game_over": False,
+            "run_complete": False,
+        },
+    )
+    state.initialized = True
+    request = {
+        "schema_version": 1,
+        "request_id": "bad-nonce",
+        "nonce": malformed_nonce,
+        "evidence_snapshot_revision": 0,
+        "query": "frame",
+        "params": {"frame_indices": [0]},
+    }
+
+    response = module._handle_evidence_query(
+        context,
+        state,
+        request,
+        expected_nonce="a" * 32,
+        seen_request_ids=set(),
+    )
+
+    assert response["ok"] is False
+    assert response["error"] == "evidence query nonce is invalid"
+    assert state.invalid is False
 
 
 @pytest.mark.parametrize(
