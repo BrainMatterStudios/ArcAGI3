@@ -1429,12 +1429,20 @@ def test_request_recorder_validates_every_request_before_send_and_hashes_log(
     assert "private" not in serialized
 
 
-@pytest.mark.parametrize("mutation", [
-    None, "top_level_effort", "unexpected_nested_key", "high", "nested_subclass",
-    "cap_missing", "cap_wrong", "min_p", "presence_penalty", "repetition_penalty",
+@pytest.mark.parametrize(("mutation", "reason"), [
+    (None, None),
+    ("top_level_effort", "top_level_reasoning_effort"),
+    ("unexpected_nested_key", "chat_template_kwargs"),
+    ("high", "reasoning_effort"),
+    ("nested_subclass", "payload_scalar_types"),
+    ("cap_missing", "max_tokens,max_tokens,max_tokens_present,payload_keys"),
+    ("cap_wrong", "max_tokens,max_tokens"),
+    ("min_p", "sampling_controls"),
+    ("presence_penalty", "sampling_controls"),
+    ("repetition_penalty", "sampling_controls"),
 ])
 def test_request_recorder_schema_v2_attests_exact_manifest_controls_before_send(
-    tmp_path: Path, mutation: str | None,
+    tmp_path: Path, mutation: str | None, reason: str | None,
 ) -> None:
     """Changing any attested v2 control must stop transport before HTTP."""
     driver = load_pc_driver_module()
@@ -1514,12 +1522,13 @@ def test_request_recorder_schema_v2_attests_exact_manifest_controls_before_send(
         )
         assert len(sent) == 1
         return
-    with pytest.raises(RuntimeError, match="immutable request contract"):
+    with pytest.raises(RuntimeError) as error:
         module.requests.post(
             "https://example.test/v1/chat/completions",
             headers={"Authorization": "Bearer hidden", "Content-Type": "application/json"},
             json=wrong, timeout=900.0,
         )
+    assert str(error.value) == "[pc] immutable request contract drifted: " + reason
     assert sent == []
 
 

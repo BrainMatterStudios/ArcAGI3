@@ -838,11 +838,19 @@ def test_result_contract_revalidates_every_recorded_request_exactly(
     assert any("requests[0]" in item for item in violations), violations
 
 
-@pytest.mark.parametrize("mutation", [
-    None, "effort", "cap_presence", "thinking_source", "reserve", "sampling",
+@pytest.mark.parametrize(("target", "mutation"), [
+    (None, None),
+    ("record", "effort"),
+    ("record", "cap_presence"),
+    ("record", "thinking_source"),
+    ("record", "reserve"),
+    ("record", "sampling"),
+    ("sample", "enable_thinking"),
+    ("sample", "max_tokens_present"),
+    ("sample", "max_tokens_value"),
 ])
 def test_result_contract_consumes_schema_v2_request_controls_fail_closed(
-    tmp_path: Path, mutation: str | None,
+    tmp_path: Path, target: str | None, mutation: str | None,
 ) -> None:
     """Schema v2 proves the derived request rather than trusting its log digest."""
     contract = load_contract_module()
@@ -891,16 +899,22 @@ def test_result_contract_consumes_schema_v2_request_controls_fail_closed(
     record = json.loads(log_path.read_text(encoding="ascii"))
     record["request"]["request_schema_version"] = 2
     upgrade(record["request"]["payload"])
-    if mutation == "effort":
+    if target == "record" and mutation == "effort":
         record["request"]["payload"]["reasoning_effort"] = "high"
-    elif mutation == "cap_presence":
+    elif target == "record" and mutation == "cap_presence":
         record["request"]["payload"]["max_tokens_present"] = False
-    elif mutation == "thinking_source":
+    elif target == "record" and mutation == "thinking_source":
         record["request"]["payload"]["enable_thinking_source"] = "injected"
-    elif mutation == "reserve":
+    elif target == "record" and mutation == "reserve":
         record["request"]["payload"]["prompt_reply_reserve_tokens"] = 256
-    elif mutation == "sampling":
+    elif target == "record" and mutation == "sampling":
         record["request"]["payload"]["omitted_sampling_controls"] = []
+    elif target == "sample" and mutation == "enable_thinking":
+        sample["payload"]["enable_thinking"] = False
+    elif target == "sample" and mutation == "max_tokens_present":
+        sample["payload"]["max_tokens_present"] = False
+    elif target == "sample" and mutation == "max_tokens_value":
+        sample["payload"]["max_tokens"] = 4096
     raw = (json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
     log_path.write_bytes(raw)
     stat = log_path.stat()
@@ -915,12 +929,16 @@ def test_result_contract_consumes_schema_v2_request_controls_fail_closed(
     violations = contract.validate_arm_result(
         expectation, arm, result, arm.result_root / "result.json")
 
-    if mutation is None:
+    if target is None:
         assert violations == [
             "INELIGIBLE: control: mandatory remote identity is unknown",
         ]
-    else:
+    elif target == "record":
         assert any("requests[0].payload" in item for item in violations), violations
+        assert not any("request_sample.payload" in item for item in violations), violations
+    else:
+        assert any("request_sample.payload" in item for item in violations), violations
+        assert not any("requests[0].payload" in item for item in violations), violations
 
 
 @pytest.mark.parametrize("mutation", [
