@@ -173,14 +173,14 @@ Local mechanism gate:
 - Update `submission/_qwen38_stage1/stage1_patch.py`
 - Update `submission/_qwen38_stage1/test_stage1_patch.py`
 
-- [ ] Write RED two-turn and same-turn retry tests that currently retain old
+- [x] Write RED two-turn and same-turn retry tests that currently retain old
   images.
-- [ ] Strip image parts from historical user messages before persistence and
+- [x] Strip image parts from historical user messages before persistence and
   again immediately before HTTP dispatch, preserving their text and all
   assistant/tool-call pairings.
-- [ ] Require exactly one image in every image-enabled request and zero in
+- [x] Require exactly one image in every image-enabled request and zero in
   image-disabled mode.
-- [ ] Pass the canonical Stage 0 message validator and context-overflow tests;
+- [x] Pass the canonical Stage 0 message validator and context-overflow tests;
   commit Task 5.
 
 ## Task 6: Bounded sandbox evidence-query protocol
