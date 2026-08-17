@@ -191,16 +191,16 @@ Local mechanism gate:
 - Update `submission/_qwen38_stage1/evidence_store.py`
 - Update their focused tests
 
-- [ ] Write RED end-to-end tests for `evidence.frame`, `transition`,
+- [x] Write RED end-to-end tests for `evidence.frame`, `transition`,
   `repeated_states`, `prior_actions`, `changes`, `ineffective_loops`, and
   `contradictions` through the isolated subprocess protocol.
-- [ ] Add a child-to-host `evidence_query` message beside `action`, with exact
+- [x] Add a child-to-host `evidence_query` message beside `action`, with exact
   request/response schemas, snapshot revisions, hard result limits, and a 256
   KiB response ceiling.
-- [ ] Make legacy `history`/`transitions` bounded recent compatibility views;
+- [x] Make legacy `history`/`transitions` bounded recent compatibility views;
   never serialize the full historical grid list into a new sandbox call.
-- [ ] Keep the initial sandbox payload below 64 KiB independent of run length.
-- [ ] Test races, digest collisions with byte comparison, malformed queries,
+- [x] Keep the initial sandbox payload below 64 KiB independent of run length.
+- [x] Test races, digest collisions with byte comparison, malformed queries,
   and child/host failures; commit Task 6.
 
 ## Task 7: Stage 0 provenance and result integration
