@@ -68,6 +68,21 @@ import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
+try:
+    from qwen38_request_controls import (  # type: ignore[import-not-found]
+        RequestControls,
+        canonical_request_controls_json,
+        request_controls_from_dict,
+        request_controls_to_dict,
+    )
+except ModuleNotFoundError:
+    from offkaggle.qwen38_request_controls import (
+        RequestControls,
+        canonical_request_controls_json,
+        request_controls_from_dict,
+        request_controls_to_dict,
+    )
+
 REPO = Path(__file__).resolve().parents[1]
 AB = REPO / "submission/_ab_patch_closure"
 RIG = REPO / "submission/_rig"
@@ -177,6 +192,50 @@ EXPERIMENT_ENV_KEYS = frozenset({
     "MULTIMODAL_UPSCALE",
 })
 QWEN38_MODEL_NAME = "Qwen/Qwen3.8-27B-FP8"
+REQUEST_CONTROLS_V1_ENV = "LOCAL_ANALYZER_REQUEST_CONTROLS_V1"
+_REQUEST_CONTROLS_V1_KEY = "request_controls_v1"
+REQUEST_CONTROL_ARM_GRID = (
+    ("A", RequestControls(True, "inherit", None, "disabled", 512)),
+    ("B", RequestControls(True, "medium", None, "disabled", 512)),
+    ("C", RequestControls(True, "inherit", 8192, "disabled", 512)),
+    ("D", RequestControls(True, "medium", 8192, "disabled", 512)),
+)
+
+
+def request_controls_v1_from_manifest_config(config: object) -> RequestControls | None:
+    """Parse the optional manifest control without accepting copied or loose data."""
+    if type(config) is not dict:
+        raise ValueError("manifest config must be an exact dict")
+    if _REQUEST_CONTROLS_V1_KEY not in config:
+        return None
+    control = request_controls_from_dict(config[_REQUEST_CONTROLS_V1_KEY])
+    if not control.enabled:
+        raise ValueError("manifest request-control must be enabled when present")
+    return control
+
+
+def validate_request_control_block(block: object) -> None:
+    """Fail closed when a controlled A/B/C/D manifest is altered or incomplete."""
+    arms = getattr(block, "arms", None)
+    if type(arms) is not tuple:
+        raise ValueError("request-control manifest arms are invalid")
+    names = tuple(getattr(arm, "experimental_arm", None) for arm in arms)
+    grid = dict(REQUEST_CONTROL_ARM_GRID)
+    uses_grid_names = bool(set(names).intersection(grid))
+    has_controls = any(
+        type(getattr(arm, "config", None)) is dict
+        and _REQUEST_CONTROLS_V1_KEY in arm.config
+        for arm in arms
+    )
+    if not uses_grid_names and not has_controls:
+        return
+    if names != tuple(grid):
+        raise ValueError("request-control block must contain the exact A/B/C/D arms")
+    for arm_name, expected in REQUEST_CONTROL_ARM_GRID:
+        arm = next(arm for arm in arms if arm.experimental_arm == arm_name)
+        observed = request_controls_v1_from_manifest_config(arm.config)
+        if observed != expected:
+            raise ValueError(f"{arm_name}: request-control identity differs from frozen grid")
 
 
 def endpoint_fingerprint(url: str) -> dict[str, str]:
@@ -675,12 +734,18 @@ def registered_identity_config(
     *, temperature: float, seed: int, upscale: int, per_game_s: int, concurrency: int,
     arm: str = "shipped",
     attestation_public_contract: object = _ATTESTATION_UNSET,
+    request_controls_v1: RequestControls | None = None,
 ) -> dict[str, object]:
     """Immutable expectations later checked against effective runtime evidence."""
     if arm not in ARMS:
         raise ValueError(f"unknown arm {arm!r} (choose from {ARMS})")
     if arm != "stage1" and attestation_public_contract is not _ATTESTATION_UNSET:
         raise ValueError("attestation public contract is Stage1-only")
+    if request_controls_v1 is not None:
+        if type(request_controls_v1) is not RequestControls:
+            raise ValueError("request_controls_v1 must be an exact RequestControls")
+        if not request_controls_v1.enabled:
+            raise ValueError("request_controls_v1 must be enabled when present")
     config = {
         "model": QWEN38_MODEL_NAME,
         "tool_schema_sha256": registered_tool_schema_sha256(arm),
@@ -733,6 +798,8 @@ def registered_identity_config(
         config["stage1_adoption_v1"] = {
             "attestation_public_contract": contract,
         }
+    if request_controls_v1 is not None:
+        config[_REQUEST_CONTROLS_V1_KEY] = request_controls_to_dict(request_controls_v1)
     return config
 
 
@@ -1060,6 +1127,7 @@ def load_arm_provenance(manifest_path: Path, experimental_arm: str) -> dict[str,
             canonical_contract_sha256)
     payload = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     block = block_expectation_from_dict(payload["contract"])
+    validate_request_control_block(block)
     block_digest = canonical_block_contract_sha256(block)
     if payload.get("schema_version") != 2:
         raise RuntimeError("manifest schema version is invalid")
@@ -1135,9 +1203,21 @@ def _install_env(
     token: str,
     workdir: Path,
     env_overrides: dict[str, str] | None = None,
+    request_controls_v1: RequestControls | None = None,
 ) -> None:
     """Full process env BEFORE any harness import (tool_agent reads its
     _LOCAL_ANALYZER_* constants at import time)."""
+    if request_controls_v1 is not None and type(request_controls_v1) is not RequestControls:
+        raise ValueError("request_controls_v1 must be an exact RequestControls")
+    expected_controls_json = (
+        None if request_controls_v1 is None
+        else canonical_request_controls_json(request_controls_v1)
+    )
+    ambient_controls_json = os.environ.get(REQUEST_CONTROLS_V1_ENV)
+    if (ambient_controls_json is not None
+            and ambient_controls_json != expected_controls_json):
+        raise ValueError("runtime request controls drift from immutable manifest")
+
     # Patch bytes must be traceable to a commit: pin the builder's source ref
     # so _patches_bytes()/_source_hashes() read HEAD's blob, not working-tree
     # bytes (the 2026-08-09 uncommitted-patch20 near-miss).
@@ -1150,6 +1230,8 @@ def _install_env(
 
     os.environ.update(SETUP_ENV)
     os.environ.update(validated_env_overrides(env_overrides or {}))
+    if expected_controls_json is not None:
+        os.environ[REQUEST_CONTROLS_V1_ENV] = expected_controls_json
     environment_files = resolve_environment_files(REPO, _git_common_dir(REPO))
     os.environ.update({
         # runtime halves of the blob's setup_env:
@@ -1465,6 +1547,11 @@ def _main_impl(
         parser.error("effective imported served model does not match immutable manifest")
     if Path(provenance["arm_root"]).resolve(strict=False) != args.out.resolve(strict=False):
         parser.error("--out does not match immutable manifest arm_root")
+    try:
+        request_controls_v1 = request_controls_v1_from_manifest_config(
+            provenance.get("expected_config", {}))
+    except (TypeError, ValueError) as exc:
+        parser.error(f"invalid manifest request controls: {exc}")
     token = args.token or "host-check-placeholder"
     base_url = args.base_url.rstrip("/")
     try:
@@ -1562,7 +1649,13 @@ def _main_impl(
     except ValueError as exc:
         parser.error(str(exc))
     verify_loaded_snapshot_modules(snapshot_root)
-    _install_env(args.arm, base_url, token, out_dir, overrides)
+    try:
+        _install_env(
+            args.arm, base_url, token, out_dir, overrides,
+            request_controls_v1=request_controls_v1,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     environment_root = Path(os.environ["ARC_ENVIRONMENTS_DIR"])
     revision = toolkit_revision()
     provenance["actual_hashes"] = {

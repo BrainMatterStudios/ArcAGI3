@@ -544,6 +544,37 @@ def test_registered_identity_config_pins_request_runtime_and_serving_controls() 
     }
 
 
+def test_registered_identity_config_omits_controls_for_legacy_arms() -> None:
+    config = run_wave.registered_identity_config(
+        temperature=0.6, seed=38101, upscale=4, per_game_s=3600, concurrency=7,
+    )
+
+    assert "request_controls_v1" not in config
+
+
+def test_registered_identity_config_serializes_only_an_exact_enabled_control() -> None:
+    control = run_wave.RequestControls(
+        enabled=True,
+        reasoning_effort="medium",
+        max_output_tokens=8192,
+        token_trace="disabled",
+        prompt_reply_reserve_tokens=512,
+    )
+
+    config = run_wave.registered_identity_config(
+        temperature=0.6, seed=38101, upscale=4, per_game_s=3600, concurrency=7,
+        request_controls_v1=control,
+    )
+
+    assert config["request_controls_v1"] == {
+        "enabled": True,
+        "reasoning_effort": "medium",
+        "max_output_tokens": 8192,
+        "token_trace": "disabled",
+        "prompt_reply_reserve_tokens": 512,
+    }
+
+
 def test_stage1_registration_is_explicit_and_legacy_contract_is_unchanged() -> None:
     legacy = run_wave.registered_identity_config(
         temperature=0.6, seed=38101, upscale=4, per_game_s=3600, concurrency=7
@@ -958,7 +989,9 @@ def test_block_expectation_pins_full_environment_and_code_identity(
         "games": list(screen.FOCUS_GAMES),
     }
     assert control.config == run_wave.registered_identity_config(
-        temperature=0.6, seed=38101, upscale=4, per_game_s=3600, concurrency=7
+        temperature=0.6, seed=38101, upscale=4, per_game_s=3600, concurrency=7,
+        request_controls_v1=run_wave.request_controls_from_dict(
+            control.config["request_controls_v1"]),
     )
     assert control.mandatory_hashes == {
         **code_hashes,
@@ -2157,24 +2190,129 @@ def test_screen_builds_four_isolated_balanced_arms(tmp_path: Path) -> None:
         per_game_s=3600,
     )
 
-    assert [spec.name for spec in specs] == [
-        "control",
-        "temp1",
-        "vision8",
-        "temp1_vision8",
-    ]
+    assert [spec.name for spec in specs] == ["A", "B", "C", "D"]
     assert sum(spec.concurrency for spec in specs) == 28
     assert all(spec.clones == 7 for spec in specs)
     assert all(spec.games == screen.FOCUS_GAMES for spec in specs)
     assert len({spec.output_root for spec in specs}) == 4
     assert all(spec.env["ARC3_WAVE_SERVED_MODEL"] == screen.QWEN38_MODEL for spec in specs)
-    assert [(spec.temperature, spec.upscale) for spec in specs] == [
-        (0.6, 4),
-        (1.0, 4),
-        (0.6, 8),
-        (1.0, 8),
+    assert [(spec.temperature, spec.upscale) for spec in specs] == [(0.6, 4)] * 4
+    assert [spec.request_controls_v1.to_dict() for spec in specs] == [
+        {
+            "enabled": True,
+            "reasoning_effort": "inherit",
+            "max_output_tokens": None,
+            "token_trace": "disabled",
+            "prompt_reply_reserve_tokens": 512,
+        },
+        {
+            "enabled": True,
+            "reasoning_effort": "medium",
+            "max_output_tokens": None,
+            "token_trace": "disabled",
+            "prompt_reply_reserve_tokens": 512,
+        },
+        {
+            "enabled": True,
+            "reasoning_effort": "inherit",
+            "max_output_tokens": 8192,
+            "token_trace": "disabled",
+            "prompt_reply_reserve_tokens": 512,
+        },
+        {
+            "enabled": True,
+            "reasoning_effort": "medium",
+            "max_output_tokens": 8192,
+            "token_trace": "disabled",
+            "prompt_reply_reserve_tokens": 512,
+        },
     ]
     assert all("--skip-preflight" in spec.argv for spec in specs)
+
+
+@pytest.mark.parametrize(
+    ("arm_name", "replacement"),
+    [
+        ("A", {"unexpected": "value"}),
+        ("B", {"reasoning_effort": "high"}),
+        ("C", {"max_output_tokens": 4096}),
+        ("D", {"copy_from": "B"}),
+    ],
+)
+def test_controlled_block_rejects_mutated_or_copied_control_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    arm_name: str,
+    replacement: dict[str, object],
+) -> None:
+    screen = load_screen_module()
+    specs = screen.build_screen_commands(
+        python=Path("python3"), runner=Path("offkaggle/run_wave.py"),
+        base_url="https://example--q38.modal.run/v1", output_root=tmp_path,
+        seed=38101,
+    )
+    full_ids = tuple(f"{stem}-hash" for stem in screen.FOCUS_GAMES)
+    monkeypatch.setattr(screen, "screen_environment_identity", lambda: {
+        "full_game_ids": full_ids,
+        "environment_manifest_sha256": "e" * 64,
+        "toolkit_revision": "toolkit-rev",
+    })
+    monkeypatch.setattr(screen, "identity_code_hashes", lambda *_args, **_kwargs: {
+        "runner": "a" * 64,
+    })
+    expectation = screen.build_block_expectation(
+        specs, block_id="controlled-block", created_utc="2026-08-17T12:00:00Z")
+    payload = screen.expectation_to_dict(expectation)
+    arm = next(item for item in payload["arms"] if item["experimental_arm"] == arm_name)
+    controls = arm["config"]["request_controls_v1"]
+    if "copy_from" in replacement:
+        source = next(item for item in payload["arms"] if item["experimental_arm"] == "B")
+        arm["config"]["request_controls_v1"] = dict(
+            source["config"]["request_controls_v1"])
+    else:
+        controls.update(replacement)
+
+    mutated = screen.block_expectation_from_dict(payload)
+    manifest_path = tmp_path / "screen_manifest.json"
+    manifest_path.write_text(json.dumps({
+        "schema_version": 2,
+        "block_contract_schema_version": 1,
+        "block_contract_sha256": screen.canonical_block_contract_sha256(mutated),
+        "contract": payload,
+    }), encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        run_wave.load_arm_provenance(manifest_path, "A")
+
+
+def test_install_env_rejects_ambient_request_control_drift_before_harness_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    control = run_wave.RequestControls(
+        enabled=True,
+        reasoning_effort="medium",
+        max_output_tokens=8192,
+        token_trace="disabled",
+        prompt_reply_reserve_tokens=512,
+    )
+    monkeypatch.setenv(
+        run_wave.REQUEST_CONTROLS_V1_ENV,
+        '{"enabled":true,"max_output_tokens":8192,"prompt_reply_reserve_tokens":512,'
+        '"reasoning_effort":"inherit","token_trace":"disabled"}',
+    )
+    called = {"environment": False}
+    monkeypatch.setattr(
+        run_wave, "resolve_environment_files",
+        lambda *_args: called.__setitem__("environment", True),
+    )
+
+    with pytest.raises(ValueError, match="runtime request controls drift"):
+        run_wave._install_env(
+            "shipped", "https://example.invalid/v1", "test-token", tmp_path,
+            request_controls_v1=control,
+        )
+
+    assert called["environment"] is False
 
 
 def test_host_preflight_uses_exact_runner_before_network(

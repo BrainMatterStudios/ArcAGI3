@@ -82,9 +82,11 @@ try:
         full_environment_ids,
         identity_code_hashes,
         identity_code_paths,
+        REQUEST_CONTROL_ARM_GRID,
         registered_identity_config,
         resolve_environment_files,
         toolkit_revision,
+        validate_request_control_block,
         _git_common_dir,
     )
 except ModuleNotFoundError:
@@ -93,11 +95,18 @@ except ModuleNotFoundError:
         full_environment_ids,
         identity_code_hashes,
         identity_code_paths,
+        REQUEST_CONTROL_ARM_GRID,
         registered_identity_config,
         resolve_environment_files,
         toolkit_revision,
+        validate_request_control_block,
         _git_common_dir,
     )
+
+try:
+    from qwen38_request_controls import RequestControls  # type: ignore[import-not-found]
+except ModuleNotFoundError:
+    from offkaggle.qwen38_request_controls import RequestControls
 
 try:
     from replay_attestation import (  # type: ignore[import-not-found]
@@ -116,12 +125,7 @@ DEFAULT_RUNNER = REPO / "offkaggle/run_wave.py"
 DEFAULT_RESULTS = REPO / "offkaggle/results"
 QWEN38_MODEL = "Qwen/Qwen3.8-27B-FP8"
 FOCUS_GAMES = ("ar25", "cd82", "sc25", "vc33", "ft09", "dc22", "tr87")
-ARM_VALUES = (
-    ("control", 0.6, 4),
-    ("temp1", 1.0, 4),
-    ("vision8", 0.6, 8),
-    ("temp1_vision8", 1.0, 8),
-)
+ARM_VALUES = REQUEST_CONTROL_ARM_GRID
 MAX_AGGREGATE_CONCURRENCY = 28
 MAX_INITIAL_PER_GAME_S = 3600
 RESULT_FILENAME = "patch_closure_result.json"
@@ -204,6 +208,7 @@ class LaunchSpec:
     seed: int
     temperature: float
     upscale: int
+    request_controls_v1: RequestControls | None = None
     endpoint: str = ""
     runner_arm: str = "shipped"
     attestation_public_contract: Mapping[str, object] | None = None
@@ -257,7 +262,7 @@ def build_screen_commands(
 
     specs: list[LaunchSpec] = []
     games_arg = ",".join(FOCUS_GAMES)
-    for name, temperature, upscale in ARM_VALUES:
+    for name, request_controls_v1 in ARM_VALUES:
         arm_out = output_root / name
         argv = (
             str(python),
@@ -268,9 +273,9 @@ def build_screen_commands(
             "--concurrency", "7",
             "--per-game-s", str(per_game_s),
             "--games", games_arg,
-            "--analyzer-temperature", str(temperature),
+            "--analyzer-temperature", "0.6",
             "--analyzer-seed", str(seed),
-            "--multimodal-upscale", str(upscale),
+            "--multimodal-upscale", "4",
             "--out", str(arm_out),
             "--contract-manifest", str(output_root / "screen_manifest.json"),
             "--experimental-arm", name,
@@ -287,9 +292,10 @@ def build_screen_commands(
                 concurrency=7,
                 per_game_s=per_game_s,
                 seed=seed,
-                temperature=temperature,
+                temperature=0.6,
                 runner_arm=runner_arm,
-                upscale=upscale,
+                upscale=4,
+                request_controls_v1=request_controls_v1,
                 endpoint=base_url,
             )
         )
@@ -578,6 +584,7 @@ def build_block_expectation(
                 **({} if spec.runner_arm == "shipped" else {"arm": spec.runner_arm}),
                 **({"attestation_public_contract": public_contracts.get(spec.name)}
                    if spec.runner_arm == "stage1" else {}),
+                request_controls_v1=spec.request_controls_v1,
             ),
             mandatory_hashes=mandatory_hashes,
             arm_root=spec.output_root,
@@ -588,7 +595,7 @@ def build_block_expectation(
             run_start_utc=start.isoformat().replace("+00:00", "Z"),
             run_end_utc=end.isoformat().replace("+00:00", "Z"),
         ))
-    return BlockExpectation(
+    block = BlockExpectation(
         block_id=immutable_block_id,
         purpose="queue_stress",
         created_utc=created,
@@ -599,6 +606,8 @@ def build_block_expectation(
         allow_deadline_cancellation=False,
         promotion_mode=False,
     )
+    validate_request_control_block(block)
+    return block
 
 
 def screen_environment_identity() -> dict[str, Any]:
@@ -624,7 +633,7 @@ def manifest_for(
             {
                 **{
                     key: value for key, value in asdict(spec).items()
-                    if not (key == "attestation_public_contract" and value is None)
+                    if value is not None
                 },
                 "argv": list(spec.argv),
                 "output_root": str(spec.output_root),
@@ -659,6 +668,7 @@ def load_block_expectation(block_root: Path) -> BlockExpectation:
         raise RuntimeError(f"immutable contract manifest is unavailable: {exc}") from exc
     try:
         expectation = block_expectation_from_dict(contract)
+        validate_request_control_block(expectation)
     except (KeyError, TypeError, ValueError) as exc:
         raise RuntimeError(f"immutable contract manifest is malformed: {exc}") from exc
     expected_digest = canonical_block_contract_sha256(expectation)
@@ -1030,7 +1040,7 @@ def find_arm_result(arm_root: Path, runner_arm: str = "shipped") -> Path:
 
 def load_results(block_root: Path) -> dict[str, dict[str, Any]]:
     results = {}
-    for name, _, _ in ARM_VALUES:
+    for name, _ in ARM_VALUES:
         path = find_arm_result(block_root / name)
         results[name] = json.loads(path.read_text(encoding="utf-8"))
     return results
