@@ -11,10 +11,12 @@ bytes) integrity audit.  Loop work is explicitly scan-bounded; the indexed
 contradiction join has bounded output but data-dependent SQLite work.  SQLite's
 native page cache is not introspectable as Python resident-object memory.
 
-Multi-action batches use an opaque HMAC capability. Its secret bytes exist
-only in host memory. A caller that supplies a 32-byte recovery authority can
-recover an interrupted batch after reopening; without that same authority the
-session remains fail-closed and must be abandoned rather than identity-asserted.
+Multi-action batches use an opaque HMAC capability plus a request-specific
+finalization receipt bound to a random durable store-instance nonce. Their
+secret bytes exist only in host memory. A caller that supplies a 32-byte
+recovery authority can recover an interrupted batch after reopening; without
+that same authority the session remains fail-closed and must be abandoned
+rather than identity-asserted.
 """
 
 from __future__ import annotations
@@ -85,6 +87,7 @@ _QUERY_PARAM_KEYS: Final = {
 
 _ROLE_REQUEST_KEYS: Final = frozenset({"schema_version", "snapshot_revision", "bindings"})
 _ROLE_BINDING_KEYS: Final = frozenset({"role", "value", "evidence_indices"})
+_BATCH_AUTHORIZATION_KEYS: Final = frozenset({"schema_version", "snapshot_revision", "batch_capability", "batch_start_transition", "declared_size", "executed_count", "reason"})
 _BATCH_FINALIZATION_KEYS: Final = frozenset({"schema_version", "snapshot_revision", "capability", "batch_start_transition", "declared_size", "executed_count", "reason"})
 _BATCH_FINALIZATION_REASONS: Final = frozenset({"legality_change", "should_stop", "action_error"})
 _CAPABILITY_GUARD: Final = object()
@@ -119,6 +122,37 @@ class _BatchCapability:
 
     def __reduce_ex__(self, protocol: int) -> object:
         raise TypeError("batch capability cannot be serialized")
+
+
+class _BatchFinalizationReceipt:
+    """Opaque one-use authorization for one exact finalization request."""
+
+    __slots__ = ("_token",)
+
+    def __init__(self, token: bytes, guard: object) -> None:
+        if guard is not _CAPABILITY_GUARD or type(token) is not bytes or len(token) != 32:
+            raise TypeError("batch finalization receipt cannot be constructed by callers")
+        object.__setattr__(self, "_token", token)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "_token" and hasattr(self, "_token"):
+            raise AttributeError("batch finalization receipt is immutable")
+        object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("batch finalization receipt is immutable")
+
+    def __repr__(self) -> str:
+        return "<opaque batch finalization receipt>"
+
+    def __copy__(self) -> object:
+        raise TypeError("batch finalization receipt cannot be copied")
+
+    def __deepcopy__(self, memo: object) -> object:
+        raise TypeError("batch finalization receipt cannot be copied")
+
+    def __reduce_ex__(self, protocol: int) -> object:
+        raise TypeError("batch finalization receipt cannot be serialized")
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,8 +311,8 @@ def _is_digest(value: object) -> bool:
     return type(value) is str and len(value) == 64 and all(character in "0123456789abcdef" for character in value)
 
 
-def _initial_integrity(session_id: str, metadata: dict[str, object], frame_hash: str, recovery_authority_hash: str) -> str:
-    return _sha256(_json_bytes({"session_id": session_id, "metadata": metadata, "frame_hash": frame_hash, "recovery_authority_hash": recovery_authority_hash}))
+def _initial_integrity(session_id: str, metadata: dict[str, object], frame_hash: str, recovery_authority_hash: str, store_instance_nonce: str) -> str:
+    return _sha256(_json_bytes({"session_id": session_id, "metadata": metadata, "frame_hash": frame_hash, "recovery_authority_hash": recovery_authority_hash, "store_instance_nonce": store_instance_nonce}))
 
 
 def _transition_integrity(previous: str, payload: dict[str, object]) -> str:
@@ -335,15 +369,16 @@ class EvidenceStore:
         "_sealed",
         "_recovery_key",
         "_recovery_authority_hash",
+        "_store_instance_nonce",
     )
 
     def __setattr__(self, name: str, value: object) -> None:
-        if name in {"_session_id", "_recovery_key", "_recovery_authority_hash"} and hasattr(self, name):
+        if name in {"_session_id", "_recovery_key", "_recovery_authority_hash", "_store_instance_nonce"} and hasattr(self, name):
             raise AttributeError("store authority is immutable")
         object.__setattr__(self, name, value)
 
     def __delattr__(self, name: str) -> None:
-        if name in {"_session_id", "_recovery_key", "_recovery_authority_hash"}:
+        if name in {"_session_id", "_recovery_key", "_recovery_authority_hash", "_store_instance_nonce"}:
             raise AttributeError("store authority is immutable")
         object.__delattr__(self, name)
 
@@ -399,9 +434,25 @@ class EvidenceStore:
         elif recovery_key is not None and not hmac.compare_digest(persisted_authority[0], authority_digest):
             self._connection.close()
             raise ValueError("recovery authority does not match durable evidence")
+        persisted_nonce = self._connection.execute(
+            "SELECT value FROM store_meta WHERE key='store_instance_nonce'"
+        ).fetchone()
+        if persisted_nonce is None:
+            if not new_store:
+                self._connection.close()
+                raise ValueError("store instance nonce is missing")
+            nonce = secrets.token_hex(32)
+            self._connection.execute(
+                "INSERT INTO store_meta(key,value) VALUES('store_instance_nonce',?)", (nonce,)
+            )
+            persisted_nonce = (nonce,)
+        elif not _is_digest(persisted_nonce[0]):
+            self._connection.close()
+            raise ValueError("store instance nonce is invalid")
         self._session_id = session_id
         self._recovery_key = authority_key
         self._recovery_authority_hash = persisted_authority[0]
+        self._store_instance_nonce = persisted_nonce[0]
         self._sealed = presealed
         try:
             self._audit_database()
@@ -563,7 +614,7 @@ class EvidenceStore:
         the sealed artifact digest is the external trust anchor for that case.
         """
         meta_rows = {row["key"]: row["value"] for row in self._connection.execute("SELECT key,value FROM store_meta")}
-        if set(meta_rows) - {"session_id", "recovery_authority_hash", "initial_metadata", "initial_integrity", "sealed"}:
+        if set(meta_rows) - {"session_id", "recovery_authority_hash", "store_instance_nonce", "initial_metadata", "initial_integrity", "sealed"}:
             raise ValueError("store metadata schema is invalid")
         if meta_rows.get("session_id") != self._session_id:
             raise ValueError("session identity integrity failed")
@@ -572,6 +623,11 @@ class EvidenceStore:
             or meta_rows["recovery_authority_hash"] != self._recovery_authority_hash
         ):
             raise ValueError("recovery authority integrity failed")
+        if (
+            not _is_digest(meta_rows.get("store_instance_nonce"))
+            or meta_rows["store_instance_nonce"] != self._store_instance_nonce
+        ):
+            raise ValueError("store instance integrity failed")
         if "sealed" in meta_rows and meta_rows["sealed"] != "1":
             raise ValueError("sealed metadata is invalid")
         self._sealed = "sealed" in meta_rows or self._seal_path.exists()
@@ -592,7 +648,7 @@ class EvidenceStore:
             raise ValueError("frame and transition counts are inconsistent")
         if not frame_count:
             root_count = self._connection.execute("SELECT COUNT(*) FROM integrity_roots").fetchone()[0]
-            if set(meta_rows) != {"session_id", "recovery_authority_hash"} or transition_count or role_count or finalization_count or root_count:
+            if set(meta_rows) != {"session_id", "recovery_authority_hash", "store_instance_nonce"} or transition_count or role_count or finalization_count or root_count:
                 raise ValueError("empty store metadata is inconsistent")
             self._revision, self._transition_count, self._frame_count, self._initialized = 0, 0, 0, False
             return
@@ -624,7 +680,13 @@ class EvidenceStore:
             initial = _validate_initial(json.loads(meta_rows["initial_metadata"]))
         except Exception as error:
             raise ValueError("initial metadata integrity failed") from error
-        chain = _initial_integrity(self._session_id, initial, before_hash, self._recovery_authority_hash)
+        chain = _initial_integrity(
+            self._session_id,
+            initial,
+            before_hash,
+            self._recovery_authority_hash,
+            self._store_instance_nonce,
+        )
         if meta_rows.get("initial_integrity") != chain:
             raise ValueError("session or initial integrity chain failed")
         level, score = initial["level"], initial["score"]
@@ -876,6 +938,8 @@ class EvidenceStore:
             raise ValueError("session identity integrity failed")
         if meta.get("recovery_authority_hash") != self._recovery_authority_hash:
             raise ValueError("recovery authority integrity failed")
+        if meta.get("store_instance_nonce") != self._store_instance_nonce:
+            raise ValueError("store instance integrity failed")
         self._refresh_sealed()
         self._sealed = self._sealed or "sealed" in meta
         if self._sealed:
@@ -973,7 +1037,11 @@ class EvidenceStore:
                 (_json_bytes(parsed).decode("utf-8"),),
             )
             initial_hash = _initial_integrity(
-                self._session_id, parsed, digest, self._recovery_authority_hash
+                self._session_id,
+                parsed,
+                digest,
+                self._recovery_authority_hash,
+                self._store_instance_nonce,
             )
             self._connection.execute(
                 "INSERT INTO store_meta(key,value) VALUES('initial_integrity',?)",
@@ -1066,6 +1134,7 @@ class EvidenceStore:
         ).fetchone()[0]
         message = _json_bytes({
             "domain": "qwen38-batch-capability-v1",
+            "store_instance_nonce": self._store_instance_nonce,
             "session_id": self._session_id,
             "initial_integrity": initial_integrity,
             "batch_start_transition": start,
@@ -1076,6 +1145,87 @@ class EvidenceStore:
             hmac.new(self._recovery_key, message, hashlib.sha256).digest(),
             _CAPABILITY_GUARD,
         )
+
+    def _derive_finalization_receipt(
+        self,
+        batch_capability: _BatchCapability,
+        *,
+        snapshot_revision: int,
+        batch_start_transition: int,
+        declared_size: int,
+        executed_count: int,
+        reason: str,
+    ) -> _BatchFinalizationReceipt:
+        if not hmac.compare_digest(_sha256(self._recovery_key), self._recovery_authority_hash):
+            raise ValueError("batch finalization authorization failed")
+        message = _json_bytes({
+            "domain": "qwen38-batch-finalization-v1",
+            "store_instance_nonce": self._store_instance_nonce,
+            "session_id": self._session_id,
+            "batch_capability_hash": _sha256(batch_capability._token),
+            "snapshot_revision": snapshot_revision,
+            "batch_start_transition": batch_start_transition,
+            "declared_size": declared_size,
+            "executed_count": executed_count,
+            "reason": reason,
+        })
+        return _BatchFinalizationReceipt(
+            hmac.new(self._recovery_key, message, hashlib.sha256).digest(),
+            _CAPABILITY_GUARD,
+        )
+
+    def authorize_batch_finalization(self, request: object) -> _BatchFinalizationReceipt:
+        """Mint a host-only receipt for one exact current finalization request."""
+        root = _exact_object(request, _BATCH_AUTHORIZATION_KEYS, "batch finalization authorization")
+        if type(root["schema_version"]) is not int or root["schema_version"] != SCHEMA_VERSION:
+            raise ValueError("batch finalization authorization schema is unsupported")
+        if not _is_int(root["snapshot_revision"]):
+            raise ValueError("batch finalization authorization snapshot is invalid")
+        if type(root["batch_capability"]) is not _BatchCapability:
+            raise ValueError("batch finalization authorization failed")
+        if type(root["reason"]) is not str or root["reason"] not in _BATCH_FINALIZATION_REASONS:
+            raise ValueError("batch finalization reason is unsupported")
+        if not _is_int(root["batch_start_transition"]):
+            raise ValueError("batch finalization start is invalid")
+        if not _is_int(root["declared_size"], minimum=2, maximum=MAX_BATCH_SIZE):
+            raise ValueError("batch finalization declared size is invalid")
+        if not _is_int(root["executed_count"], minimum=1, maximum=root["declared_size"] - 1):
+            raise ValueError("batch finalization executed count is invalid")
+        descriptor = self._acquire_writer_lock()
+        try:
+            self._connection.execute("BEGIN")
+            self._audit_database()
+            if self._refresh_sealed():
+                raise ValueError("store is sealed")
+            if root["snapshot_revision"] != self._revision:
+                raise ValueError("batch finalization authorization snapshot is stale")
+            pending = self._active_pending_batch()
+            expected = (
+                root["batch_start_transition"],
+                root["declared_size"],
+                root["executed_count"],
+            )
+            if pending is None or pending != expected:
+                raise ValueError("batch finalization authorization failed")
+            expected_batch = self._derive_batch_capability(pending[0], pending[1])
+            if not hmac.compare_digest(root["batch_capability"]._token, expected_batch._token):
+                raise ValueError("batch finalization authorization failed")
+            receipt = self._derive_finalization_receipt(
+                root["batch_capability"],
+                snapshot_revision=root["snapshot_revision"],
+                batch_start_transition=root["batch_start_transition"],
+                declared_size=root["declared_size"],
+                executed_count=root["executed_count"],
+                reason=root["reason"],
+            )
+            self._connection.execute("COMMIT")
+            return receipt
+        except Exception:
+            if self._connection.in_transaction:
+                self._connection.execute("ROLLBACK")
+            raise
+        finally:
+            self._release_writer_lock(descriptor)
 
     def recover_pending_batch_capability(self) -> _BatchCapability:
         """Recover only with the same 256-bit host authority supplied at creation.
@@ -1116,7 +1266,7 @@ class EvidenceStore:
                 raise ValueError("batch finalization schema is unsupported")
             if not _is_int(root["snapshot_revision"]):
                 raise ValueError("batch finalization snapshot is invalid")
-            if type(root["capability"]) is not _BatchCapability:
+            if type(root["capability"]) is not _BatchFinalizationReceipt:
                 raise ValueError("batch finalization authorization failed")
             if type(root["reason"]) is not str or root["reason"] not in _BATCH_FINALIZATION_REASONS:
                 raise ValueError("batch finalization reason is unsupported")
@@ -1141,8 +1291,16 @@ class EvidenceStore:
             )
             if pending is None or pending != expected:
                 raise ValueError("batch finalization authorization failed")
-            expected_capability = self._derive_batch_capability(pending[0], pending[1])
-            if not hmac.compare_digest(root["capability"]._token, expected_capability._token):
+            batch_capability = self._derive_batch_capability(pending[0], pending[1])
+            expected_receipt = self._derive_finalization_receipt(
+                batch_capability,
+                snapshot_revision=root["snapshot_revision"],
+                batch_start_transition=root["batch_start_transition"],
+                declared_size=root["declared_size"],
+                executed_count=root["executed_count"],
+                reason=root["reason"],
+            )
+            if not hmac.compare_digest(root["capability"]._token, expected_receipt._token):
                 raise ValueError("batch finalization authorization failed")
             finalization_index = self._connection.execute(
                 "SELECT COUNT(*) FROM batch_finalizations"
