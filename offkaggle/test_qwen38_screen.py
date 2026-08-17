@@ -56,6 +56,17 @@ def load_pc_driver_module():
     return module
 
 
+def load_result_contract_module():
+    path = Path(__file__).with_name("qwen38_result_contract.py")
+    spec = importlib.util.spec_from_file_location(
+        "qwen38_test_result_contract_equivalence", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_parse_focus_games_preserves_requested_order() -> None:
     assert run_wave.parse_focus_games("ar25,cd82,ft09") == (
         "ar25",
@@ -819,10 +830,15 @@ def test_request_recorder_rejects_unsafe_url_before_wrapped_http_call() -> None:
 
 @pytest.mark.parametrize("mutation", [
     "model", "seed", "temperature", "top_p", "stream", "tool_choice", "stop",
+    "model_subclass", "seed_float", "temperature_subclass", "top_p_subclass",
+    "top_k_float", "stream_int_zero", "thinking_int", "tool_choice_subclass",
+    "timeout_int", "content_type_subclass", "authorization_subclass",
+    "payload_key_subclass", "url_subclass",
     "remove_system", "system_prompt", "tool_description", "tool_schema",
     "image_count", "unknown_payload_key", "unknown_chat_template_key",
     "assistant_tool_calls_mapping", "tool_call_function_extra",
-    "assistant_reasoning_object", "tool_call_id_type",
+    "assistant_reasoning_object", "tool_call_id_type", "image_first",
+    "user_before_tool", "tool_results_out_of_order", "consecutive_user",
 ])
 def test_request_recorder_validates_every_request_before_send_and_hashes_log(
     tmp_path: Path, mutation: str,
@@ -896,16 +912,39 @@ def test_request_recorder_validates_every_request_before_send_and_hashes_log(
     wrong = copy.deepcopy(base_payload)
     if mutation == "model":
         wrong["model"] = "wrong-model"
+    elif mutation == "model_subclass":
+        wrong["model"] = type("StringSubclass", (str,), {})("effective-model")
     elif mutation == "seed":
         wrong["seed"] = 99
+    elif mutation == "seed_float":
+        wrong["seed"] = 38101.0
     elif mutation == "temperature":
         wrong["temperature"] = 1.0
+    elif mutation == "temperature_subclass":
+        wrong["temperature"] = type("FloatSubclass", (float,), {})(0.6)
     elif mutation == "top_p":
         wrong["top_p"] = 0.5
+    elif mutation == "top_p_subclass":
+        wrong["top_p"] = type("FloatSubclass", (float,), {})(0.95)
+    elif mutation == "top_k_float":
+        wrong["top_k"] = 20.0
     elif mutation == "stream":
         wrong["stream"] = True
+    elif mutation == "stream_int_zero":
+        wrong["stream"] = 0
+    elif mutation == "thinking_int":
+        wrong["chat_template_kwargs"]["enable_thinking"] = 1
     elif mutation == "tool_choice":
         wrong["tool_choice"] = "none"
+    elif mutation == "tool_choice_subclass":
+        wrong["tool_choice"] = type("StringSubclass", (str,), {})("auto")
+    elif mutation == "timeout_int":
+        pass
+    elif mutation == "payload_key_subclass":
+        key = type("StringSubclass", (str,), {})("model")
+        wrong[key] = wrong.pop("model")
+    elif mutation in {"content_type_subclass", "authorization_subclass", "url_subclass"}:
+        pass
     elif mutation == "stop":
         wrong["stop"] = ["later-drift"]
     elif mutation == "remove_system":
@@ -922,7 +961,7 @@ def test_request_recorder_validates_every_request_before_send_and_hashes_log(
         wrong["chat_template_kwargs"]["unexpected_control"] = True
     elif mutation in {
         "assistant_tool_calls_mapping", "tool_call_function_extra",
-        "assistant_reasoning_object", "tool_call_id_type",
+        "assistant_reasoning_object", "tool_call_id_type", "user_before_tool",
     }:
         tool_call = {
             "id": "call-1", "type": "function",
@@ -940,15 +979,43 @@ def test_request_recorder_validates_every_request_before_send_and_hashes_log(
             tool_call["function"]["unexpected_control"] = True
         elif mutation == "assistant_reasoning_object":
             assistant["reasoning"] = {"private": "object"}
+        elif mutation == "user_before_tool":
+            wrong["messages"].insert(-1, {"role": "user", "content": "interleaved"})
         else:
             tool["tool_call_id"] = 7
+    elif mutation == "image_first":
+        wrong["messages"][1]["content"].reverse()
+    elif mutation == "tool_results_out_of_order":
+        tool_calls = [{
+            "id": call_id, "type": "function",
+            "function": {"name": "python", "arguments": '{"code":"pass"}'},
+        } for call_id in ("call-1", "call-2")]
+        wrong["messages"].extend([
+            {"role": "assistant", "content": None, "tool_calls": tool_calls},
+            {"role": "tool", "tool_call_id": "call-2", "content": "second"},
+            {"role": "tool", "tool_call_id": "call-1", "content": "first"},
+        ])
+    elif mutation == "consecutive_user":
+        wrong["messages"].append({"role": "user", "content": "interleaved"})
     else:
         wrong["unexpected_control"] = True
+    wrong_headers = {
+        "Authorization": "Bearer hidden", "Content-Type": "application/json",
+    }
+    if mutation == "content_type_subclass":
+        wrong_headers["Content-Type"] = type("StringSubclass", (str,), {})(
+            "application/json")
+    elif mutation == "authorization_subclass":
+        wrong_headers["Authorization"] = type("StringSubclass", (str,), {})(
+            "Bearer hidden")
     with pytest.raises(RuntimeError, match="immutable request contract"):
         module.requests.post(
-            "https://example.test/v1/chat/completions",
-            headers={"Authorization": "Bearer hidden", "Content-Type": "application/json"},
-            json=wrong, timeout=900.0,
+            (type("StringSubclass", (str,), {})(
+                "https://example.test/v1/chat/completions")
+             if mutation == "url_subclass"
+             else "https://example.test/v1/chat/completions"),
+            headers=wrong_headers,
+            json=wrong, timeout=(900 if mutation == "timeout_int" else 900.0),
         )
 
     assert sent == ["effective-model"]
@@ -990,6 +1057,77 @@ def test_nested_message_evidence_accepts_exact_tool_history_without_content() ->
     for secret in ("system secret", "user secret", "reasoning secret", "call-secret",
                    "tool secret", "secret"):
         assert secret not in serialized
+
+
+def test_nested_message_contract_accepts_followup_only_at_completed_boundaries() -> None:
+    driver = load_pc_driver_module()
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "completed"},
+        {"role": "user", "content": "follow-up"},
+        {"role": "assistant", "tool_calls": [{
+            "id": "call-1", "type": "function",
+            "function": {"name": "python", "arguments": '{"code":"pass"}'},
+        }]},
+        {"role": "tool", "tool_call_id": "call-1", "content": "result"},
+        {"role": "user", "content": "next turn"},
+    ]
+
+    contract = driver._pc_message_contract(messages)
+
+    assert contract["message_roles"] == [message["role"] for message in messages]
+
+
+def test_nested_message_contract_scopes_raw_tool_ids_to_each_completed_sequence() -> None:
+    driver = load_pc_driver_module()
+    tool_call = {
+        "id": "provider-local-id", "type": "function",
+        "function": {"name": "python", "arguments": '{"code":"pass"}'},
+    }
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "tool_calls": [copy.deepcopy(tool_call)]},
+        {"role": "tool", "tool_call_id": "provider-local-id", "content": "first"},
+        {"role": "assistant", "tool_calls": [copy.deepcopy(tool_call)]},
+        {"role": "tool", "tool_call_id": "provider-local-id", "content": "second"},
+    ]
+
+    contract = driver._pc_message_contract(messages)
+
+    assert [contract["nested_schema"][index]["tool_call_id"] for index in (3, 5)] == [
+        "call_0", "call_1",
+    ]
+
+
+def test_driver_and_final_validator_share_canonical_v1_conversation_evidence() -> None:
+    driver = load_pc_driver_module()
+    result_contract = load_result_contract_module()
+    png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    evidence = driver._pc_message_contract([
+        {"role": "system", "content": "system secret"},
+        {"role": "user", "content": [
+            {"type": "text", "text": "user secret"},
+            {"type": "image_url", "image_url": {"url": png}},
+        ]},
+        {"role": "assistant", "tool_calls": [{
+            "id": "provider-secret", "type": "function",
+            "function": {"name": "python", "arguments": '{"code":"secret"}'},
+        }]},
+        {"role": "tool", "tool_call_id": "provider-secret", "content": "tool secret"},
+    ])
+    payload = {
+        "message_nested_schema": evidence["nested_schema"],
+        "message_nested_schema_sha256": evidence["nested_schema_sha256"],
+        "message_roles": evidence["message_roles"],
+        "message_content_kinds": evidence["content_kinds"],
+    }
+
+    violations = result_contract._message_schema_evidence_violations(
+        payload, "request", expected_image_count=1)
+
+    assert violations == []
 
 
 @pytest.mark.parametrize("mutation", ["mutate", "delete", "replace_same_bytes"])

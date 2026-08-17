@@ -330,6 +330,10 @@ def _write(path: Path, result: dict) -> None:
         {"expected_model_present": False}), "serving.observed.expected_model_present"),
     (lambda result: result["identity"]["request_sample"]["payload"].update(
         {"temperature": 1.0}), "request_sample.payload.temperature"),
+    (lambda result: result["identity"]["request_sample"]["payload"].update(
+        {"stream": 1}), "request_sample.payload.stream"),
+    (lambda result: result["identity"]["request_sample"]["payload"].update(
+        {"seed": 38101.0}), "request_sample.payload.seed"),
     (lambda result: result["identity"]["serving"]["configured"].update(
         {"model": "wrong"}), "serving.configured.model"),
     (lambda result: result["identity"]["environment"].update(
@@ -339,6 +343,8 @@ def _write(path: Path, result: dict) -> None:
     (lambda result: result["identity"]["code"]["post_run"].update({"driver": "0" * 64}),
      "identity.code"),
     (lambda result: result["identity"]["config"].update({"request_timeout_s": 30.0}),
+     "identity.config"),
+    (lambda result: result["identity"]["config"].update({"seed": 38101.0}),
      "identity.config"),
     (lambda result: result["identity"]["runtime"]["post_run"].update(
         {"wave_solver_root": "/tmp/shared"}), "runtime.post_run.wave_solver_root"),
@@ -692,6 +698,10 @@ def test_block_contract_rejects_cross_arm_hard_linked_session_evidence(
 @pytest.mark.parametrize("mutation", [
     "stream", "tool_choice", "roles", "tool_description", "image_count",
     "unknown_payload_key", "message_content_kinds", "message_nested_schema",
+    "stream_int_one", "thinking_int_one", "seed_float", "top_k_float",
+    "request_timeout_int", "request_schema_float", "message_schema_float",
+    "image_schema_float", "sequence_bool", "image_first_rehashed",
+    "user_before_tool_rehashed", "tool_results_out_of_order_rehashed",
 ])
 def test_result_contract_revalidates_every_recorded_request_exactly(
     tmp_path: Path, mutation: str,
@@ -706,6 +716,24 @@ def test_result_contract_revalidates_every_recorded_request_exactly(
     payload = record["request"]["payload"]
     if mutation == "stream":
         payload["stream"] = False
+    elif mutation == "stream_int_one":
+        payload["stream"] = 1
+    elif mutation == "thinking_int_one":
+        payload["thinking"] = 1
+    elif mutation == "seed_float":
+        payload["seed"] = 38101.0
+    elif mutation == "top_k_float":
+        payload["top_k"] = 20.0
+    elif mutation == "request_timeout_int":
+        record["request"]["request_timeout_s"] = 900
+    elif mutation == "request_schema_float":
+        record["request"]["request_schema_version"] = 1.0
+    elif mutation == "message_schema_float":
+        payload["message_schema_version"] = 1.0
+    elif mutation == "image_schema_float":
+        record["request"]["image_schema_version"] = 1.0
+    elif mutation == "sequence_bool":
+        record["sequence"] = False
     elif mutation == "tool_choice":
         payload["tool_choice"] = "none"
     elif mutation == "roles":
@@ -718,6 +746,51 @@ def test_result_contract_revalidates_every_recorded_request_exactly(
         payload["message_content_kinds"] = ["text", "text"]
     elif mutation == "message_nested_schema":
         payload["message_nested_schema"][1]["content"] = {"kind": "text"}
+    elif mutation == "image_first_rehashed":
+        parts = payload["message_nested_schema"][1]["content"]["parts"]
+        parts.reverse()
+        payload["message_content_kinds"][1] = "image_url+text"
+        payload["message_nested_schema_sha256"] = hashlib.sha256(json.dumps(
+            payload["message_nested_schema"], sort_keys=True, separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("ascii")).hexdigest()
+    elif mutation in {"user_before_tool_rehashed", "tool_results_out_of_order_rehashed"}:
+        call_count = 2 if mutation == "tool_results_out_of_order_rehashed" else 1
+        calls = [{
+            "keys": ["function", "id", "type"], "id": f"call_{index}",
+            "type": "function", "function": {
+                "keys": ["arguments", "name"], "name": "python", "arguments": "text",
+            },
+        } for index in range(call_count)]
+        assistant = {
+            "role": "assistant", "keys": ["content", "role", "tool_calls"],
+            "content": {"kind": "none"}, "reasoning": {"kind": "absent"},
+            "tool_calls": {"kind": "list", "count": len(calls), "items": calls},
+        }
+
+        def tool(call_ref: str) -> dict[str, object]:
+            return {
+                "role": "tool", "keys": ["content", "role", "tool_call_id"],
+                "tool_call_id": call_ref, "function_name": "python",
+                "content": {"kind": "text"},
+            }
+
+        if mutation == "user_before_tool_rehashed":
+            added = [assistant, {
+                "role": "user", "keys": ["content", "role"],
+                "content": {"kind": "text"},
+            }, tool("call_0")]
+            added_kinds = ["none", "text", "text"]
+        else:
+            added = [assistant, tool("call_1"), tool("call_0")]
+            added_kinds = ["none", "text", "text"]
+        payload["message_nested_schema"].extend(added)
+        payload["message_roles"].extend(item["role"] for item in added)
+        payload["message_content_kinds"].extend(added_kinds)
+        payload["message_nested_schema_sha256"] = hashlib.sha256(json.dumps(
+            payload["message_nested_schema"], sort_keys=True, separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("ascii")).hexdigest()
     else:
         payload["unexpected_control"] = True
     raw = (json.dumps(

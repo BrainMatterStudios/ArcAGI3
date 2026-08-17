@@ -42,6 +42,21 @@ REMAINING_GLOBAL_GATES = (
 REGISTERED_PROMOTION_PURPOSE = "quality"
 
 
+def _exact_contract_value(observed: Any, expected: Any) -> bool:
+    """Compare JSON contract values without bool/int/float cross-equality."""
+    if type(observed) is not type(expected):
+        return False
+    if type(expected) is dict:
+        return (set(observed) == set(expected)
+                and all(_exact_contract_value(observed[key], value)
+                        for key, value in expected.items()))
+    if type(expected) is list:
+        return (len(observed) == len(expected)
+                and all(_exact_contract_value(item, expected_item)
+                        for item, expected_item in zip(observed, expected)))
+    return observed == expected
+
+
 def _promotion_purpose_violations(block: "BlockExpectation") -> list[str]:
     if block.promotion_mode and block.purpose != REGISTERED_PROMOTION_PURPOSE:
         return ["promotion mode requires the registered quality purpose"]
@@ -51,7 +66,7 @@ def _promotion_purpose_violations(block: "BlockExpectation") -> list[str]:
 def _message_schema_evidence_violations(
     payload: Mapping[str, Any], prefix: str, *, expected_image_count: int | None = None,
 ) -> list[str]:
-    """Validate content-free nested request evidence independently of the driver."""
+    """Validate the canonical content-free v1 conversation state machine."""
     violations: list[str] = []
     schema = payload.get("message_nested_schema")
     digest = payload.get("message_nested_schema_sha256")
@@ -70,7 +85,9 @@ def _message_schema_evidence_violations(
     derived_roles: list[str] = []
     derived_kinds: list[str] = []
     derived_image_count = 0
-    pending_tools = 0
+    pending_tools: list[str] = []
+    next_tool_ref = 0
+    state = "expect_system"
     for index, item in enumerate(schema):
         item_prefix = f"{prefix}.message_nested_schema[{index}]"
         if not isinstance(item, Mapping):
@@ -78,12 +95,23 @@ def _message_schema_evidence_violations(
             continue
         role = item.get("role")
         derived_roles.append(role if isinstance(role, str) else "invalid")
+        legal_roles = {
+            "expect_system": {"system"},
+            "expect_initial_user": {"user"},
+            "await_assistant": {"assistant"},
+            "completed_assistant": {"user"},
+            "pending_tools": {"tool"},
+            "completed_tools": {"assistant", "user"},
+        }.get(state, set())
+        if role not in legal_roles:
+            violations.append(f"{item_prefix} role transition is invalid")
         if role == "system":
             if (index != 0 or set(item) != {"role", "keys", "content"}
                     or item.get("keys") != ["content", "role"]
                     or item.get("content") != {"kind": "text"}):
                 violations.append(f"{item_prefix} system schema is invalid")
             derived_kinds.append("text")
+            state = "expect_initial_user"
         elif role == "user":
             content = item.get("content")
             if (set(item) != {"role", "keys", "content"}
@@ -94,6 +122,7 @@ def _message_schema_evidence_violations(
                 continue
             if content == {"kind": "text"}:
                 derived_kinds.append("text")
+                state = "await_assistant"
                 continue
             parts = content.get("parts")
             if set(content) != {"kind", "parts"} or content.get("kind") != "parts" or (
@@ -115,7 +144,10 @@ def _message_schema_evidence_violations(
                 else:
                     violations.append(f"{item_prefix} content part schema is invalid")
                     part_kinds.append("invalid")
+            if part_kinds != ["text", "image_url"]:
+                violations.append(f"{item_prefix} content part order is not canonical v1")
             derived_kinds.append("+".join(part_kinds))
+            state = "await_assistant"
         elif role == "assistant":
             if set(item) != {"role", "keys", "content", "reasoning", "tool_calls"}:
                 violations.append(f"{item_prefix} assistant schema is not exact")
@@ -150,29 +182,36 @@ def _message_schema_evidence_violations(
                         or "tool_calls" not in (keys or [])):
                     violations.append(f"{item_prefix} assistant tool_calls is invalid")
                 else:
-                    expected_call = {
-                        "keys": ["function", "id", "type"], "id": "nonempty_text",
-                        "type": "function", "function": {
-                            "keys": ["arguments", "name"], "name": "python",
-                            "arguments": "text",
-                        },
-                    }
-                    if any(call != expected_call for call in items):
-                        violations.append(f"{item_prefix} nested tool call schema is invalid")
-                    pending_tools += count
+                    for call in items:
+                        call_ref = f"call_{next_tool_ref}"
+                        next_tool_ref += 1
+                        expected_call = {
+                            "keys": ["function", "id", "type"], "id": call_ref,
+                            "type": "function", "function": {
+                                "keys": ["arguments", "name"], "name": "python",
+                                "arguments": "text",
+                            },
+                        }
+                        if call != expected_call:
+                            violations.append(
+                                f"{item_prefix} nested tool call schema is invalid")
+                        pending_tools.append(call_ref)
             else:
                 violations.append(f"{item_prefix} assistant tool_calls is invalid")
             derived_kinds.append(content_kind if isinstance(content_kind, str) else "invalid")
+            state = "pending_tools" if pending_tools else "completed_assistant"
         elif role == "tool":
+            expected_ref = pending_tools[0] if pending_tools else None
             if item != {
                 "role": "tool", "keys": ["content", "role", "tool_call_id"],
-                "tool_call_id": "matching_nonempty_text", "function_name": "python",
+                "tool_call_id": expected_ref, "function_name": "python",
                 "content": {"kind": "text"},
-            } or pending_tools <= 0:
+            } or not pending_tools:
                 violations.append(f"{item_prefix} tool schema is invalid")
             else:
-                pending_tools -= 1
+                pending_tools.pop(0)
             derived_kinds.append("text")
+            state = "pending_tools" if pending_tools else "completed_tools"
         else:
             violations.append(f"{item_prefix} role is invalid")
             derived_kinds.append("invalid")
@@ -605,12 +644,13 @@ def _validate_effective_identity(
             "image_schema_version", "images", "tokens"
         }:
             violations.append(f"{prefix}.request_sample schema is not exact")
-        if request.get("request_schema_version") != arm.config.get("request_schema_version"):
+        if not _exact_contract_value(
+                request.get("request_schema_version"), arm.config.get("request_schema_version")):
             violations.append(f"{prefix}.request_sample.request_schema_version does not match")
         expected_request_endpoint = dict(arm.endpoint_fingerprint)
         expected_request_endpoint["path"] = (
             expected_request_endpoint["path"].rstrip("/") + "/chat/completions")
-        if request.get("endpoint") != expected_request_endpoint:
+        if not _exact_contract_value(request.get("endpoint"), expected_request_endpoint):
             violations.append(f"{prefix}.request_sample.endpoint does not match manifest")
         if request.get("authorization_present") is not True:
             violations.append(f"{prefix}.request_sample.authorization_present is not literal True")
@@ -634,7 +674,9 @@ def _validate_effective_identity(
                 "system_prompt_sha256": "system_prompt_sha256",
             }
             for request_key, config_key in request_to_config.items():
-                if config_key in config and payload.get(request_key) != config[config_key]:
+                if (config_key in config
+                        and not _exact_contract_value(
+                            payload.get(request_key), config[config_key])):
                     violations.append(
                         f"{prefix}.request_sample.payload.{request_key} does not match manifest")
             roles = payload.get("message_roles")
@@ -642,12 +684,14 @@ def _validate_effective_identity(
                     or roles[1] != "user" or roles.count("system") != 1
                     or any(role not in {"system", "user", "assistant", "tool"} for role in roles)):
                 violations.append(f"{prefix}.request_sample.payload.message_roles is invalid")
-            if payload.get("raw_keys") != arm.config.get("request_payload_keys"):
+            if not _exact_contract_value(
+                    payload.get("raw_keys"), arm.config.get("request_payload_keys")):
                 violations.append(f"{prefix}.request_sample.payload.raw_keys does not match manifest")
             names = payload.get("tool_names")
             if not isinstance(names, list) or any(name != "python" for name in names):
                 violations.append(f"{prefix}.request_sample.payload.tool_names is invalid")
-            if payload.get("tool_schema_sha256") != arm.config.get("tool_schema_sha256"):
+            if not _exact_contract_value(
+                    payload.get("tool_schema_sha256"), arm.config.get("tool_schema_sha256")):
                 violations.append(
                     f"{prefix}.request_sample.payload.tool_schema_sha256 does not match manifest")
             sample_images = request.get("images")
@@ -657,11 +701,13 @@ def _validate_effective_identity(
                                       if isinstance(sample_images, list) else None)))
             if "stop" in (payload.get("raw_keys") or []) or arm.config.get("stop_tokens") != []:
                 violations.append(f"{prefix}.request_sample.payload.stop contract is invalid")
-        if request.get("image_schema_version") != arm.config.get("image_schema_version"):
+        if not _exact_contract_value(
+                request.get("image_schema_version"), arm.config.get("image_schema_version")):
             violations.append(f"{prefix}.request_sample.image_schema_version does not match")
         images = request.get("images")
         if (not isinstance(images, list)
-                or len(images) != arm.config.get("image_count")):
+                or not _exact_contract_value(
+                    len(images), arm.config.get("image_count"))):
             violations.append(f"{prefix}.request_sample.images has no encoded image evidence")
         else:
             for index, image in enumerate(images):
@@ -751,7 +797,7 @@ def _validate_effective_identity(
             ) + "\n").encode("ascii")
             if canonical_line != raw_line:
                 violations.append(f"{prefix}.requests[{index}] is not canonical JSONL")
-            if record.get("sequence") != index:
+            if not _exact_contract_value(record.get("sequence"), index):
                 violations.append(f"{prefix}.requests[{index}].sequence is invalid")
             request_record = record.get("request")
             if not isinstance(request_record, Mapping):
@@ -764,11 +810,13 @@ def _validate_effective_identity(
             }
             if set(request_record) != expected_record_keys:
                 violations.append(f"{prefix}.requests[{index}].request schema is not exact")
-            if request_record.get("request_schema_version") != arm.config.get("request_schema_version"):
+            if not _exact_contract_value(
+                    request_record.get("request_schema_version"),
+                    arm.config.get("request_schema_version")):
                 violations.append(f"{prefix}.requests[{index}].request_schema_version does not match")
             expected_endpoint = dict(arm.endpoint_fingerprint)
             expected_endpoint["path"] = expected_endpoint["path"].rstrip("/") + "/chat/completions"
-            if request_record.get("endpoint") != expected_endpoint:
+            if not _exact_contract_value(request_record.get("endpoint"), expected_endpoint):
                 violations.append(f"{prefix}.requests[{index}].endpoint does not match manifest")
             if request_record.get("authorization_present") is not True:
                 violations.append(f"{prefix}.requests[{index}].authorization is missing")
@@ -780,9 +828,13 @@ def _validate_effective_identity(
                 violations.append(f"{prefix}.requests[{index}].content_type_json is invalid")
             if request_record.get("authorization_bearer") is not True:
                 violations.append(f"{prefix}.requests[{index}].authorization_bearer is invalid")
-            if request_record.get("request_timeout_s") != arm.config.get("request_timeout_s"):
+            if not _exact_contract_value(
+                    request_record.get("request_timeout_s"),
+                    arm.config.get("request_timeout_s")):
                 violations.append(f"{prefix}.requests[{index}].request_timeout_s does not match")
-            if request_record.get("image_schema_version") != arm.config.get("image_schema_version"):
+            if not _exact_contract_value(
+                    request_record.get("image_schema_version"),
+                    arm.config.get("image_schema_version")):
                 violations.append(f"{prefix}.requests[{index}].image_schema_version does not match")
             payload = request_record.get("payload")
             if not isinstance(payload, Mapping):
@@ -804,12 +856,14 @@ def _validate_effective_identity(
                 "message_schema_version": "message_schema_version",
                 "system_prompt_sha256": "system_prompt_sha256",
             }.items():
-                if payload.get(request_key) != arm.config.get(config_key):
+                if not _exact_contract_value(
+                        payload.get(request_key), arm.config.get(config_key)):
                     violations.append(
                         f"{prefix}.requests[{index}].payload.{request_key} does not match")
             if payload.get("tool_names") != ["python"]:
                 violations.append(f"{prefix}.requests[{index}].payload.tool_names is invalid")
-            if payload.get("tool_schema_sha256") != arm.config.get("tool_schema_sha256"):
+            if not _exact_contract_value(
+                    payload.get("tool_schema_sha256"), arm.config.get("tool_schema_sha256")):
                 violations.append(
                     f"{prefix}.requests[{index}].payload.tool_schema_sha256 does not match")
             record_images = request_record.get("images")
@@ -817,7 +871,8 @@ def _validate_effective_identity(
                 payload, f"{prefix}.requests[{index}].payload",
                 expected_image_count=(len(record_images)
                                       if isinstance(record_images, list) else None)))
-            if payload.get("raw_keys") != arm.config.get("request_payload_keys"):
+            if not _exact_contract_value(
+                    payload.get("raw_keys"), arm.config.get("request_payload_keys")):
                 violations.append(f"{prefix}.requests[{index}].payload.raw_keys does not match")
             if "stop" in (payload.get("raw_keys") or []) or arm.config.get("stop_tokens") != []:
                 violations.append(f"{prefix}.requests[{index}].payload.stop contract is invalid")
@@ -829,7 +884,8 @@ def _validate_effective_identity(
                 violations.append(f"{prefix}.requests[{index}].payload.message_roles is invalid")
             images = request_record.get("images")
             if (not isinstance(images, list)
-                    or len(images) != arm.config.get("image_count")):
+                    or not _exact_contract_value(
+                        len(images), arm.config.get("image_count"))):
                 violations.append(f"{prefix}.requests[{index}].images has no evidence")
             elif any(
                 not isinstance(image, Mapping) or set(image) != {"width", "height", "png_bytes"}
@@ -960,16 +1016,16 @@ def validate_arm_result(
         "geometry": dict(arm.geometry),
     }
     for field, expected in required.items():
-        if result.get(field) != expected:
+        if not _exact_contract_value(result.get(field), expected):
             violations.append(f"{prefix} {field} {result.get(field)!r} != {expected!r}")
     identity = result.get("identity")
     if not isinstance(identity, Mapping):
         violations.append(f"{prefix} identity is missing")
     else:
-        if identity.get("model") != arm.model:
+        if not _exact_contract_value(identity.get("model"), arm.model):
             violations.append(f"{prefix} identity.model does not match manifest")
         expected_config = {key: value for key, value in arm.config.items() if key != "policy"}
-        if identity.get("config") != expected_config:
+        if not _exact_contract_value(identity.get("config"), expected_config):
             violations.append(f"{prefix} identity.config does not match manifest")
         violations.extend(_validate_effective_identity(arm, identity))
     if result.get("hashes") != dict(arm.mandatory_hashes):

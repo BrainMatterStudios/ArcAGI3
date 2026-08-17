@@ -403,6 +403,33 @@ def _pc_tool_schema_sha256(tools):
     ).encode("utf-8")).hexdigest()
 
 
+def _pc_exact_contract_value(observed, expected):
+    """Compare contract values without Python's bool/int/float coercion."""
+    if type(observed) is not type(expected):
+        return False
+    if type(expected) is dict:
+        return (set(observed) == set(expected)
+                and all(_pc_exact_contract_value(observed[key], value)
+                        for key, value in expected.items()))
+    if type(expected) is list:
+        return (len(observed) == len(expected)
+                and all(_pc_exact_contract_value(item, expected_item)
+                        for item, expected_item in zip(observed, expected)))
+    return observed == expected
+
+
+def _pc_builtin_json_tree(value):
+    """Reject scalar/container subclasses before serialization erases their type."""
+    if value is None or type(value) in {str, int, float, bool}:
+        return True
+    if type(value) is list:
+        return all(_pc_builtin_json_tree(item) for item in value)
+    if type(value) is dict:
+        return all(type(key) is str and _pc_builtin_json_tree(item)
+                   for key, item in value.items())
+    return False
+
+
 def _pc_expected_tool_schema_sha256(tool_agent_module=None):
     description = getattr(tool_agent_module, "_PYTHON_TOOL_DESCRIPTION", None)
     if description is None:
@@ -445,7 +472,9 @@ def _pc_message_contract(messages):
     nested_schema = []
     system_prompt = None
     image_count = 0
-    pending_tool_calls = {}
+    pending_tool_calls = []
+    next_tool_ref = 0
+    state = "expect_system"
     missing = object()
     for index, message in enumerate(messages):
         if not isinstance(message, dict):
@@ -454,6 +483,16 @@ def _pc_message_contract(messages):
         allowed_keys = {"system", "user", "assistant", "tool"}
         if role not in allowed_keys:
             raise RuntimeError("[pc] immutable request contract drifted: message_schema")
+        legal_roles = {
+            "expect_system": {"system"},
+            "expect_initial_user": {"user"},
+            "await_assistant": {"assistant"},
+            "completed_assistant": {"user"},
+            "pending_tools": {"tool"},
+            "completed_tools": {"assistant", "user"},
+        }[state]
+        if role not in legal_roles:
+            raise RuntimeError("[pc] immutable request contract drifted: message_transition")
         keys = sorted(message)
         if role == "system":
             if index != 0 or set(message) != {"role", "content"}:
@@ -465,6 +504,7 @@ def _pc_message_contract(messages):
             nested_schema.append({
                 "role": "system", "keys": keys, "content": {"kind": "text"},
             })
+            state = "expect_initial_user"
         elif role == "user":
             if set(message) != {"role", "content"}:
                 raise RuntimeError("[pc] immutable request contract drifted: user_message")
@@ -505,6 +545,9 @@ def _pc_message_contract(messages):
                             "image_url": {"keys": sorted(image_url), "url": "png_data_url"},
                         })
                     part_kinds.append(part["type"])
+                if part_kinds != ["text", "image_url"]:
+                    raise RuntimeError(
+                        "[pc] immutable request contract drifted: message_content_order")
                 content_kinds.append("+".join(part_kinds))
                 nested_schema.append({
                     "role": "user", "keys": keys,
@@ -512,6 +555,7 @@ def _pc_message_contract(messages):
                 })
             else:
                 raise RuntimeError("[pc] immutable request contract drifted: user_content")
+            state = "await_assistant"
         elif role == "assistant":
             if (not set(message).issubset({"role", "content", "reasoning", "tool_calls"})
                     or len(message) < 2):
@@ -538,6 +582,7 @@ def _pc_message_contract(messages):
                 if not isinstance(raw_tool_calls, list) or not raw_tool_calls:
                     raise RuntimeError("[pc] immutable request contract drifted: tool_calls")
                 items = []
+                current_tool_call_ids = set()
                 for tool_call in raw_tool_calls:
                     if (not isinstance(tool_call, dict)
                             or set(tool_call) != {"id", "type", "function"}
@@ -552,12 +597,15 @@ def _pc_message_contract(messages):
                             or not isinstance(function.get("arguments"), str)):
                         raise RuntimeError(
                             "[pc] immutable request contract drifted: tool_call_function")
-                    if tool_call["id"] in pending_tool_calls:
+                    if tool_call["id"] in current_tool_call_ids:
                         raise RuntimeError(
                             "[pc] immutable request contract drifted: duplicate_tool_call_id")
-                    pending_tool_calls[tool_call["id"]] = function["name"]
+                    current_tool_call_ids.add(tool_call["id"])
+                    call_ref = f"call_{next_tool_ref}"
+                    next_tool_ref += 1
+                    pending_tool_calls.append((tool_call["id"], call_ref))
                     items.append({
-                        "keys": sorted(tool_call), "id": "nonempty_text",
+                        "keys": sorted(tool_call), "id": call_ref,
                         "type": "function", "function": {
                             "keys": sorted(function), "name": "python", "arguments": "text",
                         },
@@ -573,21 +621,24 @@ def _pc_message_contract(messages):
                 "reasoning": {"kind": reasoning_kind},
                 "tool_calls": tool_call_schema,
             })
+            state = ("pending_tools" if pending_tool_calls else "completed_assistant")
         else:
             if (set(message) != {"role", "tool_call_id", "content"}
                     or not isinstance(message.get("tool_call_id"), str)
                     or not message["tool_call_id"]
                     or not isinstance(message.get("content"), str)):
                 raise RuntimeError("[pc] immutable request contract drifted: tool_message")
-            function_name = pending_tool_calls.pop(message["tool_call_id"], None)
-            if function_name != "python":
+            if (not pending_tool_calls
+                    or message["tool_call_id"] != pending_tool_calls[0][0]):
                 raise RuntimeError("[pc] immutable request contract drifted: tool_call_id")
+            _, call_ref = pending_tool_calls.pop(0)
             content_kinds.append("text")
             nested_schema.append({
                 "role": "tool", "keys": keys,
-                "tool_call_id": "matching_nonempty_text",
+                "tool_call_id": call_ref,
                 "function_name": "python", "content": {"kind": "text"},
             })
+            state = "pending_tools" if pending_tool_calls else "completed_tools"
         roles.append(role)
     if roles[1] != "user" or roles.count("system") != 1:
         raise RuntimeError("[pc] immutable request contract drifted: message_roles")
@@ -610,6 +661,8 @@ def _pc_message_contract(messages):
 def _pc_sanitize_request_sample(url, headers, payload, usage, strict=False):
     """Retain request controls and accounting while dropping all secret/content data."""
     endpoint = _pc_sanitized_endpoint(url, "/v1/chat/completions")
+    if strict and not _pc_builtin_json_tree(payload):
+        raise RuntimeError("[pc] immutable request contract drifted: payload_scalar_types")
     try:
         message_contract = _pc_message_contract(payload.get("messages"))
     except RuntimeError:
@@ -652,7 +705,7 @@ def _pc_sanitize_request_sample(url, headers, payload, usage, strict=False):
         "top_k": payload.get("top_k"),
         "seed": payload.get("seed"),
         "max_tokens": payload.get("max_tokens"),
-        "thinking": bool(chat_template.get("enable_thinking")),
+        "thinking": chat_template.get("enable_thinking"),
         "tool_choice": (payload.get("tool_choice")
                         if payload.get("tool_choice") in {None, "auto", "none", "required"}
                         else "invalid"),
@@ -691,6 +744,12 @@ def _pc_sanitize_request_sample(url, headers, payload, usage, strict=False):
 
 
 def _pc_request_contract_record(url, headers, payload, timeout, strict=True):
+    if strict and type(url) is not str:
+        raise RuntimeError("[pc] immutable request contract drifted: endpoint_scalar_type")
+    if (strict and (type(headers) is not dict
+                    or any(type(name) is not str or type(value) is not str
+                           for name, value in headers.items()))):
+        raise RuntimeError("[pc] immutable request contract drifted: header_scalar_types")
     sample = _pc_sanitize_request_sample(url, headers, payload, {}, strict=strict)
     return {
         "request_schema_version": sample["request_schema_version"],
@@ -714,25 +773,31 @@ def _pc_request_contract_record(url, headers, payload, timeout, strict=True):
 
 def _pc_validate_request_contract(observed, expected):
     mismatches = []
-    if observed.get("request_schema_version") != expected.get("request_schema_version"):
+    if not _pc_exact_contract_value(
+            observed.get("request_schema_version"), expected.get("request_schema_version")):
         mismatches.append("request_schema_version")
-    if observed.get("endpoint") != expected.get("endpoint"):
+    if not _pc_exact_contract_value(observed.get("endpoint"), expected.get("endpoint")):
         mismatches.append("endpoint")
     if observed.get("authorization_present") is not True:
         mismatches.append("authorization")
-    if observed.get("header_names") != ["Content-Type"]:
+    if not _pc_exact_contract_value(observed.get("header_names"), ["Content-Type"]):
         mismatches.append("headers")
-    if observed.get("transport_header_names") != ["authorization", "content-type"]:
+    if not _pc_exact_contract_value(
+            observed.get("transport_header_names"), ["authorization", "content-type"]):
         mismatches.append("transport_headers")
     if observed.get("content_type_json") is not True:
         mismatches.append("content_type")
     if observed.get("authorization_bearer") is not True:
         mismatches.append("authorization_scheme")
-    if observed.get("request_timeout_s") != expected.get("request_timeout_s"):
+    if not _pc_exact_contract_value(
+            observed.get("request_timeout_s"), expected.get("request_timeout_s")):
         mismatches.append("request_timeout_s")
-    if observed.get("image_schema_version") != expected.get("image_schema_version"):
+    if not _pc_exact_contract_value(
+            observed.get("image_schema_version"), expected.get("image_schema_version")):
         mismatches.append("image_schema_version")
-    if len(observed.get("images") or []) != expected.get("image_count"):
+    images = observed.get("images")
+    if (type(images) is not list
+            or not _pc_exact_contract_value(len(images), expected.get("image_count"))):
         mismatches.append("image_count")
     payload = observed.get("payload") or {}
     for name in (
@@ -740,9 +805,10 @@ def _pc_validate_request_contract(observed, expected):
         "stream", "tool_choice", "tool_names", "tool_schema_sha256",
         "system_prompt_sha256", "message_schema_version",
     ):
-        if name in expected and payload.get(name) != expected.get(name):
+        if (name in expected
+                and not _pc_exact_contract_value(payload.get(name), expected.get(name))):
             mismatches.append(name)
-    if payload.get("raw_keys") != expected.get("payload_keys"):
+    if not _pc_exact_contract_value(payload.get("raw_keys"), expected.get("payload_keys")):
         mismatches.append("payload_keys")
     if expected.get("stop_tokens") == [] and "stop" in payload.get("raw_keys", []):
         mismatches.append("stop")
