@@ -308,3 +308,20 @@ def test_modal_function_is_single_use_loopback_only_and_deadline_aware() -> None
     assert "min(120.0" not in source
     assert "TRANSPORT_GATE_FUNCTION_TIMEOUT_S = 1500" in source
     assert "TRANSPORT_GATE_INTERNAL_DEADLINE_S = 1420" in source
+
+
+def test_modal_image_packages_gate_modules_and_cpu_import_probe() -> None:
+    source = (Path(__file__).parent / "modal_vllm_serve_qwen38.py").read_text(encoding="utf-8")
+    assert '.add_local_python_source("offkaggle")' in source
+    assert source.index(".env(_CONTAINER_ENV)") < source.index(
+        '.add_local_python_source("offkaggle")')
+    assert "def package_import_probe()" in source
+    assert "def packaging_probe()" in source
+    assert "package_import_probe.remote()" in source
+    probe_start = source.index("def package_import_probe()")
+    probe_end = source.index("    @app.function(image=image, volumes=", probe_start)
+    probe_source = source[probe_start:probe_end]
+    assert "gpu=" not in probe_source and "volumes=" not in probe_source
+    assert "from offkaggle.qwen38_replay_receipt import canonical_bytes" in probe_source
+    assert "from offkaggle.qwen38_replay_trace import extract_exact_vllm_token_ids" in probe_source
+    assert "from offkaggle.qwen38_transport_gate import run_transport_gate" in probe_source

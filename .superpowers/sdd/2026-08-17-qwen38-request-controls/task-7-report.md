@@ -194,3 +194,45 @@ Both failures are pre-existing concurrent Task 6 work in
 `test_qwen38_replay_trace.py`: public-synthetic authority validation and the
 public-synthetic data-image schema acceptance fixture.  This round did not
 edit the replay-trace production or test files.
+
+## Modal source-packaging remediation
+
+The first approved live Task 7 attempt stopped before model loading because
+Modal mounted only `modal_vllm_serve_qwen38.py`; neither the top-level replay
+receipt module nor the `offkaggle` package was present remotely.  No model,
+GPU request, volume operation, deployment, or secret read occurred in that
+failed attempt.
+
+The serving image now ends with
+`add_local_python_source("offkaggle")`, which mounts only Python package
+sources and excludes result/artifact files.  The source mount must be the
+final image step under Modal; a regression test pins that ordering.  A separate
+minimal image/function, `package_import_probe`, has no GPU, volumes, secrets,
+or application network action.  It imports the exact Task 7 dependencies
+`qwen38_replay_receipt`, `qwen38_replay_trace`, and
+`qwen38_transport_gate`.  The `packaging_probe` local entrypoint calls that
+CPU function so the remote import is observable rather than inferred from
+image construction.
+
+TDD and CPU-only packaging proof:
+
+```text
+Initial local RED: 1 failed
+  - no add_local_python_source("offkaggle") directive or import probe
+
+Ordering RED: 1 failed
+  - Modal requires add_local_* to be the final image step
+
+python3 -m pytest -q offkaggle/test_qwen38_transport_gate.py \
+  offkaggle/test_qwen38_server_identity.py
+..............................................................           [100%]
+62 passed in 3.36s
+
+modal run offkaggle/modal_vllm_serve_qwen38.py::packaging_probe
+{"imports": ["qwen38_replay_receipt", "qwen38_replay_trace", "qwen38_transport_gate"], "package": "offkaggle"}
+```
+
+The first CPU probe build surfaced the source-mount ordering error before any
+container execution; it was corrected and the second CPU-only probe returned
+the import receipt above.  No second GPU attempt was made.  Gate 5 remains
+open pending separate authorization for the corrected one-shot transport run.

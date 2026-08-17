@@ -818,7 +818,42 @@ if modal is not None:
             "huggingface_hub[hf_transfer]",
         )
         .env(_CONTAINER_ENV)
+        .add_local_python_source("offkaggle")
     )
+
+    # Keep the packaging proof deliberately small: it has no volume, secret,
+    # network action, or GPU request.  It imports exactly the local modules
+    # transport_gate needs after Modal has mounted the package source.
+    package_import_probe_image = (
+        modal.Image.debian_slim(python_version="3.12")
+        .uv_pip_install("cryptography==48.0.1")
+        .add_local_python_source("offkaggle")
+    )
+
+    @app.function(image=package_import_probe_image, timeout=120)
+    def package_import_probe() -> dict[str, object]:
+        """CPU-only proof that Task 7's packaged local modules import remotely."""
+        from offkaggle.qwen38_replay_receipt import canonical_bytes
+        from offkaggle.qwen38_replay_trace import extract_exact_vllm_token_ids
+        from offkaggle.qwen38_transport_gate import run_transport_gate
+
+        if canonical_bytes({"probe": True}) != b'{"probe":true}':
+            raise RuntimeError("packaged receipt module did not behave as expected")
+        if not callable(extract_exact_vllm_token_ids) or not callable(run_transport_gate):
+            raise RuntimeError("packaged transport modules did not import correctly")
+        return {
+            "package": "offkaggle",
+            "imports": [
+                "qwen38_replay_receipt",
+                "qwen38_replay_trace",
+                "qwen38_transport_gate",
+            ],
+        }
+
+    @app.local_entrypoint()
+    def packaging_probe() -> None:
+        """Invoke the CPU import probe and print its safe, fixed receipt."""
+        print(json.dumps(package_import_probe.remote(), sort_keys=True))
 
     @app.function(image=image, volumes={CACHE_DIR: hf_cache_vol},
                   timeout=3600)
