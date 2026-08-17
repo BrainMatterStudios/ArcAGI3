@@ -202,7 +202,7 @@ def _request(arm_id: str = "A", *, prompt_index: int = 0, seed: int = 17) -> dic
 
 def _response() -> dict[str, object]:
     return {
-        "id": "chatcmpl-public-1",
+        "id": "chatcmpl-0123456789abcdef0123456789abcdef",
         "object": "chat.completion",
         "prompt_token_ids": [10, 11, 12],
         "choices": [{
@@ -534,7 +534,7 @@ def test_exact_response_accepts_only_one_nonstreaming_choice_zero() -> None:
     observed = extract_exact_vllm_token_ids(_request(), _response())
 
     assert observed == {
-        "response_id": "chatcmpl-public-1",
+        "response_id": "chatcmpl-0123456789abcdef0123456789abcdef",
         "choice_index": 0,
         "raw_prompt_token_ids": [10, 11, 12],
         "raw_generated_token_ids": [20, 21],
@@ -661,23 +661,24 @@ def test_manifest_and_response_refuse_unsafe_identifiers(bad_id: str) -> None:
 
 
 @pytest.mark.parametrize("corpus_role", ["protected", "default"])
+@pytest.mark.parametrize("identifier_field", ["prompt_id", "game"])
 @pytest.mark.parametrize("credential_id", [
     "sk-abcdefgh123456",
     "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
     "AKIAIOSFODNN7EXAMPLE",
+    "ASIAIOSFODNN7EXAMPLE",
+    "github_pat_11AA0_example_token_value",
+    "passwd-hunter2",
 ])
 def test_every_corpus_role_rejects_credential_bearing_identifiers(
-    corpus_role: str, credential_id: str,
+    corpus_role: str, identifier_field: str, credential_id: str,
 ) -> None:
     corpus = _protected_corpus()
     corpus["corpus_role"] = corpus_role
-    corpus["prompts"][0]["prompt_id"] = credential_id
-    with pytest.raises(ReplayContractError):
-        validate_corpus_document(corpus)
-
-    corpus = _protected_corpus()
-    corpus["corpus_role"] = corpus_role
-    corpus["prompts"][0]["strata"]["game"] = credential_id
+    if identifier_field == "prompt_id":
+        corpus["prompts"][0]["prompt_id"] = credential_id
+    else:
+        corpus["prompts"][0]["strata"]["game"] = credential_id
     with pytest.raises(ReplayContractError):
         validate_corpus_document(corpus)
 
@@ -686,6 +687,9 @@ def test_every_corpus_role_rejects_credential_bearing_identifiers(
     "sk-abcdefgh123456",
     "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
     "AKIAIOSFODNN7EXAMPLE",
+    "ASIAIOSFODNN7EXAMPLE",
+    "github_pat_11AA0_example_token_value",
+    "passwd-hunter2",
 ])
 def test_response_ids_reject_credential_bearing_identifiers(
     credential_id: str,
@@ -887,7 +891,7 @@ def test_atomic_hash_chained_trace_round_trip_contains_only_allowlisted_evidence
         latency_monotonic_seconds=1.25,
     )
     second_response = _response()
-    second_response["id"] = "chatcmpl-public-2"
+    second_response["id"] = "chatcmpl-1123456789abcdef0123456789abcdef"
     second = _append_direct(
         log=log, manifest=manifest, order_index=1, request=_request("B"),
         response=second_response, latency_monotonic_seconds=0.75,
@@ -928,7 +932,7 @@ def test_trace_validation_rejects_tampering_missing_records_and_partial_writes(
         latency_monotonic_seconds=1.0,
     )
     second_response = _response()
-    second_response["id"] = "chatcmpl-public-2"
+    second_response["id"] = "chatcmpl-1123456789abcdef0123456789abcdef"
     _append_direct(
         log=log, manifest=manifest, order_index=1, request=_request("B"), response=second_response,
         latency_monotonic_seconds=1.0,
@@ -1048,7 +1052,7 @@ def test_real_process_capture_all_uses_one_signed_session_for_all_120_rows(
         with response_lock:
             response_count += 1
             response = _response()
-            response["id"] = f"chatcmpl-process-{response_count:03d}"
+            response["id"] = f"chatcmpl-{response_count:032x}"
             response["choices"][0]["finish_reason"] = "tool_calls"
             response["choices"][0]["message"] = {
                 "role": "assistant", "content": None,
@@ -1247,7 +1251,7 @@ def test_direct_append_rejects_correlation_not_derived_from_scheduled_request(
 def test_complete_trace_requires_all_rows_and_external_final_anchor(tmp_path: Path) -> None:
     def unique(count: int):
         response = _response()
-        response["id"] = f"chatcmpl-{count:03d}"
+        response["id"] = f"chatcmpl-{count:032x}"
         return response
 
     manifest, session, _calls = _capture_session(tmp_path, response_factory=unique)
@@ -1285,7 +1289,7 @@ def test_complete_trace_rejects_coordinated_control_rewrite_even_with_new_anchor
 ) -> None:
     def unique(count: int):
         response = _response()
-        response["id"] = f"chatcmpl-{count:03d}"
+        response["id"] = f"chatcmpl-{count:032x}"
         return response
 
     manifest, session, _calls = _capture_session(tmp_path, response_factory=unique)
@@ -1338,7 +1342,7 @@ def test_finalize_semantically_revalidates_all_120_rows_before_emitting_anchor(
 ) -> None:
     def unique(count: int):
         response = _response()
-        response["id"] = f"chatcmpl-{count:03d}"
+        response["id"] = f"chatcmpl-{count:032x}"
         return response
 
     manifest, session, _calls = _capture_session(tmp_path, response_factory=unique)
@@ -1592,7 +1596,7 @@ def test_outcome_is_request_aware_and_cannot_be_caller_overridden(tmp_path: Path
         response["choices"][0]["finish_reason"] = "tool_calls"
         response["choices"][0]["message"] = {
             "role": "assistant", "content": None,
-            "tool_calls": [{"id": "call-1", "type": "function",
+            "tool_calls": [{"id": "call_00001", "type": "function",
                             "function": {"name": "python", "arguments": (
                                 "{\"code\":\"print(1)\"}")}}],
         }
@@ -1698,11 +1702,11 @@ def test_request_projection_accepts_real_scored_first_and_tool_continuation_shap
             "reasoning": "Synthetic reasoning.",
             "content": None,
             "tool_calls": [{
-                "id": "call-0001", "type": "function",
+                "id": "call_00001", "type": "function",
                 "function": {"name": "python", "arguments": "{\"code\":\"print(1)\"}"},
             }],
         },
-        {"role": "tool", "tool_call_id": "call-0001", "content": "synthetic result"},
+        {"role": "tool", "tool_call_id": "call_00001", "content": "synthetic result"},
     ])
 
     assert replay._validate_base_request(first) == first
@@ -1718,10 +1722,10 @@ def test_request_projection_rejects_non_dispatchable_python_arguments(
         "messages": [
             {"role": "user", "content": "Synthetic request."},
             {"role": "assistant", "content": None, "tool_calls": [{
-                "id": "call-1", "type": "function",
+                "id": "call_00001", "type": "function",
                 "function": {"name": "python", "arguments": arguments},
             }]},
-            {"role": "tool", "tool_call_id": "call-1", "content": "result"},
+            {"role": "tool", "tool_call_id": "call_00001", "content": "result"},
         ],
         "tools": [_scored_tool()],
         "tool_choice": "auto",
@@ -1736,7 +1740,7 @@ def test_request_projection_rejects_non_dispatchable_python_arguments(
         {
             "role": "assistant", "content": None,
             "tool_calls": [{
-                "id": "call-1", "type": "function",
+                "id": "call_00001", "type": "function",
                 "function": {"name": "python", "arguments": "{\"code\":\"a\"}"},
             }],
         },
@@ -1746,36 +1750,36 @@ def test_request_projection_rejects_non_dispatchable_python_arguments(
         {
             "role": "assistant", "content": None,
             "tool_calls": [
-                {"id": "call-1", "type": "function", "function": {
+                {"id": "call_00001", "type": "function", "function": {
                     "name": "python", "arguments": "{\"code\":\"a\"}"}},
-                {"id": "call-2", "type": "function", "function": {
+                {"id": "call_00002", "type": "function", "function": {
                     "name": "python", "arguments": "{\"code\":\"b\"}"}},
             ],
         },
-        {"role": "tool", "tool_call_id": "call-2", "content": "second"},
-        {"role": "tool", "tool_call_id": "call-1", "content": "first"},
+        {"role": "tool", "tool_call_id": "call_00002", "content": "second"},
+        {"role": "tool", "tool_call_id": "call_00001", "content": "first"},
     ],
     [
         {"role": "user", "content": "Synthetic request."},
         {"role": "assistant", "content": None, "tool_calls": [{
-            "id": "call-1", "type": "function", "function": {
+            "id": "call_00001", "type": "function", "function": {
                 "name": "python", "arguments": "{\"code\":\"a\"}"},
         }]},
         {"role": "user", "content": "Inserted before tool result."},
-        {"role": "tool", "tool_call_id": "call-1", "content": "late"},
+        {"role": "tool", "tool_call_id": "call_00001", "content": "late"},
     ],
     [
         {"role": "user", "content": "Synthetic request."},
         {"role": "assistant", "content": None, "tool_calls": [{
-            "id": "call-1", "type": "function", "function": {
+            "id": "call_00001", "type": "function", "function": {
                 "name": "python", "arguments": "{\"code\":\"a\"}"},
         }]},
-        {"role": "tool", "tool_call_id": "call-1", "content": "first"},
+        {"role": "tool", "tool_call_id": "call_00001", "content": "first"},
         {"role": "assistant", "content": None, "tool_calls": [{
-            "id": "call-1", "type": "function", "function": {
+            "id": "call_00001", "type": "function", "function": {
                 "name": "python", "arguments": "{\"code\":\"b\"}"},
         }]},
-        {"role": "tool", "tool_call_id": "call-1", "content": "reused"},
+        {"role": "tool", "tool_call_id": "call_00001", "content": "reused"},
     ],
 ])
 def test_request_projection_rejects_unresolved_and_out_of_order_tool_history(
@@ -1933,6 +1937,9 @@ def test_public_synthetic_secret_policy_keeps_benign_discussion(
     "sk-abcdefgh123456",
     "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
     "AKIAIOSFODNN7EXAMPLE",
+    "ASIAIOSFODNN7EXAMPLE",
+    "github_pat_11AA0_example_token_value",
+    "passwd-hunter2",
 ])
 def test_public_synthetic_policy_scans_tool_call_identifiers(secret_id: str) -> None:
     request = {
@@ -1979,7 +1986,7 @@ def test_outcome_derivation_parses_tool_arguments_and_finish_reason_consistency(
     malformed["choices"][0]["finish_reason"] = "tool_calls"
     malformed["choices"][0]["message"] = {
         "role": "assistant", "content": None,
-        "tool_calls": [{"id": "call-1", "type": "function",
+        "tool_calls": [{"id": "call_00001", "type": "function",
                         "function": {"name": "python", "arguments": "{"}}],
     }
     assert replay._derive_outcome_class(
@@ -2022,7 +2029,7 @@ def test_every_finish_reason_with_missing_or_malformed_message_is_parse_error(
         response, request_payload=_base_request()) == "parse_error"
 
 
-def _response_tool_call(call_id: str = "call-1") -> dict[str, object]:
+def _response_tool_call(call_id: str = "call_00001") -> dict[str, object]:
     return {
         "id": call_id, "type": "function",
         "function": {"name": "python", "arguments": "{\"code\":\"print(1)\"}"},
@@ -2093,7 +2100,7 @@ def test_server_and_client_share_request_aware_tool_call_claims() -> None:
     ({"role": "assistant", "content": None,
       "tool_calls": [_response_tool_call(), _response_tool_call()]}, "tool_calls"),
     ({"role": "assistant", "content": None,
-      "tool_calls": [_response_tool_call(f"call-{index}") for index in range(9)]},
+      "tool_calls": [_response_tool_call(f"call_{index:05d}") for index in range(9)]},
      "tool_calls"),
 ])
 def test_outcome_requires_exact_assistant_message_schema(
@@ -2123,7 +2130,7 @@ def test_success_tool_call_requires_exact_python_code_arguments(arguments: str) 
     response["choices"][0]["message"] = {
         "role": "assistant", "content": None,
         "tool_calls": [{
-            "id": "call-1", "type": "function",
+            "id": "call_00001", "type": "function",
             "function": {"name": "python", "arguments": arguments},
         }],
     }

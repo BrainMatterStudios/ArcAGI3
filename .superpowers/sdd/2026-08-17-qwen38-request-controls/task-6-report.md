@@ -682,3 +682,105 @@ Fresh five-suite regression:
 
 Changed-file `py_compile`, Ruff, and repository whitespace checks passed. No
 network, GPU, Modal, Kaggle, deployment, shared-state write, or push occurred.
+
+---
+
+# Task 6 report — round 6 closed identifier namespaces
+
+## Status and scope
+
+Closed the round-6 identifier probes without extending the credential-family
+blacklist. This round changed:
+
+- `offkaggle/qwen38_replay_trace.py`
+- `offkaggle/test_qwen38_replay_trace.py`
+- `offkaggle/test_qwen38_server_identity.py`, only to use the pinned vLLM
+  response-ID shape in its signed-server fixture
+- `offkaggle/test_qwen38_transport_gate.py`, only to use the same response-ID
+  shape in its loopback fixture and remove an unused import
+- this report
+
+Existing dirty ledger, result, and harness-artifact paths remain untouched.
+
+## Round-6 closure
+
+- The former shared open identifier grammar is replaced by closed namespaces
+  matching the replay protocol and scored fixtures:
+  - protected/default prompt IDs: `p-NN`
+  - public-synthetic prompt IDs: `public-N`
+  - protected/default games: `gN`
+  - public-synthetic game: exact `synthetic`
+  - vLLM response IDs: `chatcmpl-` plus exactly 32 lowercase hex characters
+  - scored tool-call IDs: `call_` plus exactly five decimal digits
+- Corpus, projected-manifest, response extraction, request-history tool calls,
+  and stored trace records all use their role-specific validator. The generic
+  identifier allowlist is no longer used for these persisted channels.
+- Exact `passwd-hunter2`, temporary AWS `ASIAIOSFODNN7EXAMPLE`, and
+  fine-grained `github_pat_...` probes reject in prompt, game, response, and
+  public tool-ID positions as applicable. The existing 32-hex vLLM response
+  positive control remains accepted.
+- Synthetic tool-ID fixtures were aligned with the scored trace source, which
+  emits `call_NNNNN`; response fixtures were aligned with the pinned vLLM UUID
+  shape. No transport-gate production behavior changed.
+
+## Fresh RED evidence
+
+The first omitted hyphen-separated password probe failed in protected/default
+prompt IDs and the response ID before production changes:
+
+```text
+3 failed, 1 passed, 189 deselected
+```
+
+After expanding the reviewer matrix and separating prompt/game cases so every
+channel executed independently, the exact attack selection failed:
+
+```text
+15 failed, 4 passed, 195 deselected
+```
+
+Those failures covered ASIA in prompt/game/response/tool channels,
+`github_pat_...` in prompt/game/response channels, and `passwd-hunter2` in
+prompt/game/response/tool channels. Existing regex defenses accounted for the
+four already-green public cases; the persisted closed namespaces account for
+the final result.
+
+## Final GREEN and verification evidence
+
+Expanded identifier attack matrix plus normal vLLM UUID positive control:
+
+```text
+20 passed, 194 deselected
+```
+
+Complete Task 6 replay suite:
+
+```text
+.venv/bin/python -m pytest -q offkaggle/test_qwen38_replay_trace.py
+214 passed in 20.51s
+```
+
+The first six-suite run correctly exposed 14 transport-gate test fixtures
+still using `chatcmpl-gate-1`; the other 541 tests passed. After aligning that
+fixture and the signed-server fixture with the pinned vLLM response-ID shape:
+
+```text
+.venv/bin/python -m pytest -q \
+  offkaggle/test_qwen38_transport_gate.py \
+  offkaggle/test_qwen38_replay_trace.py \
+  offkaggle/test_qwen38_request_controls.py \
+  offkaggle/test_qwen38_result_contract.py \
+  offkaggle/test_qwen38_server_identity.py \
+  offkaggle/test_offkaggle.py
+555 passed in 29.09s
+```
+
+The transport gate also passed independently:
+
+```text
+.venv/bin/python -m pytest -q offkaggle/test_qwen38_transport_gate.py
+21 passed in 3.22s
+```
+
+Changed-file `py_compile`, Ruff, and repository whitespace checks passed. No
+network, GPU, Modal, Kaggle, deployment, shared-state write, or push occurred.

@@ -65,7 +65,11 @@ _FORBIDDEN_RAW_KEYS = frozenset({
     "endpoint", "environment", "env", "secret", "token", "api_key", "password",
     "backend_exception", "exception", "traceback",
 })
-_SAFE_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
+_CORPUS_PROMPT_ID_RE = re.compile(r"p-[0-9]{2}\Z")
+_PUBLIC_PROMPT_ID_RE = re.compile(r"public-[0-9]+\Z")
+_CORPUS_GAME_ID_RE = re.compile(r"g[0-9]+\Z")
+_RESPONSE_ID_RE = re.compile(r"chatcmpl-[0-9a-f]{32}\Z")
+_TOOL_CALL_ID_RE = re.compile(r"call_[0-9]{5}\Z")
 _PUBLIC_SECRET_RE = re.compile(
     r"(?i)(?:authorization(?:\s*[:=]\s*|\s+)(?:basic|bearer)\s+\S+|"
     r"bearer\s+[A-Za-z0-9._~+/=-]+|api[.\s_-]*key\s*[:=]|"
@@ -97,13 +101,34 @@ def _is_digest(value: object) -> bool:
     return type(value) is str and len(value) == 64 and set(value).issubset(_DIGEST_CHARS)
 
 
-def _is_safe_identifier(value: object) -> bool:
+def _is_prompt_identifier(value: object, corpus_role: str | None = None) -> bool:
+    if type(value) is not str:
+        return False
+    if corpus_role == "public_synthetic":
+        return bool(_PUBLIC_PROMPT_ID_RE.fullmatch(value))
+    if corpus_role in {"protected", "default"}:
+        return bool(_CORPUS_PROMPT_ID_RE.fullmatch(value))
     return bool(
-        type(value) is str
-        and _SAFE_IDENTIFIER_RE.fullmatch(value)
-        and not value.lower().startswith("bearer")
-        and not _PUBLIC_SECRET_RE.search(value)
+        _CORPUS_PROMPT_ID_RE.fullmatch(value)
+        or _PUBLIC_PROMPT_ID_RE.fullmatch(value)
     )
+
+
+def _is_game_identifier(value: object, corpus_role: str) -> bool:
+    if type(value) is not str:
+        return False
+    if corpus_role == "public_synthetic":
+        return value == "synthetic"
+    return corpus_role in {"protected", "default"} and bool(
+        _CORPUS_GAME_ID_RE.fullmatch(value))
+
+
+def _is_response_identifier(value: object) -> bool:
+    return type(value) is str and bool(_RESPONSE_ID_RE.fullmatch(value))
+
+
+def _is_tool_call_identifier(value: object) -> bool:
+    return type(value) is str and bool(_TOOL_CALL_ID_RE.fullmatch(value))
 
 
 def _builtin_json_tree(value: object) -> bool:
@@ -162,7 +187,7 @@ def _endpoint_fingerprint(endpoint: object) -> dict[str, object]:
 
 
 def _validate_strata(
-    value: object, *, public_synthetic: bool = False,
+    value: object, *, corpus_role: str,
 ) -> dict[str, object]:
     if (type(value) is not dict or set(value) != _STRATA_KEYS
             or any(type(key) is not str for key in value)):
@@ -171,12 +196,12 @@ def _validate_strata(
     turn = value.get("turn")
     quartile = value.get("prompt_length_quartile")
     phase = value.get("phase")
-    if (not _is_safe_identifier(game) or len(game) > 32 or type(turn) is not str
+    if (not _is_game_identifier(game, corpus_role) or type(turn) is not str
             or turn not in {"first", "continuation"}
             or type(quartile) is not int or quartile not in {1, 2, 3, 4}
             or type(phase) is not str or phase not in {"inspect", "act"}):
         _fail()
-    if public_synthetic:
+    if corpus_role == "public_synthetic":
         for item in (game, turn, phase):
             _validate_text(item, public_synthetic=True, allow_empty=False)
     return dict(value)
@@ -437,7 +462,7 @@ def _validate_bounded_json(value: object, *, depth: int = 0, budget: list[int] |
 
 def _validate_tool_call(value: object, *, public_synthetic: bool) -> str:
     if (type(value) is not dict or set(value) != {"id", "type", "function"}
-            or not _is_safe_identifier(value.get("id"))
+            or not _is_tool_call_identifier(value.get("id"))
             or value.get("type") != "function"
             or type(value.get("function")) is not dict
             or set(value["function"]) != {"name", "arguments"}
@@ -535,7 +560,7 @@ def _validate_messages(value: object, *, public_synthetic: bool) -> int:
                 pending_tool_calls.append(call_id)
         elif role == "tool":
             if (set(message) != {"role", "tool_call_id", "content"}
-                    or not _is_safe_identifier(message.get("tool_call_id"))
+                    or not _is_tool_call_identifier(message.get("tool_call_id"))
                     or not pending_tool_calls
                     or message["tool_call_id"] != pending_tool_calls[0]):
                 _fail()
@@ -655,13 +680,13 @@ def validate_corpus_document(
                 or any(type(key) is not str for key in prompt)):
             _fail()
         prompt_id = prompt.get("prompt_id")
-        if not _is_safe_identifier(prompt_id) or prompt_id in prompt_ids:
+        if (not _is_prompt_identifier(prompt_id, role)
+                or prompt_id in prompt_ids):
             _fail()
         prompt_ids.add(prompt_id)
         if not _is_digest(prompt.get("request_sha256")):
             _fail()
-        _validate_strata(
-            prompt.get("strata"), public_synthetic=role == "public_synthetic")
+        _validate_strata(prompt.get("strata"), corpus_role=role)
         if role == "public_synthetic":
             _validate_text(prompt_id, public_synthetic=True, allow_empty=False)
             request = prompt.get("request")
@@ -886,12 +911,14 @@ def _validate_projected_corpus(value: object) -> dict[str, object]:
         if (type(prompt) is not dict
                 or set(prompt) != {"prompt_id", "request_sha256", "strata"}
                 or any(type(key) is not str for key in prompt)
-                or not _is_safe_identifier(prompt.get("prompt_id"))
+                or not _is_prompt_identifier(
+                    prompt.get("prompt_id"), value["corpus_role"])
                 or prompt["prompt_id"] in ids
                 or not _is_digest(prompt.get("request_sha256"))):
             _fail()
         ids.add(prompt["prompt_id"])
-        _validate_strata(prompt.get("strata"))
+        _validate_strata(
+            prompt.get("strata"), corpus_role=value["corpus_role"])
     if value["corpus_role"] in {"protected", "default"}:
         source = {
             "schema_version": 1,
@@ -1148,7 +1175,7 @@ def extract_exact_vllm_token_ids(
             or type(response_payload) is not dict):
         _fail()
     response_id = response_payload.get("id")
-    if not _is_safe_identifier(response_id):
+    if not _is_response_identifier(response_id):
         _fail()
     prompt_ids = _exact_token_array(response_payload.get("prompt_token_ids"))
     choices = response_payload.get("choices")
@@ -1368,8 +1395,8 @@ def _validate_trace_record(value: object) -> dict[str, object]:
             or type(value.get("trace_schema_version")) is not int
             or value.get("trace_schema_version") != TRACE_SCHEMA_VERSION
             or not _is_digest(value.get("record_id"))
-            or not _is_safe_identifier(value.get("prompt_id"))
-            or not _is_safe_identifier(value.get("response_id"))
+            or not _is_prompt_identifier(value.get("prompt_id"))
+            or not _is_response_identifier(value.get("response_id"))
             or type(value.get("choice_index")) is not int or value.get("choice_index") != 0
             or not _is_digest(value.get("request_sha256"))
             or not _is_digest(value.get("authorized_request_sha256"))
