@@ -74,6 +74,20 @@ def _query(
     )
 
 
+def _finalization(capability: object, **overrides: object) -> dict[str, object]:
+    request = {
+        "schema_version": 1,
+        "snapshot_revision": 1,
+        "capability": capability,
+        "batch_start_transition": 0,
+        "declared_size": 3,
+        "executed_count": 1,
+        "reason": "should_stop",
+    }
+    request.update(overrides)
+    return request
+
+
 def _prior_params(**overrides: object) -> dict[str, object]:
     return {
         "before_transition": 0,
@@ -706,16 +720,9 @@ def test_pinned_generic_action7_is_recorded_exactly_with_empty_data(tmp_path) ->
 def test_authenticated_partial_batch_finalization_permits_next_analyzer_batch(tmp_path, reason) -> None:
     store = EvidenceStore(tmp_path / "evidence", f"session-{reason}")
     store.record_initial_frame([[1]], _initial())
-    assert store.append_transition(_transition("UP", batch_index=1, batch_size=3), [[2]]).accepted
-    request = {
-        "schema_version": 1,
-        "snapshot_revision": 1,
-        "source": "host_solver",
-        "batch_start_transition": 0,
-        "declared_size": 3,
-        "executed_count": 1,
-        "reason": reason,
-    }
+    started = store.append_transition(_transition("UP", batch_index=1, batch_size=3), [[2]])
+    assert started.accepted and started.batch_capability is not None
+    request = _finalization(started.batch_capability, reason=reason)
     finalized = store.finalize_batch(request)
     assert finalized.accepted and finalized.revision == 2
     assert store.append_transition(_transition("DOWN", batch_index=1, batch_size=1), [[3]]).accepted
@@ -749,8 +756,8 @@ def test_partial_batch_without_finalization_blocks_next_batch_and_seal(tmp_path)
 def test_invalid_batch_finalization_fails_closed(tmp_path, mutation) -> None:
     store = EvidenceStore(tmp_path / "evidence", "session-a")
     store.record_initial_frame([[1]], _initial())
-    assert store.append_transition(_transition("UP", batch_index=1, batch_size=3), [[2]]).accepted
-    request = {"schema_version": 1, "snapshot_revision": 1, "source": "host_solver", "batch_start_transition": 0, "declared_size": 3, "executed_count": 1, "reason": "should_stop"}
+    started = store.append_transition(_transition("UP", batch_index=1, batch_size=3), [[2]])
+    request = _finalization(started.batch_capability)
     mutation(request)
     rejected = store.finalize_batch(request)
     assert rejected.accepted is False and store.revision == 1
@@ -759,20 +766,87 @@ def test_invalid_batch_finalization_fails_closed(tmp_path, mutation) -> None:
 def test_duplicate_batch_finalization_is_rejected(tmp_path) -> None:
     store = EvidenceStore(tmp_path / "evidence", "session-a")
     store.record_initial_frame([[1]], _initial())
-    store.append_transition(_transition("UP", batch_index=1, batch_size=3), [[2]])
-    request = {"schema_version": 1, "snapshot_revision": 1, "source": "host_solver", "batch_start_transition": 0, "declared_size": 3, "executed_count": 1, "reason": "action_error"}
+    started = store.append_transition(_transition("UP", batch_index=1, batch_size=3), [[2]])
+    request = _finalization(started.batch_capability, reason="action_error")
     assert store.finalize_batch(request).accepted
     duplicate = dict(request); duplicate["snapshot_revision"] = 2
     assert not store.finalize_batch(duplicate).accepted
 
 
+def test_batch_capability_is_opaque_uncopyable_and_rejects_forgery(tmp_path) -> None:
+    store = EvidenceStore(tmp_path / "evidence-a", "session-a")
+    store.record_initial_frame([[1]], _initial())
+    started = store.append_transition(_transition("UP", batch_index=1, batch_size=3), [[2]])
+    capability = started.batch_capability
+    assert repr(capability) == "<opaque batch capability>"
+    assert "capability" not in repr(started)
+    with pytest.raises(TypeError, match="copied"):
+        copy.copy(capability)
+    with pytest.raises(AttributeError, match="immutable"):
+        capability._token = b"x" * 32
+
+    other = EvidenceStore(tmp_path / "evidence-b", "session-b")
+    other.record_initial_frame([[1]], _initial())
+    other_capability = other.append_transition(
+        _transition("UP", batch_index=1, batch_size=3), [[2]]
+    ).batch_capability
+    for forged in (None, b"x" * 32, object(), other_capability):
+        rejected = store.finalize_batch(_finalization(forged))
+        assert rejected.accepted is False and rejected.revision == 1
+        assert "authorization failed" in rejected.errors[0]
+
+    missing = _finalization(capability); missing.pop("capability")
+    asserted_identity = _finalization(capability); asserted_identity.pop("capability"); asserted_identity["source"] = "host_solver"
+    assert not store.finalize_batch(missing).accepted
+    assert not store.finalize_batch(asserted_identity).accepted
+
+
+def test_capability_secret_is_absent_from_queries_repr_and_durable_artifacts(tmp_path) -> None:
+    root = tmp_path / "evidence"
+    store = EvidenceStore(root, "session-a")
+    store.record_initial_frame([[1]], _initial())
+    started = store.append_transition(_transition("UP", batch_index=1, batch_size=2), [[2]])
+    capability = started.batch_capability
+    token = capability._token
+    assert token not in (root / "evidence.sqlite3").read_bytes()
+    assert token.hex() not in json.dumps(_query(store, "transition", {"transition_indices": [0]}))
+    assert token.hex() not in repr(started)
+    assert store.finalize_batch(_finalization(capability, declared_size=2)).accepted
+    artifact = store.seal_and_close()
+    assert token not in Path(artifact["path"]).read_bytes()
+    assert token.hex() not in json.dumps(artifact)
+
+
+def test_crash_recovery_requires_the_original_host_authority(tmp_path) -> None:
+    root = tmp_path / "evidence"
+    recovery_key = module.secrets.token_bytes(32)
+    store = EvidenceStore(root, "session-a", recovery_key=recovery_key)
+    store.record_initial_frame([[1]], _initial())
+    started = store.append_transition(_transition("UP", batch_index=1, batch_size=3), [[2]])
+    store.close()
+
+    without_authority = EvidenceStore(root, "session-a")
+    with pytest.raises(ValueError, match="authority is unavailable"):
+        without_authority.recover_pending_batch_capability()
+    rejected = without_authority.finalize_batch(_finalization(started.batch_capability))
+    assert rejected.accepted is False and "authorization failed" in rejected.errors[0]
+    without_authority.close()
+    with pytest.raises(ValueError, match="recovery authority"):
+        EvidenceStore(root, "session-a", recovery_key=b"w" * 32)
+
+    recovered_store = EvidenceStore(root, "session-a", recovery_key=recovery_key)
+    recovered_capability = recovered_store.recover_pending_batch_capability()
+    assert recovered_store.finalize_batch(_finalization(recovered_capability)).accepted
+
+
 def test_stale_hosts_cannot_race_two_finalizations_for_one_batch(tmp_path) -> None:
     root = tmp_path / "evidence"
-    winner = EvidenceStore(root, "session-a")
+    recovery_key = module.secrets.token_bytes(32)
+    winner = EvidenceStore(root, "session-a", recovery_key=recovery_key)
     winner.record_initial_frame([[1]], _initial())
-    winner.append_transition(_transition("UP", batch_index=1, batch_size=3), [[2]])
-    loser = EvidenceStore(root, "session-a")
-    request = {"schema_version": 1, "snapshot_revision": 1, "source": "host_solver", "batch_start_transition": 0, "declared_size": 3, "executed_count": 1, "reason": "action_error"}
+    started = winner.append_transition(_transition("UP", batch_index=1, batch_size=3), [[2]])
+    loser = EvidenceStore(root, "session-a", recovery_key=recovery_key)
+    request = _finalization(started.batch_capability, reason="action_error")
 
     assert winner.finalize_batch(request).accepted
     rejected = loser.finalize_batch(request)
@@ -786,9 +860,10 @@ def test_finalized_partial_batch_can_be_sealed_and_tampering_is_detected(tmp_pat
     root = tmp_path / "evidence"
     store = EvidenceStore(root, "session-a")
     store.record_initial_frame([[1]], _initial())
-    assert store.append_transition(_transition("UP", batch_index=1, batch_size=3), [[2]]).accepted
+    started = store.append_transition(_transition("UP", batch_index=1, batch_size=3), [[2]])
+    assert started.accepted
     assert store.append_transition(_transition("DOWN", batch_index=2, batch_size=3), [[3]]).accepted
-    request = {"schema_version": 1, "snapshot_revision": 2, "source": "host_solver", "batch_start_transition": 0, "declared_size": 3, "executed_count": 2, "reason": "should_stop"}
+    request = _finalization(started.batch_capability, snapshot_revision=2, executed_count=2)
     assert store.finalize_batch(request).accepted
     artifact = store.seal_and_close()
     assert module.hashlib.sha256(Path(artifact["path"]).read_bytes()).hexdigest() == artifact["sha256"]
