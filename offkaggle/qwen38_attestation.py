@@ -1,0 +1,325 @@
+"""One-shot Ed25519 signing primitives for Qwen3.8 arm attestations."""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+from collections.abc import Mapping
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+
+
+_SCHEMA_VERSION = 1
+_ALGORITHM = "Ed25519"
+_SEED_BYTES = 32
+_MAX_JSON_DEPTH = 64
+_MAX_JSON_NODES = 10_000
+_MAX_JSON_STRING_CHARS = 1_000_000
+_HEX_64 = re.compile(r"[0-9a-f]{64}\Z")
+_HEX_128 = re.compile(r"[0-9a-f]{128}\Z")
+
+# Named aliases make the descriptor boundary controllable in the EINTR test.
+_read = os.read
+_close = os.close
+
+
+def _raw_public_key(private_key: Ed25519PrivateKey) -> bytes:
+    return private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+
+
+def _validate_json(value: object, *, label: str) -> None:
+    """Validate a bounded graph made only of exact built-in JSON types."""
+    nodes = 0
+    string_chars = 0
+    active_containers: set[int] = set()
+    stack: list[tuple[object, int, bool]] = [(value, 0, False)]
+
+    while stack:
+        current, depth, leaving = stack.pop()
+        current_type = type(current)
+
+        if leaving:
+            active_containers.remove(id(current))
+            continue
+
+        nodes += 1
+        if nodes > _MAX_JSON_NODES or depth > _MAX_JSON_DEPTH:
+            raise ValueError(f"invalid {label}")
+
+        if current is None or current_type is bool or current_type is int:
+            continue
+        if current_type is float:
+            if not math.isfinite(current):
+                raise ValueError(f"invalid {label}")
+            continue
+        if current_type is str:
+            string_chars += len(current)
+            if string_chars > _MAX_JSON_STRING_CHARS:
+                raise ValueError(f"invalid {label}")
+            continue
+        if current_type is not dict and current_type is not list:
+            raise ValueError(f"invalid {label}")
+
+        identity = id(current)
+        if identity in active_containers:
+            raise ValueError(f"invalid {label}")
+        active_containers.add(identity)
+        stack.append((current, depth, True))
+
+        if nodes + len(current) > _MAX_JSON_NODES:
+            raise ValueError(f"invalid {label}")
+
+        if current_type is dict:
+            for key, child in current.items():
+                if type(key) is not str:
+                    raise ValueError(f"invalid {label}")
+                string_chars += len(key)
+                if string_chars > _MAX_JSON_STRING_CHARS:
+                    raise ValueError(f"invalid {label}")
+                stack.append((child, depth + 1, False))
+        else:
+            for child in current:
+                stack.append((child, depth + 1, False))
+
+
+def _canonical_payload(payload: object) -> tuple[bytes, dict[str, object]]:
+    _validate_json(payload, label="payload")
+    if type(payload) is not dict:
+        raise ValueError("invalid payload")
+    schema_version = payload.get("schema_version")
+    if type(schema_version) is not int or schema_version != _SCHEMA_VERSION:
+        raise ValueError("invalid payload")
+    try:
+        text = json.dumps(
+            payload,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        detached = json.loads(text)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("invalid payload") from None
+    return text.encode("ascii"), detached
+
+
+def _is_canonical_hex(value: object, pattern: re.Pattern[str]) -> bool:
+    return type(value) is str and pattern.fullmatch(value) is not None
+
+
+def _validated_public_contract(contract: object) -> tuple[bytes, str]:
+    if type(contract) is not dict or set(contract) != {
+        "schema_version", "algorithm", "public_key", "key_id",
+    }:
+        raise ValueError("invalid public key contract")
+    if type(contract["schema_version"]) is not int or contract["schema_version"] != 1:
+        raise ValueError("invalid public key contract")
+    if type(contract["algorithm"]) is not str or contract["algorithm"] != _ALGORITHM:
+        raise ValueError("invalid public key contract")
+    public_hex = contract["public_key"]
+    key_id = contract["key_id"]
+    if not _is_canonical_hex(public_hex, _HEX_64):
+        raise ValueError("invalid public key contract")
+    if not _is_canonical_hex(key_id, _HEX_64):
+        raise ValueError("invalid public key contract")
+    raw_public = bytes.fromhex(public_hex)
+    derived_key_id = hashlib.sha256(raw_public).hexdigest()
+    if key_id != derived_key_id:
+        raise ValueError("invalid public key contract")
+    return raw_public, key_id
+
+
+class ArmSigner:
+    """Authority that permits exactly one export of a raw signing seed."""
+
+    __slots__ = ("_key_id", "_public_hex", "_seed")
+
+    def __init__(self, seed: bytes, raw_public: bytes) -> None:
+        self._seed: bytearray | None = bytearray(seed)
+        self._public_hex = raw_public.hex()
+        self._key_id = hashlib.sha256(raw_public).hexdigest()
+
+    def __repr__(self) -> str:
+        return f"ArmSigner(key_id={self._key_id!r})"
+
+    def public_contract(self) -> dict[str, object]:
+        return {
+            "schema_version": _SCHEMA_VERSION,
+            "algorithm": _ALGORITHM,
+            "public_key": self._public_hex,
+            "key_id": self._key_id,
+        }
+
+    def raw_seed_once(self) -> bytearray:
+        if self._seed is None:
+            raise RuntimeError("seed export already used")
+        exported = bytearray(self._seed)
+        self._seed[:] = b"\x00" * len(self._seed)
+        self._seed = None
+        return exported
+
+
+class OneShotSigner:
+    """Ed25519 signer that destroys its signing authority after one signature."""
+
+    __slots__ = ("_key_id", "_signing_key", "_used")
+
+    def __init__(self, signing_key: Ed25519PrivateKey, key_id: str) -> None:
+        self._signing_key: Ed25519PrivateKey | None = signing_key
+        self._key_id = key_id
+        self._used = False
+
+    def __repr__(self) -> str:
+        return f"OneShotSigner(key_id={self._key_id!r}, used={self._used!r})"
+
+    def sign(self, payload: Mapping[str, object]) -> dict[str, object]:
+        if self._used or self._signing_key is None:
+            raise RuntimeError("signer already used")
+        canonical, detached = _canonical_payload(payload)
+        signing_key = self._signing_key
+        signature = signing_key.sign(canonical)
+        self._used = True
+        self._signing_key = None
+        return {
+            "schema_version": _SCHEMA_VERSION,
+            "algorithm": _ALGORITHM,
+            "key_id": self._key_id,
+            "payload": detached,
+            "signature": signature.hex(),
+        }
+
+
+def generate_arm_signer() -> ArmSigner:
+    signing_key = Ed25519PrivateKey.generate()
+    seed = signing_key.private_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PrivateFormat.Raw,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    return ArmSigner(seed, _raw_public_key(signing_key))
+
+
+def read_one_shot_signer(
+    fd: int,
+    expected: Mapping[str, object],
+) -> OneShotSigner:
+    """Consume one exact 32-byte seed from ``fd`` and always close it."""
+    if type(fd) is not int or fd < 0:
+        raise ValueError("invalid signing descriptor")
+
+    seed_buffer = bytearray()
+    try:
+        expected_public, key_id = _validated_public_contract(expected)
+        while len(seed_buffer) < _SEED_BYTES + 1:
+            try:
+                chunk = _read(fd, _SEED_BYTES + 1 - len(seed_buffer))
+            except OSError as exc:
+                if isinstance(exc, InterruptedError) or exc.errno == errno.EINTR:
+                    continue
+                raise ValueError("invalid signing descriptor") from None
+            if type(chunk) is not bytes or len(chunk) > _SEED_BYTES + 1 - len(seed_buffer):
+                raise ValueError("invalid signing descriptor")
+            if not chunk:
+                break
+            seed_buffer.extend(chunk)
+
+        if len(seed_buffer) != _SEED_BYTES:
+            raise ValueError("invalid signing seed")
+        try:
+            signing_key = Ed25519PrivateKey.from_private_bytes(bytes(seed_buffer))
+            actual_public = _raw_public_key(signing_key)
+        except (TypeError, ValueError):
+            raise ValueError("invalid signing seed") from None
+        if actual_public != expected_public:
+            raise ValueError("signing seed does not match public key")
+        return OneShotSigner(signing_key, key_id)
+    finally:
+        active_error = sys.exc_info()[0] is not None
+        seed_buffer[:] = b"\x00" * len(seed_buffer)
+        try:
+            _close(fd)
+        except OSError:
+            if not active_error:
+                raise ValueError("invalid signing descriptor") from None
+
+
+def verify_signed_payload(
+    envelope: object,
+    expected_public_contract: object,
+    expected_payload: object,
+) -> tuple[str, ...]:
+    """Return validation violations; malformed untrusted input never escapes."""
+    violations: list[str] = []
+    try:
+        raw_public, expected_key_id = _validated_public_contract(
+            expected_public_contract,
+        )
+    except (TypeError, ValueError):
+        raw_public = b""
+        expected_key_id = ""
+        violations.append("invalid expected public contract")
+
+    try:
+        expected_bytes, _ = _canonical_payload(expected_payload)
+    except (TypeError, ValueError):
+        expected_bytes = b""
+        violations.append("invalid expected payload")
+
+    envelope_bytes = b""
+    signature = b""
+    envelope_valid = True
+    if type(envelope) is not dict or set(envelope) != {
+        "schema_version", "algorithm", "key_id", "payload", "signature",
+    }:
+        violations.append("invalid signed envelope")
+        envelope_valid = False
+    else:
+        if type(envelope["schema_version"]) is not int or envelope["schema_version"] != 1:
+            violations.append("invalid envelope schema version")
+            envelope_valid = False
+        if type(envelope["algorithm"]) is not str or envelope["algorithm"] != _ALGORITHM:
+            violations.append("invalid envelope algorithm")
+            envelope_valid = False
+        if not _is_canonical_hex(envelope["key_id"], _HEX_64):
+            violations.append("invalid envelope key id")
+            envelope_valid = False
+        elif expected_key_id and envelope["key_id"] != expected_key_id:
+            violations.append("unexpected envelope key id")
+            envelope_valid = False
+        if not _is_canonical_hex(envelope["signature"], _HEX_128):
+            violations.append("invalid envelope signature")
+            envelope_valid = False
+        else:
+            signature = bytes.fromhex(envelope["signature"])
+        try:
+            envelope_bytes, _ = _canonical_payload(envelope["payload"])
+        except (TypeError, ValueError):
+            violations.append("invalid envelope payload")
+            envelope_valid = False
+
+    if expected_bytes and envelope_bytes and envelope_bytes != expected_bytes:
+        violations.append("signed payload differs from expected payload")
+        envelope_valid = False
+
+    if envelope_valid and raw_public and expected_bytes:
+        try:
+            Ed25519PublicKey.from_public_bytes(raw_public).verify(
+                signature, envelope_bytes,
+            )
+        except (InvalidSignature, TypeError, ValueError):
+            violations.append("invalid payload signature")
+
+    return tuple(violations)
