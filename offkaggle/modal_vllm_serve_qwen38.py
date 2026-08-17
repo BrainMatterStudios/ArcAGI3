@@ -1106,7 +1106,13 @@ if modal is not None:
                 raise TimeoutError("transport gate internal deadline elapsed")
             _wait_for_vllm(min(TRANSPORT_GATE_STARTUP_TIMEOUT_S, remaining_startup), process)
             proxy_server, proxy_thread = _run_auth_proxy(server_identity, bind_host=VLLM_HOST)
-            return run_transport_gate(client, extract_exact_vllm_token_ids)
+            receipt = run_transport_gate(client, extract_exact_vllm_token_ids)
+            print(
+                "TASK7_RECEIPT=" + json.dumps(
+                    receipt, sort_keys=True, separators=(",", ":")),
+                flush=True,
+            )
+            return receipt
         finally:
             client.close()
             _stop_auth_proxy(proxy_server, proxy_thread)
