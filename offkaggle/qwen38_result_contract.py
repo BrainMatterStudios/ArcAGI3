@@ -42,6 +42,14 @@ REMAINING_GLOBAL_GATES = (
 REGISTERED_PROMOTION_PURPOSE = "quality"
 
 
+def strict_json_loads(data: str | bytes | bytearray) -> Any:
+    """Decode standards-compliant JSON and reject Python's NaN/Infinity extension."""
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"nonstandard JSON numeric constant: {value}")
+
+    return json.loads(data, parse_constant=reject_constant)
+
+
 def _exact_contract_value(observed: Any, expected: Any) -> bool:
     """Compare JSON contract values without bool/int/float cross-equality."""
     if type(observed) is not type(expected):
@@ -94,7 +102,8 @@ def _message_schema_evidence_violations(
             violations.append(f"{item_prefix} is not an object")
             continue
         role = item.get("role")
-        derived_roles.append(role if isinstance(role, str) else "invalid")
+        role_is_text = type(role) is str
+        derived_roles.append(role if role_is_text else "invalid")
         legal_roles = {
             "expect_system": {"system"},
             "expect_initial_user": {"user"},
@@ -103,7 +112,7 @@ def _message_schema_evidence_violations(
             "pending_tools": {"tool"},
             "completed_tools": {"assistant", "user"},
         }.get(state, set())
-        if role not in legal_roles:
+        if not role_is_text or role not in legal_roles:
             violations.append(f"{item_prefix} role transition is invalid")
         if role == "system":
             if (index != 0 or set(item) != {"role", "keys", "content"}
@@ -154,7 +163,9 @@ def _message_schema_evidence_violations(
                 derived_kinds.append("invalid")
                 continue
             keys = item.get("keys")
-            if (not isinstance(keys, list) or "role" not in keys
+            if (not isinstance(keys, list)
+                    or any(type(key) is not str for key in keys)
+                    or "role" not in keys
                     or keys != sorted(keys)
                     or not set(keys).issubset({"role", "content", "reasoning", "tool_calls"})):
                 violations.append(f"{item_prefix} assistant keys are invalid")
@@ -561,7 +572,7 @@ def _validate_row(
     if row.get("apl_sum_matches_history") is not True:
         violations.append(f"{prefix}.apl_sum_matches_history is not literal True")
     state = row.get("state")
-    if state in {"crashed", "cancelled"}:
+    if type(state) is str and state in {"crashed", "cancelled"}:
         if not (state == "cancelled" and block.purpose == "queue_stress"
                 and block.allow_deadline_cancellation and not block.promotion_mode):
             violations.append(f"{prefix}.state {state!r} is not permitted")
@@ -682,10 +693,12 @@ def _validate_effective_identity(
             roles = payload.get("message_roles")
             if (not isinstance(roles, list) or len(roles) < 2 or roles[0] != "system"
                     or roles[1] != "user" or roles.count("system") != 1
-                    or any(role not in {"system", "user", "assistant", "tool"} for role in roles)):
+                    or any(type(role) is not str or role not in {
+                        "system", "user", "assistant", "tool"
+                    } for role in roles)):
                 violations.append(f"{prefix}.request_sample.payload.message_roles is invalid")
-            if not _exact_contract_value(
-                    payload.get("raw_keys"), arm.config.get("request_payload_keys")):
+            raw_keys = payload.get("raw_keys")
+            if not _exact_contract_value(raw_keys, arm.config.get("request_payload_keys")):
                 violations.append(f"{prefix}.request_sample.payload.raw_keys does not match manifest")
             names = payload.get("tool_names")
             if not isinstance(names, list) or any(name != "python" for name in names):
@@ -699,7 +712,10 @@ def _validate_effective_identity(
                 payload, f"{prefix}.request_sample.payload",
                 expected_image_count=(len(sample_images)
                                       if isinstance(sample_images, list) else None)))
-            if "stop" in (payload.get("raw_keys") or []) or arm.config.get("stop_tokens") != []:
+            if (not isinstance(raw_keys, list)
+                    or any(type(key) is not str for key in raw_keys)):
+                violations.append(f"{prefix}.request_sample.payload.raw_keys is invalid")
+            elif "stop" in raw_keys or arm.config.get("stop_tokens") != []:
                 violations.append(f"{prefix}.request_sample.payload.stop contract is invalid")
         if not _exact_contract_value(
                 request.get("image_schema_version"), arm.config.get("image_schema_version")):
@@ -728,9 +744,9 @@ def _validate_effective_identity(
             visual = tokens.get("visual")
             if visual is not None and (not _integer(visual) or visual < 0):
                 violations.append(f"{prefix}.request_sample.tokens.visual is invalid")
-            if tokens.get("visual_status") not in {
-                "reported", "unknown_not_reported_by_endpoint"
-            }:
+            visual_status = tokens.get("visual_status")
+            if (type(visual_status) is not str or visual_status not in {
+                    "reported", "unknown_not_reported_by_endpoint"}):
                 violations.append(f"{prefix}.request_sample.tokens.visual_status is invalid")
         header_names = request.get("header_names")
         if header_names != ["Content-Type"]:
@@ -784,8 +800,8 @@ def _validate_effective_identity(
             violations.append(f"{prefix}.requests.count differs from request log")
         for index, raw_line in enumerate(raw_lines):
             try:
-                record = json.loads(raw_line)
-            except (UnicodeDecodeError, json.JSONDecodeError):
+                record = strict_json_loads(raw_line)
+            except (UnicodeDecodeError, ValueError):
                 violations.append(f"{prefix}.requests[{index}] is not canonical JSON")
                 continue
             if not isinstance(record, Mapping) or set(record) != {"request", "sequence"}:
@@ -871,16 +887,20 @@ def _validate_effective_identity(
                 payload, f"{prefix}.requests[{index}].payload",
                 expected_image_count=(len(record_images)
                                       if isinstance(record_images, list) else None)))
-            if not _exact_contract_value(
-                    payload.get("raw_keys"), arm.config.get("request_payload_keys")):
+            raw_keys = payload.get("raw_keys")
+            if not _exact_contract_value(raw_keys, arm.config.get("request_payload_keys")):
                 violations.append(f"{prefix}.requests[{index}].payload.raw_keys does not match")
-            if "stop" in (payload.get("raw_keys") or []) or arm.config.get("stop_tokens") != []:
+            if (not isinstance(raw_keys, list)
+                    or any(type(key) is not str for key in raw_keys)):
+                violations.append(f"{prefix}.requests[{index}].payload.raw_keys is invalid")
+            elif "stop" in raw_keys or arm.config.get("stop_tokens") != []:
                 violations.append(f"{prefix}.requests[{index}].payload.stop contract is invalid")
             roles = payload.get("message_roles")
             if (not isinstance(roles, list) or len(roles) < 2 or roles[0] != "system"
                     or roles[1] != "user" or roles.count("system") != 1
-                    or any(role not in {"system", "user", "assistant", "tool"}
-                           for role in roles)):
+                    or any(type(role) is not str or role not in {
+                        "system", "user", "assistant", "tool"
+                    } for role in roles)):
                 violations.append(f"{prefix}.requests[{index}].payload.message_roles is invalid")
             images = request_record.get("images")
             if (not isinstance(images, list)
@@ -1060,14 +1080,17 @@ def validate_arm_result(
     if actual_pairs != expected_pairs:
         violations.append(f"{prefix} rows do not exactly match manifest clone_map")
     clone_ids = [pair[0] for pair in actual_pairs]
-    if len(clone_ids) != len(set(clone_ids)):
+    valid_clone_ids = all(type(clone_id) is str for clone_id in clone_ids)
+    if valid_clone_ids and len(clone_ids) != len(set(clone_ids)):
         violations.append(f"{prefix} clone_id values are not unique")
     actual_sources = [pair[1] for pair in actual_pairs]
-    if Counter(actual_sources) != Counter(source for _, source in expected_pairs):
+    valid_sources = all(type(source) is str for source in actual_sources)
+    if (not valid_sources
+            or Counter(actual_sources) != Counter(source for _, source in expected_pairs)):
         violations.append(f"{prefix} source_id multiplicities do not match clone_map")
     if tuple(actual_sources) != tuple(source for _, source in expected_pairs):
         violations.append(f"{prefix} source_id order does not match manifest clone_map")
-    if set(actual_sources) != set(arm.source_ids):
+    if valid_sources and set(actual_sources) != set(arm.source_ids):
         violations.append(f"{prefix} full source_id set does not match manifest")
     for index, row in enumerate(rows):
         violations.extend(_validate_row(block, arm, row, index))

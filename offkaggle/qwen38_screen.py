@@ -43,6 +43,7 @@ try:  # Direct execution puts offkaggle itself on sys.path.
         create_running_state,
         expectation_to_dict,
         production_replay_authority,
+        strict_json_loads,
         validate_block_quarantine,
         validate_block_results,
         validate_manifest_contract,
@@ -68,6 +69,7 @@ except ModuleNotFoundError:  # Importlib tests load this file outside the packag
         create_running_state,
         expectation_to_dict,
         production_replay_authority,
+        strict_json_loads,
         validate_block_quarantine,
         validate_block_results,
         validate_manifest_contract,
@@ -392,15 +394,19 @@ def summarize_block(
             read_errors.append(f"{arm.experimental_arm}: explicit result path is missing")
             continue
         try:
-            decoded = json.loads(_stable_file_identity(path)[0])
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            decoded = strict_json_loads(_stable_file_identity(path)[0])
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
             read_errors.append(
                 f"{arm.experimental_arm}: result_read_failed:{type(exc).__name__}")
             continue
         results[arm.experimental_arm] = decoded
+    try:
+        result_violations = validate_block_results(expectation, results, result_paths)
+    except (ArithmeticError, TypeError, ValueError) as exc:
+        result_violations = [f"result validation failed:{type(exc).__name__}"]
     violations = [
         *global_violations, *replay_violations, *read_errors,
-        *validate_block_results(expectation, results, result_paths),
+        *result_violations,
     ]
     if violations:
         status = (INELIGIBLE_STATUS if all(

@@ -2201,6 +2201,53 @@ def test_production_summarize_block_marks_unknown_remote_identity_ineligible(tmp
 
 
 @pytest.mark.parametrize("mutation", [
+    "seed_nan", "seed_infinity", "seed_negative_infinity", "raw_keys_integer",
+])
+def test_summarize_block_marks_malformed_rehashed_request_logs_invalid(
+    tmp_path: Path, mutation: str,
+) -> None:
+    screen = load_screen_module()
+    expectation, paths = _contracted_block(screen, tmp_path)
+    arm = expectation.arms[0]
+    result_path = paths[arm.experimental_arm]
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    evidence = result["identity"]["requests"]
+    log_path = Path(evidence["log_path"])
+    record = json.loads(log_path.read_text(encoding="ascii"))
+    if mutation == "seed_nan":
+        record["request"]["payload"]["seed"] = float("nan")
+    elif mutation == "seed_infinity":
+        record["request"]["payload"]["seed"] = float("inf")
+    elif mutation == "seed_negative_infinity":
+        record["request"]["payload"]["seed"] = float("-inf")
+    else:
+        record["request"]["payload"]["raw_keys"] = 7
+    raw = (json.dumps(
+        record, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ) + "\n").encode("ascii")
+    log_path.write_bytes(raw)
+    request_stat = log_path.stat()
+    evidence.update({
+        "rolling_sha256": hashlib.sha256(raw).hexdigest(),
+        "log_sha256": hashlib.sha256(raw).hexdigest(),
+        "log_device": request_stat.st_dev,
+        "log_inode": request_stat.st_ino,
+        "log_size": request_stat.st_size,
+        "log_mtime_ns": request_stat.st_mtime_ns,
+        "log_ctime_ns": request_stat.st_ctime_ns,
+        "log_nlink": request_stat.st_nlink,
+    })
+    result_path.write_text(json.dumps(result), encoding="utf-8")
+
+    summary = screen.summarize_block(expectation, paths)
+
+    assert summary["status"] == "invalid"
+    assert summary["promotion_ready"] is False
+    assert any("requests[0]" in item or "result validation failed" in item
+               for item in summary["violations"]), summary
+
+
+@pytest.mark.parametrize("mutation", [
     "promotion_mode", "purpose", "deadline_cancellation", "created_utc",
     "declared_root", "arm_set",
 ])

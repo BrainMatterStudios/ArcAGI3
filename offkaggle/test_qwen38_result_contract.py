@@ -816,6 +816,129 @@ def test_result_contract_revalidates_every_recorded_request_exactly(
     assert any("requests[0]" in item for item in violations), violations
 
 
+@pytest.mark.parametrize("mutation", [
+    "seed_nan", "seed_infinity", "seed_negative_infinity", "raw_keys_integer",
+    "request_timeout_nan", "image_width_infinity", "request_timeout_list",
+    "message_roles_nested", "message_content_kinds_integer",
+    "message_nested_schema_mapping", "transport_headers_integer",
+    "nested_role_list", "assistant_keys_mixed", "images_mapping",
+    "tool_names_mapping", "header_names_mapping",
+])
+def test_validate_arm_result_is_total_for_malformed_request_log_evidence(
+    tmp_path: Path, mutation: str,
+) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    arm = expectation.arms[0]
+    result = _result(contract, arm)
+    log_path = Path(result["identity"]["requests"]["log_path"])
+    record = json.loads(log_path.read_text(encoding="ascii"))
+    request = record["request"]
+    payload = request["payload"]
+    if mutation == "seed_nan":
+        payload["seed"] = float("nan")
+    elif mutation == "seed_infinity":
+        payload["seed"] = float("inf")
+    elif mutation == "seed_negative_infinity":
+        payload["seed"] = float("-inf")
+    elif mutation == "request_timeout_nan":
+        request["request_timeout_s"] = float("nan")
+    elif mutation == "image_width_infinity":
+        request["images"][0]["width"] = float("inf")
+    elif mutation == "request_timeout_list":
+        request["request_timeout_s"] = [900.0]
+    elif mutation == "raw_keys_integer":
+        payload["raw_keys"] = 7
+    elif mutation == "message_roles_nested":
+        payload["message_roles"] = ["system", "user", ["assistant"]]
+    elif mutation == "message_content_kinds_integer":
+        payload["message_content_kinds"] = 7
+    elif mutation == "message_nested_schema_mapping":
+        payload["message_nested_schema"] = {"schema": "invalid"}
+        payload["message_nested_schema_sha256"] = hashlib.sha256(json.dumps(
+            payload["message_nested_schema"], sort_keys=True, separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("ascii")).hexdigest()
+    elif mutation == "transport_headers_integer":
+        request["transport_header_names"] = 7
+    elif mutation == "nested_role_list":
+        payload["message_nested_schema"][0]["role"] = ["system"]
+        payload["message_roles"][0] = ["system"]
+    elif mutation == "assistant_keys_mixed":
+        payload["message_nested_schema"].append({
+            "role": "assistant", "keys": [1, "role"],
+            "content": {"kind": "text"}, "reasoning": {"kind": "absent"},
+            "tool_calls": {"kind": "absent"},
+        })
+        payload["message_roles"].append("assistant")
+        payload["message_content_kinds"].append("text")
+    elif mutation == "images_mapping":
+        request["images"] = {"width": 12, "height": 8, "png_bytes": 71}
+    elif mutation == "tool_names_mapping":
+        payload["tool_names"] = {"python": True}
+    else:
+        request["header_names"] = {"Content-Type": True}
+    if mutation in {"nested_role_list", "assistant_keys_mixed"}:
+        payload["message_nested_schema_sha256"] = hashlib.sha256(json.dumps(
+            payload["message_nested_schema"], sort_keys=True, separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("ascii")).hexdigest()
+    raw = (json.dumps(
+        record, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ) + "\n").encode("ascii")
+    log_path.write_bytes(raw)
+    request_stat = log_path.stat()
+    evidence = result["identity"]["requests"]
+    evidence.update({
+        "rolling_sha256": hashlib.sha256(raw).hexdigest(),
+        "log_sha256": hashlib.sha256(raw).hexdigest(),
+        "log_device": request_stat.st_dev,
+        "log_inode": request_stat.st_ino,
+        "log_size": request_stat.st_size,
+        "log_mtime_ns": request_stat.st_mtime_ns,
+        "log_ctime_ns": request_stat.st_ctime_ns,
+        "log_nlink": request_stat.st_nlink,
+    })
+
+    violations = contract.validate_arm_result(
+        expectation, arm, result, arm.result_root / "result.json")
+
+    assert any("requests[0]" in item for item in violations), violations
+
+
+def test_validate_arm_result_is_total_for_request_sample_status_container(
+    tmp_path: Path,
+) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    arm = expectation.arms[0]
+    result = _result(contract, arm)
+    result["identity"]["request_sample"]["tokens"]["visual_status"] = ["reported"]
+
+    violations = contract.validate_arm_result(
+        expectation, arm, result, arm.result_root / "result.json")
+
+    assert any("request_sample.tokens.visual_status" in item for item in violations)
+
+
+@pytest.mark.parametrize("mutation", ["clone_id_list", "source_id_list", "state_list"])
+def test_validate_arm_result_is_total_for_unhashable_row_fields(
+    tmp_path: Path, mutation: str,
+) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    arm = expectation.arms[0]
+    result = _result(contract, arm)
+    field = mutation.removesuffix("_list")
+    result["rows"][0][field] = [result["rows"][0][field]]
+
+    violations = contract.validate_arm_result(
+        expectation, arm, result, arm.result_root / "result.json")
+
+    assert any(f"rows[0].{field}" in item or "rows do not exactly match" in item
+               for item in violations), violations
+
+
 @pytest.mark.parametrize("role", ["transcript_path", "viewer_path"])
 def test_block_contract_rejects_same_arm_reused_file_evidence(
     tmp_path: Path, role: str,
