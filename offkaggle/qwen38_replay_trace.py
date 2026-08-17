@@ -75,6 +75,7 @@ _PUBLIC_SECRET_RE = re.compile(
     r"client[\s_-]*secret\s+is\s+(?:reusable[-_])?"
     r"(?:pass(?:word|wd)|secret|token|key)\b|"
     r"sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|"
+    r"AKIA[0-9A-Z]{16}|"
     r"(?:access[\s_-]*)?token\s*[:=])")
 _PUBLIC_HIGH_ENTROPY_RE = re.compile(
     r"(?<![A-Za-z0-9+/=_-])([A-Za-z0-9+/=_-]{32,})(?![A-Za-z0-9+/=_-])")
@@ -101,6 +102,7 @@ def _is_safe_identifier(value: object) -> bool:
         type(value) is str
         and _SAFE_IDENTIFIER_RE.fullmatch(value)
         and not value.lower().startswith("bearer")
+        and not _PUBLIC_SECRET_RE.search(value)
     )
 
 
@@ -630,6 +632,7 @@ def _string_value_sha256s(value: object) -> list[str]:
 
 def validate_corpus_document(
     value: object, *, public_synthetic_authority: object | None = None,
+    expected_public_synthetic_authority_sha256: object = None,
 ) -> dict[str, object]:
     """Validate the bounded local corpus without exposing protected content."""
     if (type(value) is not dict
@@ -670,7 +673,8 @@ def validate_corpus_document(
         _fail()
     if role == "public_synthetic":
         authority = public_synthetic_authority
-        if (type(authority) is not dict
+        if (not _is_digest(expected_public_synthetic_authority_sha256)
+                or type(authority) is not dict
                 or set(authority) != {
                     "schema_version", "authority_type", "corpus_sha256",
                     "allowed_string_sha256s",
@@ -682,14 +686,20 @@ def validate_corpus_document(
                 or authority.get("authority_type") != "audited_local_public_synthetic_v1"
                 or authority.get("corpus_sha256") != hashlib.sha256(corpus_bytes).hexdigest()
                 or authority.get("allowed_string_sha256s")
-                != _string_value_sha256s(value)):
+                != _string_value_sha256s(value)
+                or canonical_json_sha256(authority)
+                != expected_public_synthetic_authority_sha256):
             _fail()
-    elif public_synthetic_authority is not None:
+    elif (public_synthetic_authority is not None
+          or expected_public_synthetic_authority_sha256 is not None):
         _fail()
     return json.loads(corpus_bytes)
 
 
-def _corpus_projection(corpus: Mapping[str, object]) -> dict[str, object]:
+def _corpus_projection(
+    corpus: Mapping[str, object],
+    public_synthetic_authority_sha256: object = None,
+) -> dict[str, object]:
     prompts = []
     for prompt in corpus["prompts"]:  # type: ignore[index]
         prompts.append({
@@ -702,6 +712,9 @@ def _corpus_projection(corpus: Mapping[str, object]) -> dict[str, object]:
         "corpus_role": corpus["corpus_role"],
         "ordered_prompts": prompts,
         "corpus_sha256": canonical_json_sha256(corpus),
+        "public_synthetic_authority_sha256": (
+            public_synthetic_authority_sha256
+            if corpus["corpus_role"] == "public_synthetic" else None),
     }
 
 
@@ -769,13 +782,18 @@ def build_replay_manifest(
     corpus_document: object, *, model_identity: object,
     server_identity_v1: object, seeds: object,
     public_synthetic_authority: object | None = None,
+    expected_public_synthetic_authority_sha256: object = None,
     token_id_capture_authority: object | None = None,
     run_challenge_sha256: object = None,
     endpoint_fingerprint_sha256: object = None,
     receipt_public_key_v1: object = None,
 ) -> dict[str, object]:
     corpus = validate_corpus_document(
-        corpus_document, public_synthetic_authority=public_synthetic_authority)
+        corpus_document,
+        public_synthetic_authority=public_synthetic_authority,
+        expected_public_synthetic_authority_sha256=(
+            expected_public_synthetic_authority_sha256),
+    )
     if len(corpus["prompts"]) != REPLAY_PROMPT_COUNT:  # type: ignore[arg-type]
         _fail()
     model = _validate_model_identity(model_identity)
@@ -788,7 +806,8 @@ def build_replay_manifest(
             or server["chat_template_sha256"] != model["chat_template_sha256"]):
         _fail()
     exact_seeds = _validate_seeds(seeds)
-    projected = _corpus_projection(corpus)
+    projected = _corpus_projection(
+        corpus, expected_public_synthetic_authority_sha256)
     if (not _is_digest(run_challenge_sha256)
             or run_challenge_sha256 == ZERO_SHA256
             or not _is_digest(endpoint_fingerprint_sha256)
@@ -844,7 +863,10 @@ def build_replay_manifest(
 
 
 def _validate_projected_corpus(value: object) -> dict[str, object]:
-    keys = {"schema_version", "corpus_role", "ordered_prompts", "corpus_sha256"}
+    keys = {
+        "schema_version", "corpus_role", "ordered_prompts", "corpus_sha256",
+        "public_synthetic_authority_sha256",
+    }
     if (type(value) is not dict or set(value) != keys
             or any(type(key) is not str for key in value)
             or type(value.get("schema_version")) is not int
@@ -853,7 +875,11 @@ def _validate_projected_corpus(value: object) -> dict[str, object]:
             or value.get("corpus_role") not in _CORPUS_ROLES
             or type(value.get("ordered_prompts")) is not list
             or len(value["ordered_prompts"]) != REPLAY_PROMPT_COUNT
-            or not _is_digest(value.get("corpus_sha256"))):
+            or not _is_digest(value.get("corpus_sha256"))
+            or (value["corpus_role"] == "public_synthetic")
+            is not _is_digest(value.get("public_synthetic_authority_sha256"))
+            or (value["corpus_role"] != "public_synthetic"
+                and value.get("public_synthetic_authority_sha256") is not None)):
         _fail()
     ids: set[str] = set()
     for prompt in value["ordered_prompts"]:
@@ -1158,7 +1184,9 @@ def extract_exact_vllm_token_ids(
     }
 
 
-def _derive_outcome_class(response_payload: object) -> str:
+def _derive_outcome_class(
+    response_payload: object, *, request_payload: object,
+) -> str:
     if type(response_payload) is not dict:
         _fail()
     choices = response_payload.get("choices")
@@ -1189,6 +1217,12 @@ def _derive_outcome_class(response_payload: object) -> str:
     if tool_calls is not None:
         if (type(tool_calls) is not list or not 1 <= len(tool_calls) <= 8
                 or finish_reason != "tool_calls" or message.get("content") is not None):
+            return "parse_error"
+        try:
+            declared_request = _request_projection(request_payload)
+        except ReplayContractError:
+            return "parse_error"
+        if set(declared_request) != {"model", "messages", "tools", "tool_choice"}:
             return "parse_error"
         call_ids: set[str] = set()
         for call in tool_calls:
@@ -1225,11 +1259,15 @@ def _trace_claims_sha256(token_evidence: Mapping[str, object], outcome_class: st
     })
 
 
-def response_trace_claims_sha256(response_payload: object) -> str:
+def response_trace_claims_sha256(
+    request_payload: object, response_payload: object,
+) -> str:
     """Server/client shared digest of the exact content-minimized response claims."""
-    synthetic_request = {"stream": False, "return_token_ids": True}
-    evidence = extract_exact_vllm_token_ids(synthetic_request, response_payload)
-    return _trace_claims_sha256(evidence, _derive_outcome_class(response_payload))
+    evidence = extract_exact_vllm_token_ids(request_payload, response_payload)
+    return _trace_claims_sha256(
+        evidence,
+        _derive_outcome_class(response_payload, request_payload=request_payload),
+    )
 
 
 def _verified_session_payload(
@@ -1638,7 +1676,7 @@ def append_exact_trace_response(
     except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
         _fail()
     token_evidence = extract_exact_vllm_token_ids(request, response)
-    outcome_class = _derive_outcome_class(response)
+    outcome_class = _derive_outcome_class(response, request_payload=request)
     trace_claims_sha256 = _trace_claims_sha256(token_evidence, outcome_class)
     response_body_sha256 = hashlib.sha256(response_body).hexdigest()
     append_capability_sha256 = hashlib.sha256(
@@ -1835,10 +1873,16 @@ class ReplayCaptureSession:
         authority = (None if public_synthetic_authority_path is None
                      else _strict_json_file(Path(public_synthetic_authority_path)))
         corpus = validate_corpus_document(
-            _strict_json_file(Path(corpus_path)), public_synthetic_authority=authority)
+            _strict_json_file(Path(corpus_path)),
+            public_synthetic_authority=authority,
+            expected_public_synthetic_authority_sha256=manifest["corpus"][
+                "public_synthetic_authority_sha256"],
+        )
         if (canonical_json_sha256(corpus) != manifest["corpus"]["corpus_sha256"]
                 or not _exact_value(
-                    _corpus_projection(corpus)["ordered_prompts"],
+                    _corpus_projection(
+                        corpus, manifest["corpus"][
+                            "public_synthetic_authority_sha256"])["ordered_prompts"],
                     manifest["corpus"]["ordered_prompts"])):
             _fail()
         log = AtomicTraceLog(trace_dir, manifest["manifest_sha256"])
@@ -2184,6 +2228,8 @@ def main(argv: list[str] | None = None) -> int:
             public_synthetic_authority=_load_optional(
                 str(args.public_synthetic_authority)
                 if args.public_synthetic_authority is not None else None),
+            expected_public_synthetic_authority_sha256=manifest["corpus"][
+                "public_synthetic_authority_sha256"],
         )
         if canonical_json_sha256(corpus) != manifest["corpus"]["corpus_sha256"]:
             _fail()

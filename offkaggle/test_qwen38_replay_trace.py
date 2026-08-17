@@ -144,6 +144,8 @@ def _protected_corpus(count: int = 10) -> dict[str, object]:
 
 def _manifest_for_corpus(
     corpus: dict[str, object], *, capture_url: str = CAPTURE_URL,
+    public_synthetic_authority: dict[str, object] | None = None,
+    expected_public_synthetic_authority_sha256: str | None = None,
 ) -> dict[str, object]:
     return build_replay_manifest(
         corpus,
@@ -155,6 +157,9 @@ def _manifest_for_corpus(
         },
         server_identity_v1=_identity(),
         seeds=[17, 29, 43],
+        public_synthetic_authority=public_synthetic_authority,
+        expected_public_synthetic_authority_sha256=(
+            expected_public_synthetic_authority_sha256),
         token_id_capture_authority={
             "schema_version": 1,
             "authority_type": "audited_replay_token_ids_v1",
@@ -252,19 +257,7 @@ def _response_receipt(
 ):
     response = json.loads(response_body)
     request_sha256 = canonical_json_sha256(request)
-    choice = response["choices"][0]
-    trace_claims_sha256 = canonical_json_sha256({
-        "response_id": response["id"],
-        "choice_index": 0,
-        "raw_prompt_token_ids": response["prompt_token_ids"],
-        "raw_generated_token_ids": choice["token_ids"],
-        "finish_reason": choice["finish_reason"],
-        "usage": response["usage"],
-        "outcome_class": (
-            "success_tool_call" if choice["finish_reason"] == "tool_calls"
-            else "success_content"
-        ),
-    })
+    trace_claims_sha256 = replay.response_trace_claims_sha256(request, response)
     return receipt_crypto.sign_document_v1(RECEIPT_PRIVATE_KEY_HEX, {
         "schema_version": 1,
         "domain": "arc3-qwen38-response-receipt-v1",
@@ -614,6 +607,31 @@ def test_manifest_binds_exact_corpus_identity_arms_seeds_order_and_server() -> N
     assert positions == {"A": 30, "B": 30, "C": 30, "D": 30}
 
 
+def test_manifest_binds_parent_held_public_authority_commitment() -> None:
+    prompts = []
+    for index in range(10):
+        request = _base_request(index)
+        prompts.append({
+            "prompt_id": f"public-{index}",
+            "request_sha256": canonical_json_sha256(request),
+            "strata": {"game": "synthetic", "turn": "first",
+                       "prompt_length_quartile": (index % 4) + 1,
+                       "phase": "inspect"},
+            "request": request,
+        })
+    corpus = {"schema_version": 1, "corpus_role": "public_synthetic",
+              "prompts": prompts}
+    authority = _public_authority(corpus)
+    parent_commitment = canonical_json_sha256(authority)
+
+    manifest = _manifest_for_corpus(
+        corpus, public_synthetic_authority=authority,
+        expected_public_synthetic_authority_sha256=parent_commitment)
+
+    assert manifest["corpus"][
+        "public_synthetic_authority_sha256"] == parent_commitment
+
+
 def test_manifest_refuses_reversible_token_capture_without_explicit_audit_authority() -> None:
     corpus = _protected_corpus()
     with pytest.raises(ReplayContractError):
@@ -640,6 +658,49 @@ def test_manifest_and_response_refuse_unsafe_identifiers(bad_id: str) -> None:
     response["id"] = bad_id
     with pytest.raises(ReplayContractError):
         extract_exact_vllm_token_ids(_request(), response)
+
+
+@pytest.mark.parametrize("corpus_role", ["protected", "default"])
+@pytest.mark.parametrize("credential_id", [
+    "sk-abcdefgh123456",
+    "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+    "AKIAIOSFODNN7EXAMPLE",
+])
+def test_every_corpus_role_rejects_credential_bearing_identifiers(
+    corpus_role: str, credential_id: str,
+) -> None:
+    corpus = _protected_corpus()
+    corpus["corpus_role"] = corpus_role
+    corpus["prompts"][0]["prompt_id"] = credential_id
+    with pytest.raises(ReplayContractError):
+        validate_corpus_document(corpus)
+
+    corpus = _protected_corpus()
+    corpus["corpus_role"] = corpus_role
+    corpus["prompts"][0]["strata"]["game"] = credential_id
+    with pytest.raises(ReplayContractError):
+        validate_corpus_document(corpus)
+
+
+@pytest.mark.parametrize("credential_id", [
+    "sk-abcdefgh123456",
+    "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+    "AKIAIOSFODNN7EXAMPLE",
+])
+def test_response_ids_reject_credential_bearing_identifiers(
+    credential_id: str,
+) -> None:
+    response = _response()
+    response["id"] = credential_id
+    with pytest.raises(ReplayContractError):
+        extract_exact_vllm_token_ids(_request(), response)
+
+
+def test_response_identifier_policy_preserves_vllm_uuid_shape() -> None:
+    response = _response()
+    response["id"] = "chatcmpl-0123456789abcdef0123456789abcdef"
+    evidence = extract_exact_vllm_token_ids(_request(), response)
+    assert evidence["response_id"] == response["id"]
 
 
 @pytest.mark.parametrize("mutation", ["prompt", "copy", "reorder", "seed", "arm", "server"])
@@ -751,15 +812,21 @@ def test_public_synthetic_raw_capture_requires_separate_matching_authority() -> 
         }],
     }
     authority = _public_authority(corpus)
+    parent_commitment = canonical_json_sha256(authority)
 
     with pytest.raises(ReplayContractError):
         validate_corpus_document(corpus)
-    assert validate_corpus_document(corpus, public_synthetic_authority=authority)[
+    assert validate_corpus_document(
+        corpus, public_synthetic_authority=authority,
+        expected_public_synthetic_authority_sha256=parent_commitment,
+    )[
         "corpus_role"
     ] == "public_synthetic"
     authority["corpus_sha256"] = "b" * 64
     with pytest.raises(ReplayContractError):
-        validate_corpus_document(corpus, public_synthetic_authority=authority)
+        validate_corpus_document(
+            corpus, public_synthetic_authority=authority,
+            expected_public_synthetic_authority_sha256=parent_commitment)
 
 
 def test_public_synthetic_raw_request_must_match_its_declared_digest() -> None:
@@ -776,7 +843,10 @@ def test_public_synthetic_raw_request_must_match_its_declared_digest() -> None:
     authority = _public_authority(corpus)
 
     with pytest.raises(ReplayContractError):
-        validate_corpus_document(corpus, public_synthetic_authority=authority)
+        validate_corpus_document(
+            corpus, public_synthetic_authority=authority,
+            expected_public_synthetic_authority_sha256=canonical_json_sha256(
+                authority))
 
 
 @pytest.mark.parametrize("forbidden", [
@@ -800,7 +870,10 @@ def test_public_synthetic_capture_refuses_secrets_urls_env_and_backend_details(
     }
     authority = _public_authority(corpus)
     with pytest.raises(ReplayContractError):
-        validate_corpus_document(corpus, public_synthetic_authority=authority)
+        validate_corpus_document(
+            corpus, public_synthetic_authority=authority,
+            expected_public_synthetic_authority_sha256=canonical_json_sha256(
+                authority))
 
 
 def test_atomic_hash_chained_trace_round_trip_contains_only_allowlisted_evidence(
@@ -976,6 +1049,11 @@ def test_real_process_capture_all_uses_one_signed_session_for_all_120_rows(
             response_count += 1
             response = _response()
             response["id"] = f"chatcmpl-process-{response_count:03d}"
+            response["choices"][0]["finish_reason"] = "tool_calls"
+            response["choices"][0]["message"] = {
+                "role": "assistant", "content": None,
+                "tool_calls": [_response_tool_call()],
+            }
         return Upstream(_response_body(response))
 
     monkeypatch.setattr(replay_serve.urllib.request, "urlopen", fake_upstream)
@@ -1047,6 +1125,7 @@ def test_real_process_capture_all_uses_one_signed_session_for_all_120_rows(
     )
     assert [records[index]["sequence"] for index in (0, 1, 119)] == [0, 1, 119]
     assert len({row["record"]["session_id"] for row in records}) == 1
+    assert {row["record"]["outcome_class"] for row in records} == {"parse_error"}
     assert response_count == 120
     assert persistence_count == 121
 
@@ -1317,7 +1396,9 @@ def test_public_synthetic_exact_schema_accepts_data_image_and_rejects_unknown_fi
     }
     authority = _public_authority(corpus)
     assert validate_corpus_document(
-        corpus, public_synthetic_authority=authority)["corpus_role"] == "public_synthetic"
+        corpus, public_synthetic_authority=authority,
+        expected_public_synthetic_authority_sha256=canonical_json_sha256(authority),
+    )["corpus_role"] == "public_synthetic"
 
     for field in ("request_headers", "credentials", "access_token",
                   "environment_variables", "unexpected"):
@@ -1328,7 +1409,9 @@ def test_public_synthetic_exact_schema_accepts_data_image_and_rejects_unknown_fi
         mutated_authority = _public_authority(mutated)
         with pytest.raises(ReplayContractError):
             validate_corpus_document(
-                mutated, public_synthetic_authority=mutated_authority)
+                mutated, public_synthetic_authority=mutated_authority,
+                expected_public_synthetic_authority_sha256=canonical_json_sha256(
+                    mutated_authority))
 
 
 def test_public_synthetic_requires_explicit_audited_string_allowlist() -> None:
@@ -1349,7 +1432,126 @@ def test_public_synthetic_requires_explicit_audited_string_allowlist() -> None:
     }
     with pytest.raises(ReplayContractError):
         validate_corpus_document(
-            corpus, public_synthetic_authority=legacy_authority)
+            corpus, public_synthetic_authority=legacy_authority,
+            expected_public_synthetic_authority_sha256=canonical_json_sha256(
+                legacy_authority))
+
+
+def test_public_synthetic_authority_without_parent_commitment_is_not_trusted() -> None:
+    request = _base_request()
+    corpus = {
+        "schema_version": 1, "corpus_role": "public_synthetic",
+        "prompts": [{
+            "prompt_id": "public-1", "request_sha256": canonical_json_sha256(request),
+            "strata": {"game": "synthetic", "turn": "first",
+                       "prompt_length_quartile": 1, "phase": "inspect"},
+            "request": request,
+        }],
+    }
+    with pytest.raises(ReplayContractError):
+        validate_corpus_document(
+            corpus, public_synthetic_authority=_public_authority(corpus))
+
+
+def test_parent_commitment_rejects_fresh_self_authority_for_changed_corpus() -> None:
+    approved_request = _base_request()
+    approved_corpus = {
+        "schema_version": 1, "corpus_role": "public_synthetic",
+        "prompts": [{
+            "prompt_id": "public-1",
+            "request_sha256": canonical_json_sha256(approved_request),
+            "strata": {"game": "synthetic", "turn": "first",
+                       "prompt_length_quartile": 1, "phase": "inspect"},
+            "request": approved_request,
+        }],
+    }
+    approved_authority = _public_authority(approved_corpus)
+    parent_commitment = canonical_json_sha256(approved_authority)
+
+    changed_corpus = copy.deepcopy(approved_corpus)
+    changed_request = changed_corpus["prompts"][0]["request"]
+    changed_request["messages"][0]["content"] = "changed synthetic payload"
+    changed_corpus["prompts"][0]["request_sha256"] = canonical_json_sha256(
+        changed_request)
+    changed_authority = _public_authority(changed_corpus)
+
+    with pytest.raises(ReplayContractError):
+        validate_corpus_document(
+            changed_corpus,
+            public_synthetic_authority=changed_authority,
+            expected_public_synthetic_authority_sha256=parent_commitment,
+        )
+
+
+@pytest.mark.parametrize("changed_content", [
+    "password is hunter2",
+    "api key is value-123",
+    "authorization token dXNlcjpwYXNz",
+])
+def test_parent_commitment_rejects_alternate_credential_strings(
+    changed_content: str,
+) -> None:
+    approved_request = _base_request()
+    approved_corpus = {
+        "schema_version": 1, "corpus_role": "public_synthetic",
+        "prompts": [{
+            "prompt_id": "public-1",
+            "request_sha256": canonical_json_sha256(approved_request),
+            "strata": {"game": "synthetic", "turn": "first",
+                       "prompt_length_quartile": 1, "phase": "inspect"},
+            "request": approved_request,
+        }],
+    }
+    approved_authority = _public_authority(approved_corpus)
+    parent_commitment = canonical_json_sha256(approved_authority)
+    changed_corpus = copy.deepcopy(approved_corpus)
+    changed_request = changed_corpus["prompts"][0]["request"]
+    changed_request["messages"][0]["content"] = changed_content
+    changed_corpus["prompts"][0]["request_sha256"] = canonical_json_sha256(
+        changed_request)
+
+    with pytest.raises(ReplayContractError):
+        validate_corpus_document(
+            changed_corpus,
+            public_synthetic_authority=_public_authority(changed_corpus),
+            expected_public_synthetic_authority_sha256=parent_commitment,
+        )
+
+
+def test_parent_commitment_rejects_secret_encoded_in_raw_rgb_pixels() -> None:
+    approved_request = _base_request()
+    approved_corpus = {
+        "schema_version": 1, "corpus_role": "public_synthetic",
+        "prompts": [{
+            "prompt_id": "public-1",
+            "request_sha256": canonical_json_sha256(approved_request),
+            "strata": {"game": "synthetic", "turn": "first",
+                       "prompt_length_quartile": 1, "phase": "inspect"},
+            "request": approved_request,
+        }],
+    }
+    approved_authority = _public_authority(approved_corpus)
+    parent_commitment = canonical_json_sha256(approved_authority)
+    pixel_secret = b"password=hunter2"
+    padded_pixels = pixel_secret + b"\x00" * ((-len(pixel_secret)) % 3)
+    secret_image = _png_data_url_from_chunks([
+        (b"IDAT", zlib.compress(b"\x00" + padded_pixels)),
+        (b"IEND", b""),
+    ], width=len(padded_pixels) // 3, color_type=2)
+    changed_corpus = copy.deepcopy(approved_corpus)
+    changed_request = changed_corpus["prompts"][0]["request"]
+    changed_request["messages"][0]["content"] = [{
+        "type": "image_url", "image_url": {"url": secret_image},
+    }]
+    changed_corpus["prompts"][0]["request_sha256"] = canonical_json_sha256(
+        changed_request)
+
+    with pytest.raises(ReplayContractError):
+        validate_corpus_document(
+            changed_corpus,
+            public_synthetic_authority=_public_authority(changed_corpus),
+            expected_public_synthetic_authority_sha256=parent_commitment,
+        )
 
 
 @pytest.mark.parametrize("attack", ["manifest_symlink", "corpus_hardlink", "sidecar"])
@@ -1384,7 +1586,7 @@ def test_safe_preflight_rejects_symlink_hardlink_and_sidecar_files(
         )
 
 
-def test_outcome_is_derived_from_response_and_cannot_be_caller_overridden(tmp_path: Path) -> None:
+def test_outcome_is_request_aware_and_cannot_be_caller_overridden(tmp_path: Path) -> None:
     def tool_response(_count: int):
         response = _response()
         response["choices"][0]["finish_reason"] = "tool_calls"
@@ -1398,7 +1600,7 @@ def test_outcome_is_derived_from_response_and_cannot_be_caller_overridden(tmp_pa
 
     manifest, session, _calls = _capture_session(tmp_path, response_factory=tool_response)
     envelope = session.capture(0, _request_for_order(manifest, 0))
-    assert envelope["record"]["outcome_class"] == "success_tool_call"
+    assert envelope["record"]["outcome_class"] == "parse_error"
     with pytest.raises(TypeError):
         session.capture(1, _request_for_order(manifest, 1), outcome_class="success_content")
 
@@ -1730,6 +1932,7 @@ def test_public_synthetic_secret_policy_keeps_benign_discussion(
 @pytest.mark.parametrize("secret_id", [
     "sk-abcdefgh123456",
     "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+    "AKIAIOSFODNN7EXAMPLE",
 ])
 def test_public_synthetic_policy_scans_tool_call_identifiers(secret_id: str) -> None:
     request = {
@@ -1765,7 +1968,10 @@ def test_public_synthetic_policy_scans_corpus_identifiers(field: str) -> None:
               "prompts": [prompt]}
     authority = _public_authority(corpus)
     with pytest.raises(ReplayContractError):
-        validate_corpus_document(corpus, public_synthetic_authority=authority)
+        validate_corpus_document(
+            corpus, public_synthetic_authority=authority,
+            expected_public_synthetic_authority_sha256=canonical_json_sha256(
+                authority))
 
 
 def test_outcome_derivation_parses_tool_arguments_and_finish_reason_consistency() -> None:
@@ -1776,21 +1982,25 @@ def test_outcome_derivation_parses_tool_arguments_and_finish_reason_consistency(
         "tool_calls": [{"id": "call-1", "type": "function",
                         "function": {"name": "python", "arguments": "{"}}],
     }
-    assert replay._derive_outcome_class(malformed) == "parse_error"
+    assert replay._derive_outcome_class(
+        malformed, request_payload=_base_request()) == "parse_error"
 
     inconsistent = copy.deepcopy(malformed)
     inconsistent["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = "{}"
     inconsistent["choices"][0]["finish_reason"] = "stop"
-    assert replay._derive_outcome_class(inconsistent) == "parse_error"
+    assert replay._derive_outcome_class(
+        inconsistent, request_payload=_base_request()) == "parse_error"
 
     truncated_empty = _response()
     truncated_empty["choices"][0]["finish_reason"] = "length"
     truncated_empty["choices"][0]["message"]["content"] = ""
-    assert replay._derive_outcome_class(truncated_empty) == "parse_error"
+    assert replay._derive_outcome_class(
+        truncated_empty, request_payload=_base_request()) == "parse_error"
 
     filtered_content = _response()
     filtered_content["choices"][0]["finish_reason"] = "content_filter"
-    assert replay._derive_outcome_class(filtered_content) == "parse_error"
+    assert replay._derive_outcome_class(
+        filtered_content, request_payload=_base_request()) == "parse_error"
 
 
 @pytest.mark.parametrize("finish_reason", [
@@ -1808,7 +2018,8 @@ def test_every_finish_reason_with_missing_or_malformed_message_is_parse_error(
         response["choices"][0]["message"] = {
             "null": None, "list": [], "string": "malformed",
         }[malformation]
-    assert replay._derive_outcome_class(response) == "parse_error"
+    assert replay._derive_outcome_class(
+        response, request_payload=_base_request()) == "parse_error"
 
 
 def _response_tool_call(call_id: str = "call-1") -> dict[str, object]:
@@ -1816,6 +2027,57 @@ def _response_tool_call(call_id: str = "call-1") -> dict[str, object]:
         "id": call_id, "type": "function",
         "function": {"name": "python", "arguments": "{\"code\":\"print(1)\"}"},
     }
+
+
+def _declared_tool_request() -> dict[str, object]:
+    request = _base_request()
+    request["tools"] = [_scored_tool()]
+    request["tool_choice"] = "auto"
+    return request
+
+
+@pytest.mark.parametrize(("request_mutation", "expected"), [
+    ("no_tools", "parse_error"),
+    ("mismatched_declaration", "parse_error"),
+    ("declared_python", "success_tool_call"),
+])
+def test_tool_call_outcome_requires_exact_request_declaration(
+    request_mutation: str, expected: str,
+) -> None:
+    request = _base_request()
+    if request_mutation != "no_tools":
+        request["tools"] = [_scored_tool()]
+        request["tool_choice"] = "auto"
+    if request_mutation == "mismatched_declaration":
+        request["tools"][0]["function"]["name"] = "other"
+    response = _response()
+    response["choices"][0]["finish_reason"] = "tool_calls"
+    response["choices"][0]["message"] = {
+        "role": "assistant", "content": None,
+        "tool_calls": [_response_tool_call()],
+    }
+
+    assert replay._derive_outcome_class(
+        response, request_payload=request) == expected
+
+
+def test_server_and_client_share_request_aware_tool_call_claims() -> None:
+    request = _declared_tool_request()
+    controlled_request = {
+        **request, "stream": False, "return_token_ids": True,
+        "chat_template_kwargs": {"enable_thinking": True},
+        "temperature": 0.6, "top_p": 0.95, "top_k": 20, "seed": 17,
+    }
+    response = _response()
+    response["choices"][0]["finish_reason"] = "tool_calls"
+    response["choices"][0]["message"] = {
+        "role": "assistant", "content": None,
+        "tool_calls": [_response_tool_call()],
+    }
+
+    digest = replay.response_trace_claims_sha256(controlled_request, response)
+    evidence = extract_exact_vllm_token_ids(controlled_request, response)
+    assert digest == replay._trace_claims_sha256(evidence, "success_tool_call")
 
 
 @pytest.mark.parametrize(("message", "finish_reason"), [
@@ -1840,7 +2102,8 @@ def test_outcome_requires_exact_assistant_message_schema(
     response = _response()
     response["choices"][0]["message"] = message
     response["choices"][0]["finish_reason"] = finish_reason
-    assert replay._derive_outcome_class(response) == "parse_error"
+    assert replay._derive_outcome_class(
+        response, request_payload=_base_request()) == "parse_error"
 
 
 @pytest.mark.parametrize("arguments", [
@@ -1854,6 +2117,7 @@ def test_outcome_requires_exact_assistant_message_schema(
     "{\"code\":\"\\n\"}",
 ])
 def test_success_tool_call_requires_exact_python_code_arguments(arguments: str) -> None:
+    request = _declared_tool_request()
     response = _response()
     response["choices"][0]["finish_reason"] = "tool_calls"
     response["choices"][0]["message"] = {
@@ -1863,11 +2127,13 @@ def test_success_tool_call_requires_exact_python_code_arguments(arguments: str) 
             "function": {"name": "python", "arguments": arguments},
         }],
     }
-    assert replay._derive_outcome_class(response) == "parse_error"
+    assert replay._derive_outcome_class(
+        response, request_payload=request) == "parse_error"
 
     response["choices"][0]["message"]["tool_calls"][0]["function"][
         "arguments"] = "{\"code\":\"print(1)\"}"
-    assert replay._derive_outcome_class(response) == "success_tool_call"
+    assert replay._derive_outcome_class(
+        response, request_payload=request) == "success_tool_call"
 
 
 def test_safe_read_rejects_symlinked_ancestor(tmp_path: Path) -> None:

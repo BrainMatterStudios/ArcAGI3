@@ -246,7 +246,9 @@ def test_server_issues_durable_session_and_signed_sequence_consuming_response_re
                      "finish_reason": "stop", "token_ids": [20]}],
         "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
     }, sort_keys=True, separators=(",", ":")).encode("ascii")
-    request_body = b'{"model":"synthetic"}'
+    request_body = json.dumps({
+        "model": "synthetic", "stream": False, "return_token_ids": True,
+    }, sort_keys=True, separators=(",", ":")).encode("ascii")
     request_sha256 = hashlib.sha256(request_body).hexdigest()
     correlation = canonical_json_sha256({
         "domain": "arc3-qwen38-request-correlation-v2",

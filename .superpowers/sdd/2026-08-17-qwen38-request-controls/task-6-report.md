@@ -546,3 +546,139 @@ Fresh five-suite regression:
 
 Changed-file `py_compile`, Ruff, and repository whitespace checks passed. No
 network, GPU, Modal, Kaggle, deployment, shared-state write, or push occurred.
+
+---
+
+# Task 6 report — round 5 anchored authority and request-linked tool outcomes
+
+## Status and scope
+
+Closed every finding in the frozen round-5 review of commit `5e4fb7e`. This
+round changed:
+
+- `offkaggle/qwen38_replay_trace.py`
+- `offkaggle/test_qwen38_replay_trace.py`
+- `offkaggle/modal_vllm_serve_qwen38.py`, only to pass the already available
+  decoded request into the shared trace-claims calculation
+- `offkaggle/test_qwen38_server_identity.py`, only to keep the signed-server
+  integration fixture on the exact replay request shape
+- this report
+
+The Modal hunk preserves all Task 7 transport-gate behavior. Existing dirty
+ledger, result, and harness-artifact paths remain untouched.
+
+## Round-5 closure
+
+### Independent public-synthetic trust root
+
+- Public-synthetic validation now requires a separately supplied expected
+  SHA-256 of the exact authority document. Exact equality is checked before
+  the authority can authorize the corpus; changing the corpus and generating
+  a matching new authority no longer passes under the parent-held digest.
+- The manifest freezes that authority digest, validates its role-dependent
+  presence, and requires the same digest again when loading the corpus for
+  preflight or capture. The chain is therefore parent-held expected manifest
+  digest -> immutable manifest -> frozen authority digest -> exact authority
+  -> exact raw corpus digest. No production helper creates or blesses an
+  authority from a candidate corpus.
+- Attacks using `password is hunter2`, `api key is value-123`, an authorization
+  token string, and `password=hunter2` encoded directly in valid RGB pixel
+  bytes all reject when paired with a freshly generated attacker authority.
+  PNG semantic secret-scanning is unnecessary because the independent
+  commitment pins the exact audited corpus bytes.
+- Older public-synthetic manifests and authorities without this parent-held
+  commitment are intentionally incompatible and must be rebuilt after audit.
+
+### Every persisted identifier channel
+
+- The common identifier validator now rejects recognized credential forms for
+  all corpus roles, projected prompt/game identifiers, request-history tool
+  IDs, response IDs, and stored trace identifiers. It includes the standard
+  AWS access-key shape `AKIA` plus 16 uppercase alphanumeric characters, as
+  well as the existing OpenAI/GitHub forms.
+- The identifier policy intentionally uses exact credential patterns rather
+  than the public-text entropy heuristic, so normal vLLM UUID-shaped response
+  IDs remain valid.
+
+### Request-linked tool-call outcomes and signed claims
+
+- Outcome derivation now receives the originating request. A response tool
+  call is `success_tool_call` only when the exact request projection validates
+  and contains the exact Python tool declaration plus `tool_choice="auto"`.
+  No-tools and mismatched-declaration responses become `parse_error`; the
+  valid declared-Python case remains successful.
+- The client append path and server receipt path call the same request-aware
+  trace-claims helper. The server passes the decoded canonical request body,
+  so the signed receipt and client recomputation cannot disagree.
+- The real proxy/process integration exercised all 120 responses as
+  unsolicited Python calls and verified that every signed, captured row was
+  `parse_error` while the one-session sequence and durability properties
+  remained intact.
+
+## Fresh RED evidence
+
+The first parent-trust and identifier attack batch failed before production
+changes:
+
+```text
+7 failed, 168 deselected
+```
+
+The separate changed-corpus/fresh-authority attack failed before exact
+parent-digest equality was added:
+
+```text
+1 failed, 175 deselected
+```
+
+The first centralized identifier implementation overreached into the public
+text entropy heuristic; a realistic vLLM UUID-shaped response ID caught that
+false positive before the implementation was narrowed:
+
+```text
+1 failed, 177 deselected
+```
+
+After reading the frozen review, the exact AWS and request-linkage attacks
+failed while the already implemented alternate-string and RGB-pixel trust-root
+attacks passed:
+
+```text
+7 failed, 4 passed, 178 deselected
+```
+
+## Final GREEN and verification evidence
+
+Frozen-review focused attack selection:
+
+```text
+11 passed, 178 deselected
+```
+
+Real 120-row proxy/capture integration with unsolicited tool responses:
+
+```text
+1 passed, 188 deselected
+```
+
+Complete Task 6 replay suite:
+
+```text
+.venv/bin/python -m pytest -q offkaggle/test_qwen38_replay_trace.py
+190 passed in 20.95s
+```
+
+Fresh five-suite regression:
+
+```text
+.venv/bin/python -m pytest -q \
+  offkaggle/test_qwen38_replay_trace.py \
+  offkaggle/test_qwen38_request_controls.py \
+  offkaggle/test_qwen38_result_contract.py \
+  offkaggle/test_qwen38_server_identity.py \
+  offkaggle/test_offkaggle.py
+510 passed in 26.17s
+```
+
+Changed-file `py_compile`, Ruff, and repository whitespace checks passed. No
+network, GPU, Modal, Kaggle, deployment, shared-state write, or push occurred.

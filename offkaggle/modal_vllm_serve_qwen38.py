@@ -686,7 +686,8 @@ def _auth_proxy_handler(
                                 "request_correlation_id": request_correlation,
                                 "response_id": response_id,
                                 "response_body_sha256": hashlib.sha256(data).hexdigest(),
-                                "trace_claims_sha256": response_trace_claims_sha256(parsed),
+                                "trace_claims_sha256": response_trace_claims_sha256(
+                                    json.loads(body), parsed),
                                 "append_capability_sha256": "",
                                 "server_identity_sha256": session_payload[
                                     "server_identity_sha256"],
