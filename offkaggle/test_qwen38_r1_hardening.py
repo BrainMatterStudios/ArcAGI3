@@ -315,13 +315,68 @@ def test_endpoint_reader_consumes_text_wrapper_buffered_lines(capsys) -> None:
     assert "first line" in capsys.readouterr().err
 
 
+def test_endpoint_reader_accepts_exact_rich_wrapped_launch_records() -> None:
+    class Process:
+        stdout = io.StringIO(
+            "\x1b[32m✓ Initialized. View run at \x1b[0m\r\n"
+            "\x1b[4mhttps://modal.com/apps/workspace/main/"
+            f"{APP_ID}\x1b[0m\r\n"
+            "\x1b[2m└── \x1b[0m\x1b[32m🔨 Created web function "
+            "serve_replay => \x1b[0m\r\n"
+            "    \x1b[35mhttps://owner--real-capture.modal\x1b[0m\r\n"
+            "    \x1b[35m.run\x1b[0m\r\n")
+
+        def poll(self):
+            return None
+
+    run = orchestrate._Run("display-name")
+
+    endpoint = orchestrate._read_modal_endpoint(Process(), run, timeout_s=1)
+
+    assert run.app_id == APP_ID
+    assert endpoint == "https://owner--real-capture.modal.run/v1"
+
+
+@pytest.mark.parametrize(
+    "endpoint_lines",
+    [
+        ["https://owner--real-capture.modal.run"],
+        ["https://owner--real-cap", "ture.modal.run"],
+        ["https://owner--real-capture.modal", ".run"],
+    ],
+)
+def test_endpoint_reader_accepts_no_wrap_and_arbitrary_host_wraps(
+    endpoint_lines: list[str],
+) -> None:
+    output = (
+        "Initialized. View run at \r\n"
+        "https://modal.com/apps/workspace/main/\r\n"
+        f"{APP_ID}\r\n"
+        "Created web function serve_replay => \r\n"
+        + "".join(f"    {line}\r\n" for line in endpoint_lines)
+    )
+
+    class Process:
+        stdout = io.StringIO(output)
+
+        def poll(self):
+            return None
+
+    endpoint = orchestrate._read_modal_endpoint(
+        Process(), orchestrate._Run("display-name"), timeout_s=1,
+    )
+
+    assert endpoint == "https://owner--real-capture.modal.run/v1"
+
+
 def test_endpoint_reader_binds_id_and_endpoint_to_modal_launch_records() -> None:
     real_app_id = "ap-REALX1234567890abcdef1"
 
     class Process:
         stdout = io.StringIO(
             "remote text https://decoy--model.modal.run\n"
-            f"Initialized. {DECOY_APP_ID} View run at "
+            f"remote text {DECOY_APP_ID}\n"
+            "Initialized. View run at "
             f"https://modal.com/apps/{real_app_id}\n"
             "Created web function other => https://other--fn.modal.run\n"
             "Created web function serve_replay => "
@@ -356,6 +411,108 @@ def test_endpoint_reader_discards_exact_serve_endpoint_seen_before_app_id() -> N
 
     assert run.app_id == APP_ID
     assert endpoint == "https://owner--real-capture.modal.run/v1"
+
+
+@pytest.mark.parametrize(
+    "poisoned_output",
+    [
+        (
+            "UNTRUSTED REMOTE LOG: View run at "
+            f"https://modal.com/apps/{APP_ID}\r\n"
+            "Created web function serve_replay => "
+            "https://attacker--spoof.modal.run\r\n"
+        ),
+        (
+            f"Initialized. {DECOY_APP_ID} View run at "
+            f"https://modal.com/apps/{APP_ID}\r\n"
+            "Created web function serve_replay => "
+            "https://attacker--spoof.modal.run\r\n"
+        ),
+        (
+            f"Initialized. View run at https://modal.com/apps/{APP_ID}\r\n"
+            "UNTRUSTED REMOTE LOG: Created web function serve_replay => "
+            "https://attacker--spoof.modal.run\r\n"
+        ),
+    ],
+)
+def test_endpoint_reader_rejects_labels_embedded_in_untrusted_log_text(
+    poisoned_output: str,
+) -> None:
+    class Process:
+        stdout = io.StringIO(poisoned_output)
+
+        def poll(self):
+            return 1
+
+    with pytest.raises(RuntimeError, match="before publishing an endpoint"):
+        orchestrate._read_modal_endpoint(
+            Process(), orchestrate._Run("display-name"), timeout_s=1,
+        )
+
+
+@pytest.mark.parametrize(
+    "poisoned_output",
+    [
+        (
+            "Initialized. View run at \r\n"
+            + "x" * 3000 + "\r\n"
+            + f"https://modal.com/apps/workspace/main/{APP_ID}\r\n"
+            + "Created web function serve_replay => "
+            + "https://owner--real-capture.modal.run\r\n"
+        ),
+        (
+            "Initialized. View run at \r\n"
+            "    \r\n"
+            "    \r\n"
+            "    \r\n"
+            "    \r\n"
+            f"https://modal.com/apps/workspace/main/{APP_ID}\r\n"
+            "Created web function serve_replay => "
+            "https://owner--real-capture.modal.run\r\n"
+        ),
+        (
+            f"Initialized. View run at https://modal.com/apps/{APP_ID}\r\n"
+            "Created web function serve_replay => \r\n"
+            + "https://owner--" + "x" * 3000 + "\r\n"
+            + "https://owner--real-capture.modal.run\r\n"
+        ),
+        (
+            "Initialized. View run at \r\n"
+            "https://modal.com/apps/workspace/main/\r\n"
+            "Created web function other => https://decoy--fn.modal.run\r\n"
+            f"{APP_ID}\r\n"
+            "Created web function serve_replay => "
+            "https://owner--real-capture.modal.run\r\n"
+        ),
+        (
+            f"Initialized. View run at https://modal.com/apps/{APP_ID}\r\n"
+            "Created web function serve_replay => \r\n"
+            "https://owner--real-\r\n"
+            "Created web function other => https://decoy--fn.modal.run\r\n"
+            "capture.modal.run\r\n"
+        ),
+        (
+            "Initialized. View run at \r\n"
+            "https://modal.com/apps/decoy/ap-short\r\n"
+            f"https://modal.com/apps/workspace/main/{APP_ID}\r\n"
+            "Created web function serve_replay => "
+            "https://owner--real-capture.modal.run\r\n"
+        ),
+    ],
+)
+def test_endpoint_reader_fails_closed_on_overflow_decoys_and_interleaving(
+    poisoned_output: str,
+) -> None:
+    class Process:
+        stdout = io.StringIO(poisoned_output)
+
+        def poll(self):
+            return 1
+
+    with pytest.raises(RuntimeError, match="before publishing an endpoint"):
+        orchestrate._read_modal_endpoint(
+            Process(), orchestrate._Run("display-name"), timeout_s=1,
+        )
 
 
 def test_run_rejects_non_modal_app_id_shape() -> None:

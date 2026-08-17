@@ -22,16 +22,25 @@ from offkaggle.qwen38_r1_capture import prepare_capture_bundle_v1
 
 _APP_ID_TEXT = r"ap-[a-zA-Z0-9]{22}"
 _APP_ID = re.compile(_APP_ID_TEXT)
-_VIEW_RUN_APP_ID = re.compile(
-    rf"View run at[^\r\n]*?https://modal\.com/apps/"
-    rf"(?:[a-zA-Z0-9._~-]+/)*(?P<app_id>{_APP_ID_TEXT})"
-    r"(?=[/?#\s\x1b]|$)"
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_VIEW_RUN_LABEL = re.compile(
+    r"^\s*(?:[✓✔]\s*)?Initialized\.\s+View run at(?=\s|$)"
 )
-_SERVE_REPLAY_ENDPOINT = re.compile(
-    r"Created web function serve_replay\s*=>[^\r\n]*?"
+_CREATED_WEB_FUNCTION_LABEL = re.compile(
+    r"^\s*(?:(?:├──|└──)\s*)?(?:🔨\s*)?Created web function\s+"
+    r"(?P<function>[a-zA-Z0-9_.-]+)\s*=>"
+)
+_VIEW_RUN_URL = re.compile(
+    rf"https://modal\.com/apps/(?:[a-zA-Z0-9._~-]+/)*"
+    rf"(?P<app_id>{_APP_ID_TEXT})/?"
+)
+_SERVE_REPLAY_URL = re.compile(
     r"(?P<endpoint>https://[a-zA-Z0-9-]+\.modal\.run)"
-    r"(?=[/\s\x1b]|$)"
 )
+_VIEW_RUN_URL_PREFIX = "https://modal.com/apps/"
+_SERVE_REPLAY_URL_PREFIX = "https://"
+_MAX_LAUNCH_RECORD_LINES = 4
+_MAX_LAUNCH_RECORD_CHARS = 2048
 _EXPECTED_MODEL_ID = "Qwen/Qwen3.8-27B-FP8"
 _STARTUP_BUDGET_S = 45 * 60
 _READINESS_ATTEMPT_TIMEOUT_S = 5.0
@@ -198,6 +207,97 @@ class _Run:
                     raise SystemExit(128 + pending_signal)
 
 
+class _ModalLaunchRecordParser:
+    """Parse only tightly bounded, explicitly labelled Modal launch records."""
+
+    def __init__(self, run: _Run) -> None:
+        self._run = run
+        self._kind: str | None = None
+        self._value = ""
+        self._lines = 0
+        self._chars = 0
+
+    def _reset(self) -> None:
+        self._kind = None
+        self._value = ""
+        self._lines = 0
+        self._chars = 0
+
+    @staticmethod
+    def _has_viable_prefix(value: str, fixed_prefix: str) -> bool:
+        if len(value) < len(fixed_prefix):
+            return fixed_prefix.startswith(value)
+        return value.startswith(fixed_prefix)
+
+    def _consume_fragment(self, fragment: str) -> str | None:
+        if self._kind is None:
+            return None
+        self._lines += 1
+        self._chars += len(fragment)
+        if (self._lines > _MAX_LAUNCH_RECORD_LINES
+                or self._chars > _MAX_LAUNCH_RECORD_CHARS):
+            self._reset()
+            return None
+
+        self._value += re.sub(r"\s+", "", fragment)
+        if self._kind == "view":
+            if not self._has_viable_prefix(
+                self._value, _VIEW_RUN_URL_PREFIX,
+            ):
+                self._reset()
+                return None
+            match = _VIEW_RUN_URL.fullmatch(self._value)
+            if match is not None:
+                self._run.record_app_id(match.group("app_id"))
+                self._reset()
+            return None
+
+        if not self._has_viable_prefix(
+            self._value, _SERVE_REPLAY_URL_PREFIX,
+        ):
+            self._reset()
+            return None
+        match = _SERVE_REPLAY_URL.fullmatch(self._value)
+        if match is None:
+            return None
+        endpoint = match.group("endpoint") + "/v1"
+        self._reset()
+        return endpoint
+
+    def feed(self, raw_line: str) -> str | None:
+        line = _ANSI_ESCAPE.sub("", raw_line).rstrip("\r\n")
+        labels: list[tuple[int, int, str]] = []
+        view_match = _VIEW_RUN_LABEL.match(line)
+        if view_match is not None:
+            labels.append((
+                view_match.start(),
+                view_match.end(),
+                "view",
+            ))
+        for match in _CREATED_WEB_FUNCTION_LABEL.finditer(line):
+            kind = (
+                "endpoint"
+                if match.group("function") == "serve_replay"
+                else "competing"
+            )
+            labels.append((match.start(), match.end(), kind))
+
+        # More than one semantic label in a physical record is ambiguous.
+        if len(labels) > 1:
+            self._reset()
+            return None
+        if labels:
+            _start, end, kind = labels[0]
+            self._reset()
+            if kind == "competing":
+                return None
+            if kind == "endpoint" and self._run.app_id is None:
+                return None
+            self._kind = kind
+            return self._consume_fragment(line[end:])
+        return self._consume_fragment(line)
+
+
 def _install_cleanup(run: _Run) -> None:
     atexit.register(run.cleanup)
 
@@ -221,19 +321,14 @@ def _read_modal_endpoint(
     def read_lines() -> None:
         endpoint_sent = False
         endpoint: str | None = None
-        app_id_seen = False
+        launch_records = _ModalLaunchRecordParser(run)
         try:
             for line in process.stdout:
                 sys.stderr.write(run.redact(line))
-                app_id_match = _VIEW_RUN_APP_ID.search(line)
-                if app_id_match is not None:
-                    run.record_app_id(app_id_match.group("app_id"))
-                    app_id_seen = True
-                if app_id_seen and endpoint is None:
-                    endpoint_match = _SERVE_REPLAY_ENDPOINT.search(line)
-                    if endpoint_match is not None:
-                        endpoint = endpoint_match.group("endpoint") + "/v1"
-                if app_id_seen and endpoint is not None and not endpoint_sent:
+                parsed_endpoint = launch_records.feed(line)
+                if endpoint is None and parsed_endpoint is not None:
+                    endpoint = parsed_endpoint
+                if run.app_id is not None and endpoint is not None and not endpoint_sent:
                     endpoints.put(endpoint)
                     endpoint_sent = True
         finally:
