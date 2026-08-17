@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import hmac
 import json
 import math
 import random
@@ -11,6 +12,9 @@ import random
 import pytest
 
 from offkaggle.stage1_adoption import evaluate_adoption
+
+
+_TEST_VERIFIER_KEY = hashlib.sha256(b"ephemeral-test-receipt-authority").digest()
 
 
 def _digest(value: object) -> str:
@@ -139,10 +143,13 @@ def _turn(
     finalization_sequence: int | None = None,
     first_action_sequence: int | None = None,
     lifecycle: list[dict[str, object]] | None = None,
+    action_outcome_ids: list[str] | None = None,
+    completion_sequence: int | None = None,
 ) -> dict[str, object]:
     finalize = turn_id * 100 + 90 if finalization_sequence is None else finalization_sequence
     executed = [_action()] if actions is None else actions
     first_action = (finalize + 1 if executed else None) if first_action_sequence is None else first_action_sequence
+    completion = finalize + 5 if completion_sequence is None else completion_sequence
     return {
         "schema_version": 1,
         "event_type": "finalized_turn",
@@ -157,12 +164,18 @@ def _turn(
         "executed_actions": executed,
         "finalization_sequence": finalize,
         "first_action_sequence": first_action,
+        "completion_sequence": completion,
         "lifecycle_events": [] if lifecycle is None else lifecycle,
+        "action_outcome_ids": (
+            [f"outcome-{session}-{turn_id}-{index}" for index in range(len(executed))]
+            if action_outcome_ids is None
+            else action_outcome_ids
+        ),
     }
 
 
-def _owner(session: str = "session-a", game: str = "game-a") -> dict[int, dict[str, str]]:
-    return {0: {"session_id": session, "game_id": game}}
+def _owner(session: str = "session-a", game: str = "game-a") -> list[dict[str, object]]:
+    return [{"transition_index": 0, "session_id": session, "game_id": game}]
 
 
 def _receipt(
@@ -176,7 +189,7 @@ def _receipt(
     game: str = "game-a",
     snapshot_revision: int = 1,
     issued_sequence: int = 103,
-    query_kind: str = "item_evidence",
+    query_kind: str = "role_action_effect",
 ) -> dict[str, object]:
     evidence = item["evidence_indices"]
     identity = _identity(item)
@@ -185,11 +198,25 @@ def _receipt(
         "item_id": item["item_id"],
         "snapshot_revision": snapshot_revision,
         "evidence_indices": evidence,
+        "action": update["planned_action_prefix"][0],
+        "role": identity["subject_role"],
+        "relation": identity["relation"],
+        "predicted_effect_signature": _digest(update["predicted_effect"]),
     }
     binding = {
         "item_identity": identity,
         "planned_action_prefix": update["planned_action_prefix"],
         "predicted_effect": update["predicted_effect"],
+    }
+    result_payload = {
+        "derivation": "host_typed_query_v1",
+        "item_id": item["item_id"],
+        "item_identity": identity,
+        "evidence_indices": evidence,
+        "action": update["planned_action_prefix"][0],
+        "role": identity["subject_role"],
+        "relation": identity["relation"],
+        "predicted_effect_signature": _digest(update["predicted_effect"]),
     }
     return {
         "schema_version": 1,
@@ -201,10 +228,11 @@ def _receipt(
         "turn_id": turn_id,
         "attempt_index": attempt_index,
         "snapshot_revision": snapshot_revision,
-        "evidence_revision": max(evidence) if evidence else 0,
+        "evidence_revision": (max(evidence) + 1) if evidence else 0,
         "query_kind": query_kind,
         "canonical_args_digest": _digest(args),
-        "result_digest": "a" * 64,
+        "result_digest": _digest(result_payload),
+        "result_payload": result_payload,
         "decision_binding_digest": _digest(binding),
         "issued_sequence": issued_sequence,
         "item_id": item["item_id"],
@@ -213,14 +241,41 @@ def _receipt(
     }
 
 
-def _registry(receipts: object) -> dict[str, object]:
+def _outcome(turn: dict[str, object], action_index: int) -> dict[str, object]:
+    action = turn["executed_actions"][action_index]
+    reset = action == {"action": "RESET"}
+    payload = {
+        "action": action,
+        "transition_index": turn["turn_id"] * 32 + action_index,
+        "reset": reset,
+        "level_completed": False,
+    }
+    return {
+        "schema_version": 1,
+        "authority": "stage1_evidence_store",
+        "authority_version": 1,
+        "outcome_id": turn["action_outcome_ids"][action_index],
+        "session_id": turn["session_id"],
+        "game_id": turn["game_id"],
+        "turn_id": turn["turn_id"],
+        "attempt_index": turn["accepted_attempt_index"],
+        "action_index": action_index,
+        "issued_sequence": turn["first_action_sequence"] + action_index + 1,
+        "result_digest": _digest(payload),
+        "result_payload": payload,
+    }
+
+
+def _registry(receipts: object, outcomes: object | None = None, *, key: bytes = _TEST_VERIFIER_KEY) -> dict[str, object]:
     body = {
         "schema_version": 1,
         "authority": "stage1_evidence_store",
         "authority_version": 1,
-        "receipts": receipts,
+        "query_receipts": receipts,
+        "action_outcomes": [] if outcomes is None else outcomes,
     }
-    return {**body, "registry_digest": _digest(body)}
+    encoded = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return {**body, "registry_mac": hmac.new(key, encoded, hashlib.sha256).hexdigest()}
 
 
 def _evaluate(
@@ -229,13 +284,36 @@ def _evaluate(
     receipts: object | None = None,
     owners: object | None = None,
     control: object | None = None,
+    outcomes: object | None = None,
 ):
+    generated_outcomes = [
+        _outcome(turn, action_index)
+        for turn in turns
+        for action_index in range(len(turn["executed_actions"]))
+    ] if outcomes is None and type(turns) is list else outcomes
+    if owners is None and type(turns) is list:
+        owner_records = {
+            (
+                outcome["result_payload"]["transition_index"],
+                outcome["session_id"],
+                outcome["game_id"],
+            )
+            for outcome in generated_outcomes
+        }
+        owner_records.add((0, "session-a", "game-a"))
+        owners = [
+            {"transition_index": index, "session_id": session, "game_id": game}
+            for index, session, game in sorted(
+                owner_records, key=lambda record: (record[1], record[2], record[0])
+            )
+        ]
     return evaluate_adoption(
         attempts,
         turns,
-        _registry([] if receipts is None else receipts),
-        _owner() if owners is None else owners,
+        _registry([] if receipts is None else receipts, generated_outcomes),
+        owners,
         attempts if control is None else control,
+        _TEST_VERIFIER_KEY,
     )
 
 
@@ -378,9 +456,30 @@ def test_registry_receipts_are_one_use_and_turn_can_only_name_issued_receipts() 
 
 def test_registry_envelope_is_tamper_evident_and_exact() -> None:
     registry = _registry([])
-    registry["receipts"] = [{"forged": True}]
-    report = evaluate_adoption([_attempt(0)], [_turn(0)], registry, _owner(), [_attempt(0)])
+    registry["query_receipts"] = [{"forged": True}]
+    report = evaluate_adoption(
+        [_attempt(0)], [_turn(0, actions=[])], registry, _owner(), [_attempt(0)], _TEST_VERIFIER_KEY
+    )
     assert not report.valid
+
+    wrong_key = evaluate_adoption(
+        [_attempt(0)], [_turn(0, actions=[])], _registry([]), _owner(), [_attempt(0)], b"x" * 32
+    )
+    assert not wrong_key.valid
+    assert _TEST_VERIFIER_KEY.hex() not in " ".join(wrong_key.validation_errors)
+    short_key = evaluate_adoption(
+        [_attempt(0)], [_turn(0, actions=[])], _registry([]), _owner(), [_attempt(0)], b"x" * 31
+    )
+    assert not short_key.valid
+    mutable_key = evaluate_adoption(
+        [_attempt(0)],
+        [_turn(0, actions=[])],
+        _registry([]),
+        _owner(),
+        [_attempt(0)],
+        bytearray(_TEST_VERIFIER_KEY),
+    )
+    assert not mutable_key.valid
 
 
 def test_unused_issued_receipt_is_rejected_by_exact_registry_consumption() -> None:
@@ -399,9 +498,38 @@ def test_authoritative_evidence_ownership_and_observed_transition_are_enforced()
     future = _item(evidence=[1])
     attempts = [_attempt(0)]
     turns = [_turn(0, observed=0, update=_update(0, [_add(future)], observed=0))]
-    assert not _evaluate(attempts, turns, owners={1: {"session_id": "session-a", "game_id": "game-a"}}).valid
-    foreign = {0: {"session_id": "other", "game_id": "game-a"}}
+    assert not _evaluate(
+        attempts,
+        turns,
+        owners=[{"transition_index": 1, "session_id": "session-a", "game_id": "game-a"}],
+    ).valid
+    foreign = [{"transition_index": 0, "session_id": "other", "game_id": "game-a"}]
     assert not _evaluate(attempts, [_turn(0, update=_update(0, [_add(_item())]))], owners=foreign).valid
+
+
+def test_evidence_owner_records_survive_json_roundtrip_and_are_sorted_unique() -> None:
+    owners = json.loads(json.dumps(_owner()))
+    assert _evaluate([_attempt(0)], [_turn(0)], owners=owners).valid
+    duplicate = owners + copy.deepcopy(owners)
+    assert not _evaluate([_attempt(0)], [_turn(0)], owners=duplicate).valid
+    out_of_order = [
+        {"transition_index": 1, "session_id": "session-a", "game_id": "game-a"},
+        {"transition_index": 0, "session_id": "session-a", "game_id": "game-a"},
+    ]
+    assert not _evaluate([_attempt(0)], [_turn(0)], owners=out_of_order).valid
+
+
+def test_evidence_revision_is_transition_count_not_maximum_index() -> None:
+    item = _item(evidence=[0])
+    reuse = _update(1, [], used=["rule-1"])
+    receipt = _receipt(item, reuse)
+    receipt["evidence_revision"] = 0
+    report = _evaluate(
+        [_attempt(0), _attempt(1, 0), _attempt(1, 1)],
+        [_turn(0, update=_update(0, [_add(item)])), _turn(1, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
+        [receipt],
+    )
+    assert not report.valid
 
 
 def test_session_is_bound_to_exactly_one_game_across_all_evidence() -> None:
@@ -519,6 +647,60 @@ def test_receipt_query_attempt_must_itself_be_a_successful_tool_call() -> None:
     assert not report.direct_useful_turn_ids
 
 
+def test_generic_metadata_relation_cannot_claim_causal_relevance() -> None:
+    item = _item(statement="sky is blue")
+    item["subject_role"] = "sky"
+    item["relation"] = "color"
+    item["condition"] = "visible"
+    reuse = _update(1, [], used=["rule-1"])
+    receipt = _receipt(item, reuse)
+    report = _evaluate(
+        [_attempt(0), _attempt(1, 0), _attempt(1, 1)],
+        [_turn(0, update=_update(0, [_add(item)])), _turn(1, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
+        [receipt],
+    )
+    assert report.valid
+    assert not report.direct_useful_turn_ids
+
+
+def test_reset_and_level_completion_require_exactly_one_matching_clear_event() -> None:
+    reset_turn = _turn(0, actions=[_action("RESET")])
+    assert not _evaluate([_attempt(0)], [reset_turn]).valid
+    clear_reset = {"event": "clear_level", "reason": "reset", "base_revision": 0, "new_revision": 1}
+    reset_turn["lifecycle_events"] = [clear_reset]
+    assert _evaluate([_attempt(0)], [reset_turn]).valid
+
+    completed_turn = _turn(0)
+    completed_outcome = _outcome(completed_turn, 0)
+    completed_outcome["result_payload"]["level_completed"] = True
+    completed_outcome["result_digest"] = _digest(completed_outcome["result_payload"])
+    clear_level = {
+        "event": "clear_level",
+        "reason": "level_transition",
+        "base_revision": 0,
+        "new_revision": 1,
+    }
+    completed_turn["lifecycle_events"] = [clear_level]
+    assert _evaluate([_attempt(0)], [completed_turn], outcomes=[completed_outcome]).valid
+    completed_turn["lifecycle_events"] = []
+    assert not _evaluate([_attempt(0)], [completed_turn], outcomes=[completed_outcome]).valid
+
+
+def test_signed_action_outcome_payload_is_exact_and_one_transition_cannot_back_two_actions() -> None:
+    turn = _turn(0, actions=[_action("UP"), _action("LEFT")])
+    outcomes = [_outcome(turn, 0), _outcome(turn, 1)]
+    outcomes[1]["result_payload"]["transition_index"] = 0
+    outcomes[1]["result_digest"] = _digest(outcomes[1]["result_payload"])
+    assert not _evaluate([_attempt(0)], [turn], outcomes=outcomes).valid
+
+    malformed = _outcome(_turn(0), 0)
+    malformed["result_payload"]["level_completed"] = 1
+    malformed["result_digest"] = _digest(malformed["result_payload"])
+    assert not _evaluate([_attempt(0)], [_turn(0)], outcomes=[malformed]).valid
+
+    assert not _evaluate([_attempt(0)], [_turn(0)], outcomes=[]).valid
+
+
 def test_observed_transition_never_regresses_even_on_update_free_turns() -> None:
     report = _evaluate(
         [_attempt(0), _attempt(1)],
@@ -541,6 +723,18 @@ def test_zero_cell_newcombe_is_finite_and_sensitivity_is_actual_perturbation() -
     perturbed_turns = [_turn(0, accepted_attempt=None, actions=[])] + turns[1:]
     perturbed = _evaluate(perturbed_attempts, perturbed_turns, control=attempts).missing_response_comparison
     assert comparison.sensitivity_one_sided_upper == perturbed.one_sided_upper
+
+
+def test_preregistered_one_percent_margin_is_gate_and_zero_margin_is_report_only() -> None:
+    attempts = [_attempt(i) for i in range(300)]
+    turns = [_turn(i) for i in range(300)]
+    report = _evaluate(attempts, turns)
+    comparison = report.missing_response_comparison
+    assert comparison.one_sided_upper <= 0.01
+    assert comparison.noninferior
+    assert not comparison.zero_margin_noninferior
+    assert report.gates["missing_response_noninferiority"]
+    assert not comparison.plus_one_per_100_sensitivity
 
 
 def test_missing_rate_uses_raw_completions_not_turns_or_request_errors() -> None:
@@ -599,10 +793,10 @@ def test_malformed_recursive_trees_and_cycles_never_raise() -> None:
         else:
             values.append({str(i): rng.choice(values) for i in range(rng.randrange(4))})
     for value in values:
-        assert not evaluate_adoption(value, [], _registry([]), {}, []).valid
+        assert not evaluate_adoption(value, [], _registry([]), [], [], _TEST_VERIFIER_KEY).valid
     cycle: list[object] = []
     cycle.append(cycle)
-    assert not evaluate_adoption(cycle, [], _registry([]), {}, []).valid
+    assert not evaluate_adoption(cycle, [], _registry([]), [], [], _TEST_VERIFIER_KEY).valid
 
 
 def test_inputs_are_not_mutated() -> None:
