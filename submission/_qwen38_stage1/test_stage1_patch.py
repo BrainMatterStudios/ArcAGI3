@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import struct
 import sys
 from types import SimpleNamespace
 
@@ -29,6 +30,11 @@ def _module():
         return importlib.import_module("submission._qwen38_stage1.stage1_patch")
     except ModuleNotFoundError:
         pytest.fail("the approved Stage 1 adapter API is missing")
+
+
+def _stage0_message_contract(messages):
+    driver = importlib.import_module("submission._ab_patch_closure.pc_driver")
+    return driver._pc_message_contract(messages)
 
 
 def _fake_modules():
@@ -86,7 +92,13 @@ def _empty_update(revision: int = 0) -> dict[str, object]:
 
 
 def _pinned_image_part(payload: str = "frame") -> dict[str, object]:
-    encoded = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+    raw = (
+        b"\x89PNG\r\n\x1a\n"
+        + b"\x00\x00\x00\rIHDR"
+        + struct.pack(">II", 1, 1)
+        + payload.encode("utf-8")
+    )
+    encoded = base64.b64encode(raw).decode("ascii")
     return {
         "type": "image_url",
         "image_url": {"url": f"data:image/png;base64,{encoded}"},
@@ -169,6 +181,8 @@ def _transaction_modules(behavior: str = "clean"):
             return _Dispatch(json.dumps({"error": "unknown"}))
 
         def _chat_completion(self, messages, **kwargs):
+            if holder.get("validate_stage0"):
+                _stage0_message_contract(messages)
             holder.setdefault("request_messages", []).append(
                 json.loads(json.dumps(messages))
             )
@@ -206,7 +220,9 @@ def _transaction_modules(behavior: str = "clean"):
                     messages, tools=[{"type": "function"}]
                 )
             executed = False
-            for call in response.message.get("tool_calls", []):
+            calls = response.message.get("tool_calls", [])
+            tool_messages = []
+            for call in calls:
                 function = call["function"]
                 dispatched = self._dispatch_tool(
                     state_path,
@@ -214,6 +230,25 @@ def _transaction_modules(behavior: str = "clean"):
                     json.loads(function["arguments"]),
                 )
                 executed = executed or dispatched.step_executed
+                tool_messages.append({
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": dispatched.content,
+                })
+            canonical_calls = (
+                calls
+                and all(call["function"]["name"] == "python" for call in calls)
+                and all(call["id"] for call in calls)
+                and len({call["id"] for call in calls}) == len(calls)
+            )
+            if canonical_calls:
+                messages.append({
+                    "role": "assistant",
+                    "tool_calls": json.loads(json.dumps(calls)),
+                })
+                messages.extend(tool_messages)
+            else:
+                messages.append({"role": "assistant", "content": "completed"})
             self._history_messages = self._persistent_history_messages(messages)
             return SimpleNamespace(step_executed=executed, retryable_failure=False)
 
@@ -2113,7 +2148,12 @@ def test_outbound_image_guard_preserves_real_pinned_message_pairings(continuatio
         }],
     }
     tool = {"role": "tool", "tool_call_id": "call-1", "content": "result"}
-    messages = [{"role": "system", "content": "system"}, historical, marked_active]
+    messages = [
+        {"role": "system", "content": "system"},
+        historical,
+        {"role": "assistant", "content": "completed history"},
+        marked_active,
+    ]
     if continuation == "native_tool":
         messages.extend([assistant, tool])
     elif continuation == "markup_recovery":
@@ -2136,8 +2176,8 @@ def test_outbound_image_guard_preserves_real_pinned_message_pairings(continuatio
     assert json.loads(json.dumps(messages)) == before
     assert _image_count(outbound) == 1
     assert historical["content"] == [old_text, old_image]
-    assert outbound[1]["content"] == [old_text]
-    assert outbound[2] == active
+    assert outbound[1]["content"] == old_text["text"]
+    assert outbound[3] == active
     assert all(type(message) is dict for message in outbound)
     if continuation == "native_tool":
         assert outbound[-2] == assistant
@@ -2174,17 +2214,27 @@ def test_history_image_strip_accepts_non_list_text_but_rejects_malformed_content
     }
     marked_active = module._ActiveUserMessage(active, "turn-token")
     outbound = module._canonical_outbound_messages(
-        [string_history, marked_active],
+        [
+            {"role": "system", "content": "system"},
+            string_history,
+            {"role": "assistant", "content": "completed history"},
+            marked_active,
+        ],
         active_turn_token="turn-token",
         expected_images=1,
     )
     assert string_history["content"] == "unchanged historical text"
-    assert outbound[0] == string_history
+    assert outbound[1] == string_history
 
     malformed_history = {"role": "user", "content": {"text": "ambiguous"}}
     with pytest.raises(ValueError, match="content"):
         module._canonical_outbound_messages(
-            [malformed_history, marked_active],
+            [
+                {"role": "system", "content": "system"},
+                malformed_history,
+                {"role": "assistant", "content": "completed history"},
+                marked_active,
+            ],
             active_turn_token="turn-token",
             expected_images=1,
         )
@@ -2277,6 +2327,65 @@ def test_noncanonical_messages_never_reach_underlying_http_seam(tmp_path: Path) 
                 [malformed, active], tools=[{"type": "function"}]
             )
 
+    system = {"role": "system", "content": "system"}
+    invalid_sequences = [
+        [system, active, {"role": "tool", "tool_call_id": "orphan", "content": "x"}],
+        [
+            system,
+            active,
+            {"role": "assistant", "tool_calls": [{
+                "id": "call-a", "type": "function",
+                "function": {"name": "python", "arguments": '{"code":"pass"}'},
+            }]},
+            {"role": "tool", "tool_call_id": "call-b", "content": "x"},
+        ],
+        [system, active, {"role": "user", "content": "consecutive"}],
+        [
+            system,
+            active,
+            {"role": "assistant", "tool_calls": [{
+                "id": "call-shell", "type": "function",
+                "function": {"name": "shell", "arguments": "{}"},
+            }]},
+        ],
+    ]
+    invalid_active_contents = [
+        [_pinned_image_part("image-only")],
+        [_pinned_image_part("reversed"), {"type": "text", "text": "late"}],
+        [
+            {"type": "text", "text": "jpeg"},
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": "data:image/jpeg;base64,"
+                    + base64.b64encode(b"jpeg").decode("ascii")
+                },
+            },
+        ],
+        [
+            {"type": "text", "text": "fake png"},
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": "data:image/png;base64,"
+                    + base64.b64encode(b"not a png header at all").decode("ascii")
+                },
+            },
+        ],
+    ]
+    invalid_sequences.extend(
+        [
+            system,
+            module._ActiveUserMessage(
+                {"role": "user", "content": content}, "turn-token"
+            ),
+        ]
+        for content in invalid_active_contents
+    )
+    for invalid in invalid_sequences:
+        with pytest.raises(ValueError):
+            agent._chat_completion(invalid, tools=[{"type": "function"}])
+
     assert holder.get("request_messages", []) == []
 
 
@@ -2293,7 +2402,12 @@ def test_private_active_marker_survives_deepcopy_and_lost_marker_fails_closed() 
         },
         "turn-token",
     )
-    copied_messages = copy.deepcopy([old_visual, active])
+    copied_messages = copy.deepcopy([
+        {"role": "system", "content": "system"},
+        old_visual,
+        {"role": "assistant", "content": "completed history"},
+        active,
+    ])
     assert "turn-token" not in json.dumps(copied_messages)
 
     outbound = module._canonical_outbound_messages(
@@ -2302,9 +2416,9 @@ def test_private_active_marker_survives_deepcopy_and_lost_marker_fails_closed() 
 
     assert _image_count(outbound) == 1
     assert _image_count(copied_messages) == 2
-    assert type(outbound[0]) is dict and type(outbound[1]) is dict
-    assert outbound[0] is not copied_messages[0]
+    assert all(type(message) is dict for message in outbound)
     assert outbound[1] is not copied_messages[1]
+    assert outbound[3] is not copied_messages[3]
     stale_plus_recovery = [copy.deepcopy(old_visual), {"role": "user", "content": "retry"}]
     with pytest.raises(ValueError, match="marked current user"):
         module._canonical_outbound_messages(
@@ -2349,7 +2463,14 @@ def test_outbound_build_is_nonmutating_under_concurrent_shared_aliases() -> None
             token,
         )
         return module._canonical_outbound_messages(
-            [old_visual, active], active_turn_token=token, expected_images=1
+            [
+                {"role": "system", "content": "system"},
+                old_visual,
+                {"role": "assistant", "content": "completed history"},
+                active,
+            ],
+            active_turn_token=token,
+            expected_images=1,
         )
 
     with ThreadPoolExecutor(max_workers=4) as executor:
@@ -2357,7 +2478,143 @@ def test_outbound_build_is_nonmutating_under_concurrent_shared_aliases() -> None
 
     assert old_visual == before
     assert all(_image_count(output) == 1 for output in outputs)
-    assert all(output[0]["content"] == [{"type": "text", "text": "shared"}] for output in outputs)
+    assert all(output[1]["content"] == "shared" for output in outputs)
+
+
+def test_enabled_and_disabled_outbound_match_actual_stage0_message_contract() -> None:
+    module = _module()
+    enabled = module._ActiveUserMessage(
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "current"}, _pinned_image_part()],
+        },
+        "enabled-turn",
+    )
+    enabled_outbound = module._canonical_outbound_messages(
+        [{"role": "system", "content": "system"}, enabled],
+        active_turn_token="enabled-turn",
+        expected_images=1,
+    )
+    enabled_contract = _stage0_message_contract(enabled_outbound)
+    assert enabled_contract["content_kinds"] == ["text", "text+image_url"]
+    assert enabled_contract["image_count"] == 1
+
+    historical_visual = {
+        "role": "user",
+        "content": [{"type": "text", "text": "historical exact text"}, _pinned_image_part("old")],
+    }
+    disabled = module._ActiveUserMessage(
+        {"role": "user", "content": "current text only"}, "disabled-turn"
+    )
+    disabled_messages = [
+        {"role": "system", "content": "system"},
+        historical_visual,
+        {"role": "assistant", "content": "completed"},
+        disabled,
+    ]
+    before = copy.deepcopy(disabled_messages)
+    disabled_outbound = module._canonical_outbound_messages(
+        disabled_messages,
+        active_turn_token="disabled-turn",
+        expected_images=0,
+    )
+    disabled_contract = _stage0_message_contract(disabled_outbound)
+    assert disabled_contract["content_kinds"] == ["text", "text", "text", "text"]
+    assert disabled_contract["image_count"] == 0
+    assert disabled_outbound[1]["content"] == "historical exact text"
+    assert disabled_messages == before
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        [_pinned_image_part()],
+        [_pinned_image_part(), {"type": "text", "text": "reversed"}],
+        [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}, _pinned_image_part()],
+        [{"type": "text", "text": "a"}, _pinned_image_part("one"), _pinned_image_part("two")],
+        [{"type": "text", "text": "a"}, _pinned_image_part(), {"type": "text", "text": "extra"}],
+        [
+            {"type": "text", "text": "jpeg"},
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(b"jpeg").decode("ascii")},
+            },
+        ],
+        [
+            {"type": "text", "text": "webp"},
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/webp;base64," + base64.b64encode(b"webp").decode("ascii")},
+            },
+        ],
+    ],
+)
+def test_stage0_rejected_multipart_shapes_are_rejected_by_stage1(content) -> None:
+    module = _module()
+    plain = {"role": "user", "content": content}
+    marked = module._ActiveUserMessage(copy.deepcopy(plain), "turn-token")
+    messages = [{"role": "system", "content": "system"}, marked]
+
+    with pytest.raises(RuntimeError, match="immutable request contract"):
+        _stage0_message_contract([
+            {"role": "system", "content": "system"}, plain
+        ])
+    with pytest.raises(ValueError):
+        module._canonical_outbound_messages(
+            messages, active_turn_token="turn-token", expected_images=1
+        )
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        [{"role": "tool", "tool_call_id": "orphan", "content": "result"}],
+        [
+            {"role": "assistant", "tool_calls": [{
+                "id": "call-a", "type": "function",
+                "function": {"name": "python", "arguments": '{"code":"pass"}'},
+            }]},
+            {"role": "tool", "tool_call_id": "call-b", "content": "result"},
+        ],
+        [{"role": "assistant", "tool_calls": [
+            {
+                "id": "same", "type": "function",
+                "function": {"name": "python", "arguments": '{"code":"a"}'},
+            },
+            {
+                "id": "same", "type": "function",
+                "function": {"name": "python", "arguments": '{"code":"b"}'},
+            },
+        ]}],
+        [{"role": "assistant", "tool_calls": [{
+            "id": "", "type": "function",
+            "function": {"name": "python", "arguments": '{"code":"pass"}'},
+        }]}],
+        [{"role": "assistant", "tool_calls": [{
+            "id": "call-shell", "type": "function",
+            "function": {"name": "shell", "arguments": "{}"},
+        }]}],
+        [{"role": "user", "content": "illegal consecutive user"}],
+    ],
+)
+def test_stage0_rejected_transitions_and_tool_pairs_fail_stage1_preflight(suffix) -> None:
+    module = _module()
+    active = module._ActiveUserMessage(
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "current"}, _pinned_image_part()],
+        },
+        "turn-token",
+    )
+    messages = [{"role": "system", "content": "system"}, active, *suffix]
+    plain = json.loads(json.dumps(messages))
+
+    with pytest.raises(RuntimeError, match="immutable request contract"):
+        _stage0_message_contract(plain)
+    with pytest.raises(ValueError):
+        module._canonical_outbound_messages(
+            messages, active_turn_token="turn-token", expected_images=1
+        )
 
 
 @pytest.mark.parametrize(
@@ -2392,6 +2649,7 @@ def test_every_same_turn_http_dispatch_keeps_exactly_one_image(
 ) -> None:
     module = _module()
     holder = _transaction_modules()
+    holder["validate_stage0"] = True
     holder["same_turn_continuations"] = [additions]
     tool_agent = holder["tool_agent"]
 
@@ -2482,6 +2740,7 @@ def test_image_disabled_stage1_two_turns_and_retries_send_zero_images(
 ) -> None:
     module = _module()
     holder = _transaction_modules()
+    holder["validate_stage0"] = True
     holder["multimodal_enabled"] = False
     holder["active_content"] = "text-only current turn"
     holder["same_turn_continuations"] = [[
@@ -2577,6 +2836,7 @@ def test_image_disabled_stage1_rejects_unexpected_image_before_http(
 def test_two_analyzer_turns_keep_one_image_and_payload_size_constant(tmp_path: Path) -> None:
     module = _module()
     holder = _transaction_modules()
+    holder["validate_stage0"] = True
     holder["image_payload"] = "A" * 100_000
     tool_agent = holder["tool_agent"]
 

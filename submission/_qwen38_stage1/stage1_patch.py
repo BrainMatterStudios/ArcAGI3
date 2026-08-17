@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import struct
 import threading
 from typing import Any
 
@@ -193,9 +194,8 @@ class _ActiveUserMessage(dict[str, Any]):
         self.turn_token = turn_token
 
 
-_DATA_IMAGE_RE = re.compile(
-    r"^data:image/(?:png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$"
-)
+_PNG_DATA_PREFIX = "data:image/png;base64,"
+_BASE64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 
 
 def _canonical_image_part(part: object) -> dict[str, Any]:
@@ -206,15 +206,19 @@ def _canonical_image_part(part: object) -> dict[str, Any]:
     image_url = part["image_url"]
     if set(image_url) != {"url"} or type(image_url.get("url")) is not str:
         raise ValueError("image_url must contain exactly one string URL")
-    match = _DATA_IMAGE_RE.fullmatch(image_url["url"])
-    if match is None:
-        raise ValueError("image_url must be a canonical PNG, JPEG, or WebP data URL")
+    url = image_url["url"]
+    if not url.startswith(_PNG_DATA_PREFIX):
+        raise ValueError("image_url must use the exact pinned PNG data URL prefix")
+    encoded = url[len(_PNG_DATA_PREFIX):]
+    if _BASE64_RE.fullmatch(encoded) is None:
+        raise ValueError("image_url must contain canonical base64")
     try:
-        decoded = base64.b64decode(match.group(1), validate=True)
-        if not decoded:
-            raise ValueError("empty image payload")
+        decoded = base64.b64decode(encoded, validate=True)
+        if len(decoded) < 24 or decoded[:8] != b"\x89PNG\r\n\x1a\n":
+            raise ValueError("image payload lacks the pinned PNG header")
+        struct.unpack(">II", decoded[16:24])
         canonical = base64.b64encode(decoded).decode("ascii")
-        if canonical != match.group(1):
+        if canonical != encoded:
             raise ValueError("noncanonical base64 image payload")
     except Exception as exc:
         raise ValueError("image_url contains malformed base64 image data") from exc
@@ -227,10 +231,11 @@ def _canonical_tool_call(value: object) -> dict[str, Any]:
     function = value.get("function")
     if (
         type(value.get("id")) is not str
+        or not value.get("id")
         or value.get("type") != "function"
         or type(function) is not dict
         or set(function) != {"name", "arguments"}
-        or type(function.get("name")) is not str
+        or function.get("name") != "python"
         or type(function.get("arguments")) is not str
     ):
         raise ValueError("assistant tool calls must use the exact pinned schema")
@@ -264,27 +269,26 @@ def _canonical_message(
         content = message.get("content")
         if type(content) is str:
             return {"role": "user", "content": content}, 0
-        if type(content) is not list or not content:
-            raise ValueError("user content must be text or a nonempty exact parts list")
-        parts: list[dict[str, Any]] = []
-        images = 0
-        for part in content:
-            if type(part) is not dict:
-                raise ValueError("user content parts must be exact dictionaries")
-            if part.get("type") == "text":
-                if set(part) != {"type", "text"} or type(part.get("text")) is not str:
-                    raise ValueError("text parts must use the exact pinned schema")
-                parts.append({"type": "text", "text": part["text"]})
-            elif part.get("type") == "image_url":
-                image = _canonical_image_part(part)
-                images += 1
-                if not strip_images:
-                    parts.append(image)
-            else:
-                raise ValueError("unknown or alternative user content part type")
-        if not parts:
-            raise ValueError("user content cannot become empty after image stripping")
-        return {"role": "user", "content": parts}, images
+        if type(content) is not list or len(content) != 2:
+            raise ValueError("multipart user content must contain exactly two parts")
+        text_part, raw_image = content
+        if (
+            type(text_part) is not dict
+            or set(text_part) != {"type", "text"}
+            or text_part.get("type") != "text"
+            or type(text_part.get("text")) is not str
+        ):
+            raise ValueError("multipart user content must begin with exact text")
+        image = _canonical_image_part(raw_image)
+        if strip_images:
+            return {"role": "user", "content": text_part["text"]}, 1
+        return {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": text_part["text"]},
+                image,
+            ],
+        }, 1
     if role == "assistant":
         allowed = {"role", "content", "reasoning", "tool_calls"}
         if type(message) is not dict or not set(message) <= allowed or set(message) == {"role"}:
@@ -304,12 +308,16 @@ def _canonical_message(
             result["tool_calls"] = [
                 _canonical_tool_call(call) for call in message["tool_calls"]
             ]
+            call_ids = [call["id"] for call in result["tool_calls"]]
+            if len(set(call_ids)) != len(call_ids):
+                raise ValueError("assistant tool call IDs must be unique")
         return result, 0
     if role == "tool":
         if (
             type(message) is not dict
             or set(message) != {"role", "tool_call_id", "content"}
             or type(message.get("tool_call_id")) is not str
+            or not message.get("tool_call_id")
             or type(message.get("content")) is not str
         ):
             raise ValueError("tool messages must use the exact pinned schema")
@@ -319,6 +327,43 @@ def _canonical_message(
             "content": message["content"],
         }, 0
     raise ValueError("message role is not part of the pinned schema")
+
+
+def _validate_message_sequence(messages: list[dict[str, Any]]) -> None:
+    """Mirror the Stage0 role-transition and assistant/tool pairing contract."""
+
+    if len(messages) < 2:
+        raise ValueError("the pinned message sequence requires system and user")
+    state = "expect_system"
+    pending_tool_ids: list[str] = []
+    legal_roles = {
+        "expect_system": {"system"},
+        "expect_initial_user": {"user"},
+        "await_assistant": {"assistant"},
+        "completed_assistant": {"user"},
+        "pending_tools": {"tool"},
+        "completed_tools": {"assistant", "user"},
+    }
+    for index, message in enumerate(messages):
+        role = message["role"]
+        if role not in legal_roles[state]:
+            raise ValueError("message role transition violates the pinned contract")
+        if role == "system":
+            if index != 0 or not message["content"]:
+                raise ValueError("the pinned system message must be first and nonempty")
+            state = "expect_initial_user"
+        elif role == "user":
+            state = "await_assistant"
+        elif role == "assistant":
+            pending_tool_ids = [call["id"] for call in message.get("tool_calls", [])]
+            state = "pending_tools" if pending_tool_ids else "completed_assistant"
+        else:
+            if not pending_tool_ids or message["tool_call_id"] != pending_tool_ids[0]:
+                raise ValueError("tool result does not match the pending assistant call")
+            pending_tool_ids.pop(0)
+            state = "pending_tools" if pending_tool_ids else "completed_tools"
+    if pending_tool_ids:
+        raise ValueError("assistant tool calls require ordered tool results")
 
 
 def _canonical_outbound_messages(
@@ -359,6 +404,7 @@ def _canonical_outbound_messages(
             "Stage 1 outbound request image count mismatch: "
             f"expected {expected_images} images; found {active_image_count}"
         )
+    _validate_message_sequence(outbound)
     return outbound
 
 
