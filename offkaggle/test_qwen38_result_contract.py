@@ -102,6 +102,26 @@ def _block_for_arm(_contract, arm):
     return arm._test_block
 
 
+def test_block_digest_is_mapping_order_independent_but_root_exact(
+    tmp_path: Path,
+) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    original_digest = contract.canonical_block_contract_sha256(expectation)
+
+    reordered = copy.copy(expectation)
+    object.__setattr__(
+        reordered, "arm_roots", dict(reversed(tuple(expectation.arm_roots.items()))),
+    )
+    assert contract.canonical_block_contract_sha256(reordered) == original_digest
+
+    changed = copy.copy(expectation)
+    changed_roots = dict(expectation.arm_roots)
+    changed_roots["candidate"] = expectation.block_root / "different-candidate"
+    object.__setattr__(changed, "arm_roots", changed_roots)
+    assert contract.canonical_block_contract_sha256(changed) != original_digest
+
+
 def _message_schema_evidence() -> tuple[list[dict[str, object]], str]:
     schema: list[dict[str, object]] = [
         {"role": "system", "keys": ["content", "role"], "content": {"kind": "text"}},

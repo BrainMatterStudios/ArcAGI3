@@ -397,7 +397,8 @@ def block_contract_digest_payload(expectation: BlockExpectation) -> dict[str, An
         "created_utc": expectation.created_utc,
         "block_root": str(expectation.block_root),
         "arm_roots": [
-            [name, str(root)] for name, root in expectation.arm_roots.items()
+            [name, str(expectation.arm_roots[name])]
+            for name in sorted(expectation.arm_roots)
         ],
         "environment_ids": list(expectation.environment_ids),
         "allow_deadline_cancellation": expectation.allow_deadline_cancellation,

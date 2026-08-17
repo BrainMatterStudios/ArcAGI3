@@ -855,6 +855,24 @@ def test_screen_stage1_arm_flows_into_commands_manifest_config_and_hashes(
     assert all("stage1_patch" in arm.mandatory_hashes for arm in expectation.arms)
 
 
+def test_stage1_manifest_round_trip_supports_real_runner_host_check(
+    tmp_path: Path,
+) -> None:
+    screen = load_screen_module()
+    output_root = tmp_path / "stage1-block"
+    specs = screen.build_screen_commands(
+        python=Path(sys.executable), runner=_RUN_WAVE_PATH.resolve(),
+        base_url="https://example--q38.modal.run/v1", output_root=output_root,
+        seed=38101, runner_arm="stage1",
+    )
+
+    screen.write_manifest(output_root, specs)
+    expectation = screen.load_block_expectation(output_root)
+    assert tuple(expectation.arm_roots) == tuple(sorted(expectation.arm_roots))
+
+    screen.preflight_host(specs[0])
+
+
 @pytest.mark.parametrize("runner_arm", ["", "candidate", "STAGE1", "stage1 "])
 def test_screen_rejects_unknown_runner_arm_before_manifest(
     tmp_path: Path, runner_arm: str,
