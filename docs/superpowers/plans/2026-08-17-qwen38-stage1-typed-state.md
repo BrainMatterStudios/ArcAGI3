@@ -152,19 +152,19 @@ Local mechanism gate:
 - Create `submission/_qwen38_stage1/stage1_patch.py`
 - Create `submission/_qwen38_stage1/test_stage1_patch.py`
 
-- [ ] Write RED tests showing the disabled patch delegates byte-equivalently.
-- [ ] Add optional `state_update` beside required `code` using a shallow exact
+- [x] Write RED tests showing the disabled patch delegates byte-equivalently.
+- [x] Add optional `state_update` beside required `code` using a shallow exact
   JSON Schema; host validation remains authoritative.
-- [ ] Reject malformed/duplicate update-bearing calls without executing code or
+- [x] Reject malformed/duplicate update-bearing calls without executing code or
   mutating state. Valid state is provisionally applied after code compilation,
   rolled back on a pre-action tool failure, and retained on an action-bearing
   call; level-transition cleanup runs after the action result.
-- [ ] Replace the prose world-model requirement with the compact derived typed
+- [x] Replace the prose world-model requirement with the compact derived typed
   state; expose it read-only as `agent_state` in Python.
-- [ ] Record append-only state/adoption events beside the session artifacts.
-- [ ] Prove native Qwen tool calls and markup-recovered calls behave identically,
+- [x] Record append-only state/adoption events beside the session artifacts.
+- [x] Prove native Qwen tool calls and markup-recovered calls behave identically,
   and that patch-order composition preserves existing tool features.
-- [ ] Commit Task 4.
+- [x] Commit Task 4.
 
 ## Task 5: Exactly one active image
 
