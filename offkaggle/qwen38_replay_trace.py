@@ -7,6 +7,7 @@ create the immutable manifest before it is allowed to bind networking.
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import binascii
 import hashlib
@@ -43,9 +44,11 @@ except ModuleNotFoundError:
     from offkaggle.run_wave import validated_server_identity_v1
 
 
-MANIFEST_SCHEMA_VERSION = 1
-TRACE_SCHEMA_VERSION = 1
-CAPTURE_PROTOCOL = "exact_vllm_token_ids_v1"
+MANIFEST_SCHEMA_VERSION = 2
+TRACE_SCHEMA_VERSION = 2
+CAPTURE_PROTOCOL = "exact_vllm_token_ids_and_diagnostics_v2"
+REPLAY_HTTP_REQUEST_TIMEOUT_S = 300
+REPLAY_TOTAL_SESSION_DEADLINE_S = 6 * 3600
 REPLAY_PROMPT_COUNT = 10
 MAX_CORPUS_PROMPTS = 256
 MAX_RAW_CORPUS_BYTES = 1_048_576
@@ -60,6 +63,11 @@ _OUTCOME_CLASSES = frozenset({
 })
 _FINISH_REASONS = frozenset({"stop", "length", "tool_calls", "content_filter"})
 _STRATA_KEYS = frozenset({"game", "turn", "prompt_length_quartile", "phase"})
+_DIAGNOSTIC_KEYS = frozenset({
+    "schema_version", "text_fields_valid", "reasoning_characters",
+    "content_characters", "native_python_call_count",
+    "native_python_ast_valid", "direct_action_syntax_present",
+})
 _FORBIDDEN_RAW_KEYS = frozenset({
     "authorization", "authentication", "auth", "headers", "url", "base_url",
     "endpoint", "environment", "env", "secret", "token", "api_key", "password",
@@ -880,6 +888,16 @@ def build_replay_manifest(
             "exact_prompts": REPLAY_PROMPT_COUNT,
             "max_token_ids_per_array": MAX_TOKEN_IDS_PER_ARRAY,
         },
+        "attempt_policy": {
+            "schema_version": 1,
+            "expected_attempts": REPLAY_PROMPT_COUNT * 3 * 4,
+            "required_successes": REPLAY_PROMPT_COUNT * 3 * 4,
+            "max_errors": 0,
+            "max_retries": 0,
+            "request_timeout_seconds": REPLAY_HTTP_REQUEST_TIMEOUT_S,
+            "total_session_deadline_seconds": REPLAY_TOTAL_SESSION_DEADLINE_S,
+            "policy": "exactly_one_no_retry_abort_on_non_2xx",
+        },
         "server_identity_v1": server,
         "server_identity_sha256": canonical_json_sha256(server),
     }
@@ -935,7 +953,7 @@ def _validate_manifest(value: object) -> dict[str, object]:
     keys = {
         "schema_version", "capture_protocol", "corpus", "model_identity", "arms",
         "sampling_controls", "token_id_capture_authority", "seeds", "request_order",
-        "capture_contract", "server_identity_v1",
+        "capture_contract", "attempt_policy", "server_identity_v1",
         "server_identity_sha256", "run_challenge_sha256",
         "endpoint_fingerprint_sha256", "receipt_public_key_v1", "manifest_sha256",
     }
@@ -995,6 +1013,17 @@ def _validate_manifest(value: object) -> dict[str, object]:
         "max_token_ids_per_array": MAX_TOKEN_IDS_PER_ARRAY,
     }
     if not _exact_value(value.get("capture_contract"), expected_capture):
+        _fail()
+    if not _exact_value(value.get("attempt_policy"), {
+        "schema_version": 1,
+        "expected_attempts": REPLAY_PROMPT_COUNT * 3 * 4,
+        "required_successes": REPLAY_PROMPT_COUNT * 3 * 4,
+        "max_errors": 0,
+        "max_retries": 0,
+        "request_timeout_seconds": REPLAY_HTTP_REQUEST_TIMEOUT_S,
+        "total_session_deadline_seconds": REPLAY_TOTAL_SESSION_DEADLINE_S,
+        "policy": "exactly_one_no_retry_abort_on_non_2xx",
+    }):
         _fail()
     expected_order = _balanced_request_order(corpus["ordered_prompts"], seeds)
     if not _exact_value(value.get("request_order"), expected_order):
@@ -1275,7 +1304,105 @@ def _derive_outcome_class(
     return "success_content" if has_content else "empty_response"
 
 
-def _trace_claims_sha256(token_evidence: Mapping[str, object], outcome_class: str) -> str:
+def validate_response_diagnostics_v1(value: object) -> dict[str, object]:
+    """Validate the closed, content-free diagnostics signed by both boundaries."""
+    if (type(value) is not dict or set(value) != _DIAGNOSTIC_KEYS
+            or any(type(key) is not str for key in value)
+            or type(value.get("schema_version")) is not int
+            or value.get("schema_version") != 1
+            or type(value.get("text_fields_valid")) is not bool
+            or type(value.get("reasoning_characters")) is not int
+            or value["reasoning_characters"] < 0
+            or type(value.get("content_characters")) is not int
+            or value["content_characters"] < 0
+            or type(value.get("native_python_call_count")) is not int
+            or value["native_python_call_count"] < 0
+            or type(value.get("native_python_ast_valid")) is not bool
+            or type(value.get("direct_action_syntax_present")) is not bool
+            or (not value["text_fields_valid"] and (
+                value["reasoning_characters"] != 0
+                or value["content_characters"] != 0))
+            or (value["native_python_call_count"] == 0 and (
+                value["native_python_ast_valid"]
+                or value["direct_action_syntax_present"]))
+            or (value["direct_action_syntax_present"]
+                and not value["native_python_ast_valid"])):
+        _fail()
+    return json.loads(_canonical_json_bytes(value))
+
+
+def response_diagnostics_v1(
+    request_payload: object, response_payload: object,
+) -> dict[str, object]:
+    """Derive safe Python/action and text-count claims without retaining text."""
+    message: object = None
+    if type(response_payload) is dict:
+        choices = response_payload.get("choices")
+        if type(choices) is list and len(choices) == 1 and type(choices[0]) is dict:
+            message = choices[0].get("message")
+    allowed_message_keys = {"role", "content", "reasoning", "tool_calls"}
+    text_valid = (
+        type(message) is dict
+        and "role" in message
+        and set(message).issubset(allowed_message_keys)
+        and message.get("role") == "assistant"
+        and type(message.get("content")) in {str, type(None)}
+        and type(message.get("reasoning")) in {str, type(None)}
+    )
+    reasoning_characters = (
+        len(message.get("reasoning") or "") if text_valid else 0)
+    content_characters = (
+        len(message.get("content") or "") if text_valid else 0)
+
+    try:
+        outcome = _derive_outcome_class(
+            response_payload, request_payload=request_payload)
+    except ReplayContractError:
+        outcome = "parse_error"
+    call_count = 0
+    ast_valid = False
+    direct_action = False
+    if outcome == "success_tool_call" and type(message) is dict:
+        calls = message.get("tool_calls")
+        if type(calls) is list:
+            call_count = len(calls)
+            trees: list[ast.AST] = []
+            try:
+                for call in calls:
+                    arguments = json.loads(call["function"]["arguments"])
+                    code = arguments["code"].rstrip()
+                    if not code:
+                        raise ValueError("empty Python code")
+                    tree = ast.parse(code, mode="exec", feature_version=(3, 12))
+                    compile(tree, "<signed-response-diagnostic>", "exec")
+                    trees.append(tree)
+            except (KeyError, TypeError, ValueError, SyntaxError, json.JSONDecodeError):
+                trees = []
+            if trees and len(trees) == call_count:
+                ast_valid = True
+                direct_action = any(
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "action"
+                    for tree in trees for node in ast.walk(tree)
+                )
+    diagnostics = {
+        "schema_version": 1,
+        "text_fields_valid": text_valid,
+        "reasoning_characters": reasoning_characters,
+        "content_characters": content_characters,
+        "native_python_call_count": call_count,
+        "native_python_ast_valid": ast_valid,
+        "direct_action_syntax_present": direct_action,
+    }
+    return validate_response_diagnostics_v1(diagnostics)
+
+
+def _trace_claims_sha256(
+    token_evidence: Mapping[str, object], outcome_class: str,
+    response_diagnostics: object,
+) -> str:
+    diagnostics = validate_response_diagnostics_v1(response_diagnostics)
     return canonical_json_sha256({
         "response_id": token_evidence["response_id"],
         "choice_index": token_evidence["choice_index"],
@@ -1284,6 +1411,7 @@ def _trace_claims_sha256(token_evidence: Mapping[str, object], outcome_class: st
         "finish_reason": token_evidence["finish_reason"],
         "usage": token_evidence["usage"],
         "outcome_class": outcome_class,
+        "response_diagnostics_v1": diagnostics,
     })
 
 
@@ -1292,9 +1420,10 @@ def response_trace_claims_sha256(
 ) -> str:
     """Server/client shared digest of the exact content-minimized response claims."""
     evidence = extract_exact_vllm_token_ids(request_payload, response_payload)
+    outcome = _derive_outcome_class(response_payload, request_payload=request_payload)
     return _trace_claims_sha256(
-        evidence,
-        _derive_outcome_class(response_payload, request_payload=request_payload),
+        evidence, outcome,
+        response_diagnostics_v1(request_payload, response_payload),
     )
 
 
@@ -1310,8 +1439,8 @@ def _verified_session_payload(
         "session_id", "server_identity_sha256", "receipt_public_key_sha256",
         "expected_record_count",
     }
-    if (set(payload) != keys or payload.get("schema_version") != 1
-            or payload.get("domain") != "arc3-qwen38-replay-session-v1"
+    if (set(payload) != keys or payload.get("schema_version") != 2
+            or payload.get("domain") != "arc3-qwen38-replay-session-v2"
             or payload.get("manifest_sha256") != manifest["manifest_sha256"]
             or payload.get("run_challenge_sha256") != manifest["run_challenge_sha256"]
             or not _is_digest(payload.get("session_id"))
@@ -1328,7 +1457,8 @@ def _verified_response_receipt_payload(
     manifest: dict[str, object], authority_payload: dict[str, object],
     receipt: object, *, sequence: int, request_sha256: str,
     request_correlation_id: str, response_id: str, response_body_sha256: str,
-    trace_claims_sha256: str, append_capability_sha256: str,
+    trace_claims_sha256: str, response_diagnostics_sha256: str,
+    append_capability_sha256: str,
 ) -> dict[str, object]:
     try:
         payload = verify_document_v1(manifest["receipt_public_key_v1"], receipt)
@@ -1338,10 +1468,11 @@ def _verified_response_receipt_payload(
         "schema_version", "domain", "manifest_sha256", "run_challenge_sha256",
         "session_id", "sequence", "request_sha256", "request_correlation_id",
         "response_id", "response_body_sha256", "trace_claims_sha256",
+        "response_diagnostics_sha256",
         "append_capability_sha256", "server_identity_sha256",
     }
-    if (set(payload) != keys or payload.get("schema_version") != 1
-            or payload.get("domain") != "arc3-qwen38-response-receipt-v1"
+    if (set(payload) != keys or payload.get("schema_version") != 2
+            or payload.get("domain") != "arc3-qwen38-response-receipt-v2"
             or payload.get("manifest_sha256") != manifest["manifest_sha256"]
             or payload.get("run_challenge_sha256") != manifest["run_challenge_sha256"]
             or payload.get("session_id") != authority_payload["session_id"]
@@ -1351,8 +1482,42 @@ def _verified_response_receipt_payload(
             or payload.get("response_id") != response_id
             or payload.get("response_body_sha256") != response_body_sha256
             or payload.get("trace_claims_sha256") != trace_claims_sha256
+            or payload.get("response_diagnostics_sha256")
+            != response_diagnostics_sha256
             or payload.get("append_capability_sha256") != append_capability_sha256
             or payload.get("server_identity_sha256") != manifest["server_identity_sha256"]):
+        _fail()
+    return payload
+
+
+def _verified_final_attempt_summary_payload(
+    manifest: dict[str, object], authority_payload: dict[str, object],
+    summary: object,
+) -> dict[str, object]:
+    try:
+        payload = verify_document_v1(manifest["receipt_public_key_v1"], summary)
+    except ValueError:
+        _fail()
+    keys = {
+        "schema_version", "domain", "manifest_sha256", "run_challenge_sha256",
+        "session_id", "server_identity_sha256", "attempts", "successes",
+        "errors", "next_sequence", "policy",
+    }
+    if (set(payload) != keys or payload.get("schema_version") != 2
+            or payload.get("domain") != "arc3-qwen38-replay-final-v2"
+            or payload.get("manifest_sha256") != manifest["manifest_sha256"]
+            or payload.get("run_challenge_sha256") != manifest["run_challenge_sha256"]
+            or payload.get("session_id") != authority_payload["session_id"]
+            or payload.get("server_identity_sha256")
+            != manifest["server_identity_sha256"]
+            or payload.get("attempts") != REPLAY_PROMPT_COUNT * 3 * 4
+            or payload.get("successes") != REPLAY_PROMPT_COUNT * 3 * 4
+            or payload.get("errors") != 0
+            or payload.get("next_sequence") != REPLAY_PROMPT_COUNT * 3 * 4
+            or payload.get("policy")
+            != "exactly_one_no_retry_abort_on_non_2xx"
+            or any(type(payload.get(key)) is not int for key in (
+                "attempts", "successes", "errors", "next_sequence"))):
         _fail()
     return payload
 
@@ -1389,6 +1554,7 @@ def _validate_trace_record(value: object) -> dict[str, object]:
         "request_correlation_id", "session_id", "session_authority_v1",
         "session_authority_sha256", "response_body_sha256",
         "trace_claims_sha256", "response_receipt_v1", "response_receipt_sha256",
+        "response_diagnostics_v1", "response_diagnostics_sha256",
         "append_capability_sha256",
     }
     if (type(value) is not dict or set(value) != keys
@@ -1409,6 +1575,7 @@ def _validate_trace_record(value: object) -> dict[str, object]:
             or not _is_digest(value.get("session_authority_sha256"))
             or not _is_digest(value.get("response_body_sha256"))
             or not _is_digest(value.get("trace_claims_sha256"))
+            or not _is_digest(value.get("response_diagnostics_sha256"))
             or not _is_digest(value.get("response_receipt_sha256"))
             or not _is_digest(value.get("append_capability_sha256"))
             or type(value.get("finish_reason")) is not str
@@ -1426,6 +1593,10 @@ def _validate_trace_record(value: object) -> dict[str, object]:
             or type(value.get("response_receipt_v1")) is not dict
             or canonical_json_sha256(value["response_receipt_v1"])
             != value["response_receipt_sha256"]):
+        _fail()
+    diagnostics = validate_response_diagnostics_v1(
+        value.get("response_diagnostics_v1"))
+    if canonical_json_sha256(diagnostics) != value["response_diagnostics_sha256"]:
         _fail()
     _exact_token_array(value.get("raw_prompt_token_ids"))
     _exact_token_array(value.get("raw_generated_token_ids"))
@@ -1447,7 +1618,7 @@ def _validate_trace_record(value: object) -> dict[str, object]:
         "raw_generated_token_ids": value["raw_generated_token_ids"],
         "finish_reason": value["finish_reason"],
         "usage": value["usage"],
-    }, value["outcome_class"]) != value["trace_claims_sha256"]:
+    }, value["outcome_class"], diagnostics) != value["trace_claims_sha256"]:
         _fail()
     _validate_realized_controls(value.get("realized_controls"))
     unsigned = {key: item for key, item in value.items() if key != "record_id"}
@@ -1462,7 +1633,7 @@ def _head_path(trace_dir: Path) -> Path:
 
 def _initial_head(manifest_sha256: str) -> dict[str, object]:
     return {
-        "schema_version": 1,
+        "schema_version": TRACE_SCHEMA_VERSION,
         "manifest_sha256": manifest_sha256,
         "record_count": 0,
         "last_envelope_sha256": manifest_sha256,
@@ -1474,7 +1645,8 @@ def _validate_head(value: object, manifest_sha256: str) -> dict[str, object]:
             or set(value) != {"schema_version", "manifest_sha256", "record_count",
                               "last_envelope_sha256"}
             or any(type(key) is not str for key in value)
-            or type(value.get("schema_version")) is not int or value.get("schema_version") != 1
+            or type(value.get("schema_version")) is not int
+            or value.get("schema_version") != TRACE_SCHEMA_VERSION
             or value.get("manifest_sha256") != manifest_sha256
             or type(value.get("record_count")) is not int or value["record_count"] < 0
             or not _is_digest(value.get("last_envelope_sha256"))):
@@ -1519,7 +1691,7 @@ def _read_trace(
         if (type(envelope) is not dict or set(envelope) != keys
                 or any(type(key) is not str for key in envelope)
                 or type(envelope.get("schema_version")) is not int
-                or envelope.get("schema_version") != 1
+                or envelope.get("schema_version") != TRACE_SCHEMA_VERSION
                 or type(envelope.get("sequence")) is not int
                 or envelope.get("sequence") != sequence
                 or envelope.get("manifest_sha256") != manifest_sha256
@@ -1578,7 +1750,7 @@ class AtomicTraceLog:
             previous = (self.manifest_sha256 if not envelopes
                         else canonical_json_sha256(envelopes[-1]))
             envelope: dict[str, object] = {
-                "schema_version": 1,
+                "schema_version": TRACE_SCHEMA_VERSION,
                 "sequence": sequence,
                 "manifest_sha256": self.manifest_sha256,
                 "previous_record_sha256": previous,
@@ -1588,7 +1760,7 @@ class AtomicTraceLog:
             target = self.trace_dir / f"{sequence:012d}.json"
             _atomic_create(target, _canonical_json_bytes(envelope) + b"\n")
             head = {
-                "schema_version": 1,
+                "schema_version": TRACE_SCHEMA_VERSION,
                 "manifest_sha256": self.manifest_sha256,
                 "record_count": sequence + 1,
                 "last_envelope_sha256": canonical_json_sha256(envelope),
@@ -1596,7 +1768,9 @@ class AtomicTraceLog:
             _atomic_replace(_head_path(self.trace_dir), _canonical_json_bytes(head) + b"\n")
             return json.loads(_canonical_json_bytes(envelope))
 
-    def finalize(self, *, manifest: object) -> dict[str, object]:
+    def finalize(
+        self, *, manifest: object, final_attempt_summary_v2: object,
+    ) -> dict[str, object]:
         exact_manifest = _validate_manifest(manifest)
         if exact_manifest["manifest_sha256"] != self.manifest_sha256:
             _fail()
@@ -1607,11 +1781,15 @@ class AtomicTraceLog:
                     or len(exact_manifest["request_order"]) != expected_record_count):
                 _fail()
             _validate_schedule_envelopes(envelopes, exact_manifest)
+            authority_payload = _verified_session_payload(
+                exact_manifest, envelopes[0]["record"]["session_authority_v1"])
+            _verified_final_attempt_summary_payload(
+                exact_manifest, authority_payload, final_attempt_summary_v2)
             response_ids = [envelope["record"]["response_id"] for envelope in envelopes]
             if len(response_ids) != len(set(response_ids)):
                 _fail()
             unsigned: dict[str, object] = {
-                "schema_version": 1,
+                "schema_version": TRACE_SCHEMA_VERSION,
                 "manifest_sha256": self.manifest_sha256,
                 "run_challenge_sha256": exact_manifest["run_challenge_sha256"],
                 "record_count": expected_record_count,
@@ -1625,6 +1803,9 @@ class AtomicTraceLog:
                 ]),
                 "session_authority_sha256": envelopes[0]["record"][
                     "session_authority_sha256"],
+                "final_attempt_summary_v2": final_attempt_summary_v2,
+                "final_attempt_summary_sha256": canonical_json_sha256(
+                    final_attempt_summary_v2),
             }
             commitment = dict(unsigned)
             commitment["final_commitment_sha256"] = canonical_json_sha256(unsigned)
@@ -1705,7 +1886,10 @@ def append_exact_trace_response(
         _fail()
     token_evidence = extract_exact_vllm_token_ids(request, response)
     outcome_class = _derive_outcome_class(response, request_payload=request)
-    trace_claims_sha256 = _trace_claims_sha256(token_evidence, outcome_class)
+    diagnostics = response_diagnostics_v1(request, response)
+    diagnostics_sha256 = canonical_json_sha256(diagnostics)
+    trace_claims_sha256 = _trace_claims_sha256(
+        token_evidence, outcome_class, diagnostics)
     response_body_sha256 = hashlib.sha256(response_body).hexdigest()
     append_capability_sha256 = hashlib.sha256(
         bytes.fromhex(append_capability)).hexdigest()
@@ -1716,6 +1900,7 @@ def append_exact_trace_response(
         response_id=token_evidence["response_id"],
         response_body_sha256=response_body_sha256,
         trace_claims_sha256=trace_claims_sha256,
+        response_diagnostics_sha256=diagnostics_sha256,
         append_capability_sha256=append_capability_sha256,
     )
     existing = _read_trace(log.trace_dir, log.manifest_sha256)
@@ -1743,6 +1928,8 @@ def append_exact_trace_response(
         "session_authority_sha256": canonical_json_sha256(session_authority_v1),
         "response_body_sha256": response_body_sha256,
         "trace_claims_sha256": trace_claims_sha256,
+        "response_diagnostics_v1": diagnostics,
+        "response_diagnostics_sha256": diagnostics_sha256,
         "append_capability_sha256": append_capability_sha256,
         "response_receipt_v1": response_receipt_v1,
         "response_receipt_sha256": receipt_sha256,
@@ -1856,7 +2043,8 @@ def _http_chat_transport(
                  "X-ARC3-Request-Correlation": correlation},
     )
     try:
-        with urllib.request.urlopen(request, timeout=900) as response:
+        with urllib.request.urlopen(
+                request, timeout=REPLAY_HTTP_REQUEST_TIMEOUT_S) as response:
             response_body = response.read()
             receipt = decode_header_document(
                 response.headers.get("X-ARC3-Response-Receipt"))
@@ -1869,6 +2057,28 @@ def _http_chat_transport(
     }
 
 
+def _http_finalize_transport(
+    endpoint: str, bearer: str, session_authority_v1: dict[str, object],
+) -> dict[str, object]:
+    request = urllib.request.Request(
+        endpoint.rstrip("/") + "/replay/finalize", method="POST",
+        headers={
+            "Authorization": f"Bearer {bearer}",
+            "X-ARC3-Replay-Session": encode_header_document(session_authority_v1),
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            if response.status != 200:
+                _fail()
+            response.read()
+            summary = decode_header_document(
+                response.headers.get("X-ARC3-Replay-Final"))
+    except Exception:  # noqa: BLE001 - generic boundary must not leak details
+        _fail()
+    return summary
+
+
 class ReplayCaptureSession:
     """One parent-challenged, manifest-gated capture session."""
 
@@ -1879,6 +2089,7 @@ class ReplayCaptureSession:
         endpoint: object, bearer_token: object,
         identity_transport: Callable[..., object] | None = None,
         chat_transport: Callable[..., object] | None = None,
+        finalize_transport: Callable[..., object] | None = None,
         public_synthetic_authority_path: Path | str | None = None,
     ) -> "ReplayCaptureSession":
         manifest = load_replay_manifest(
@@ -1920,6 +2131,7 @@ class ReplayCaptureSession:
             run_challenge=run_challenge, challenge_digest=challenge_digest,
             identity_transport=identity_transport or _http_identity_transport,
             chat_transport=chat_transport or _http_chat_transport,
+            finalize_transport=finalize_transport or _http_finalize_transport,
         )
 
     def __init__(
@@ -1928,6 +2140,7 @@ class ReplayCaptureSession:
         run_challenge: str, challenge_digest: str,
         identity_transport: Callable[..., object],
         chat_transport: Callable[..., object],
+        finalize_transport: Callable[..., object],
     ) -> None:
         self.manifest = manifest
         self.corpus = corpus
@@ -1938,6 +2151,7 @@ class ReplayCaptureSession:
         self._challenge_digest = challenge_digest
         self._identity_transport = identity_transport
         self._chat_transport = chat_transport
+        self._finalize_transport = finalize_transport
         self._realized_identity: dict[str, object] | None = None
         self._session_authority: dict[str, object] | None = None
 
@@ -2031,7 +2245,17 @@ class ReplayCaptureSession:
         return request
 
     def finalize(self) -> dict[str, object]:
-        return self.log.finalize(manifest=self.manifest)
+        self._identity()
+        if self._session_authority is None:
+            _fail()
+        authority_payload = _verified_session_payload(
+            self.manifest, self._session_authority)
+        summary = self._finalize_transport(
+            self._endpoint, self._bearer_token, self._session_authority)
+        _verified_final_attempt_summary_payload(
+            self.manifest, authority_payload, summary)
+        return self.log.finalize(
+            manifest=self.manifest, final_attempt_summary_v2=summary)
 
 
 def _validate_schedule_envelopes(
@@ -2071,6 +2295,8 @@ def _validate_schedule_envelopes(
             response_id=record["response_id"],
             response_body_sha256=record["response_body_sha256"],
             trace_claims_sha256=record["trace_claims_sha256"],
+            response_diagnostics_sha256=record[
+                "response_diagnostics_sha256"],
             append_capability_sha256=record["append_capability_sha256"],
         )
         if (record["prompt_id"] != order["prompt_id"]
@@ -2124,13 +2350,14 @@ def validate_complete_trace(
         "schema_version", "manifest_sha256", "run_challenge_sha256",
         "record_count", "last_envelope_sha256", "response_ids_sha256",
         "response_receipts_sha256", "session_authority_sha256",
+        "final_attempt_summary_v2", "final_attempt_summary_sha256",
         "final_commitment_sha256",
     }
     response_ids = [envelope["record"]["response_id"] for envelope in envelopes]
     unsigned = {key: value for key, value in commitment.items()
                 if key != "final_commitment_sha256"} if type(commitment) is dict else {}
     if (type(commitment) is not dict or set(commitment) != keys
-            or commitment.get("schema_version") != 1
+            or commitment.get("schema_version") != TRACE_SCHEMA_VERSION
             or commitment.get("manifest_sha256") != exact_manifest["manifest_sha256"]
             or commitment.get("run_challenge_sha256")
             != exact_manifest["run_challenge_sha256"]
@@ -2144,11 +2371,18 @@ def validate_complete_trace(
             ])
             or commitment.get("session_authority_sha256")
             != envelopes[0]["record"]["session_authority_sha256"]
+            or canonical_json_sha256(commitment.get("final_attempt_summary_v2"))
+            != commitment.get("final_attempt_summary_sha256")
             or commitment.get("final_commitment_sha256")
             != canonical_json_sha256(unsigned)
             or commitment.get("final_commitment_sha256")
             != expected_final_commitment_sha256):
         _fail()
+    authority_payload = _verified_session_payload(
+        exact_manifest, envelopes[0]["record"]["session_authority_v1"])
+    _verified_final_attempt_summary_payload(
+        exact_manifest, authority_payload,
+        commitment["final_attempt_summary_v2"])
     return envelopes
 
 

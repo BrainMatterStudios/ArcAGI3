@@ -224,8 +224,8 @@ def _response_body(response: dict[str, object] | None = None) -> bytes:
 
 def _session_authority(manifest: dict[str, object], session_id: str = "1" * 64):
     return receipt_crypto.sign_document_v1(RECEIPT_PRIVATE_KEY_HEX, {
-        "schema_version": 1,
-        "domain": "arc3-qwen38-replay-session-v1",
+        "schema_version": 2,
+        "domain": "arc3-qwen38-replay-session-v2",
         "manifest_sha256": manifest["manifest_sha256"],
         "run_challenge_sha256": manifest["run_challenge_sha256"],
         "session_id": session_id,
@@ -259,8 +259,8 @@ def _response_receipt(
     request_sha256 = canonical_json_sha256(request)
     trace_claims_sha256 = replay.response_trace_claims_sha256(request, response)
     return receipt_crypto.sign_document_v1(RECEIPT_PRIVATE_KEY_HEX, {
-        "schema_version": 1,
-        "domain": "arc3-qwen38-response-receipt-v1",
+        "schema_version": 2,
+        "domain": "arc3-qwen38-response-receipt-v2",
         "manifest_sha256": manifest["manifest_sha256"],
         "run_challenge_sha256": manifest["run_challenge_sha256"],
         "session_id": session_id,
@@ -271,6 +271,8 @@ def _response_receipt(
         "response_id": response["id"],
         "response_body_sha256": hashlib.sha256(response_body).hexdigest(),
         "trace_claims_sha256": trace_claims_sha256,
+        "response_diagnostics_sha256": canonical_json_sha256(
+            replay.response_diagnostics_v1(request, response)),
         "append_capability_sha256": hashlib.sha256(
             bytes.fromhex(append_capability)).hexdigest(),
         "server_identity_sha256": manifest["server_identity_sha256"],
@@ -293,6 +295,20 @@ def _append_direct(
         append_capability="e" * 64,
         realized_server_identity_v1=_identity(),
     )
+
+
+def _final_summary(manifest: dict[str, object], session_id: str = "1" * 64):
+    return receipt_crypto.sign_document_v1(RECEIPT_PRIVATE_KEY_HEX, {
+        "schema_version": 2,
+        "domain": "arc3-qwen38-replay-final-v2",
+        "manifest_sha256": manifest["manifest_sha256"],
+        "run_challenge_sha256": manifest["run_challenge_sha256"],
+        "session_id": session_id,
+        "server_identity_sha256": manifest["server_identity_sha256"],
+        "attempts": 120, "successes": 120, "errors": 0,
+        "next_sequence": 120,
+        "policy": "exactly_one_no_retry_abort_on_non_2xx",
+    })
 
 
 def test_scored_payload_enables_native_token_ids_only_for_exact_trace() -> None:
@@ -581,8 +597,8 @@ def test_exact_response_rejects_int_subclasses() -> None:
 def test_manifest_binds_exact_corpus_identity_arms_seeds_order_and_server() -> None:
     manifest = _manifest()
 
-    assert manifest["schema_version"] == 1
-    assert manifest["capture_protocol"] == "exact_vllm_token_ids_v1"
+    assert manifest["schema_version"] == 2
+    assert manifest["capture_protocol"] == "exact_vllm_token_ids_and_diagnostics_v2"
     assert manifest["seeds"] == [17, 29, 43]
     assert [arm["arm_id"] for arm in manifest["arms"]] == ["A", "B", "C", "D"]
     assert len(manifest["request_order"]) == 120
@@ -928,8 +944,9 @@ def test_atomic_hash_chained_trace_round_trip_contains_only_allowlisted_evidence
         "outcome_class", "authorized_request_sha256", "run_challenge_sha256",
         "request_correlation_id", "session_id", "session_authority_v1",
         "session_authority_sha256", "response_body_sha256",
-        "trace_claims_sha256", "response_receipt_v1", "response_receipt_sha256",
-        "append_capability_sha256",
+            "trace_claims_sha256", "response_receipt_v1", "response_receipt_sha256",
+            "response_diagnostics_v1", "response_diagnostics_sha256",
+            "append_capability_sha256",
     }
     encoded = json.dumps(records, sort_keys=True)
     for forbidden in (
@@ -1148,7 +1165,7 @@ def test_real_process_capture_all_uses_one_signed_session_for_all_120_rows(
     assert len({row["record"]["session_id"] for row in records}) == 1
     assert {row["record"]["outcome_class"] for row in records} == {"parse_error"}
     assert response_count == 120
-    assert persistence_count == 121
+    assert persistence_count == 242
 
 
 def _request_for_order(manifest: dict[str, object], order_index: int) -> dict[str, object]:
@@ -1189,6 +1206,10 @@ def _capture_session(
             "append_capability": "e" * 64,
         }
 
+    def finalize_transport(endpoint, bearer, authority):
+        calls.append(("finalize", authority["payload"]["session_id"]))
+        return _final_summary(manifest, authority["payload"]["session_id"])
+
     session = replay.ReplayCaptureSession.from_paths(
         manifest_path=manifest_path,
         expected_manifest_sha256=manifest["manifest_sha256"],
@@ -1199,6 +1220,7 @@ def _capture_session(
         bearer_token="in-memory-only",
         identity_transport=identity_transport,
         chat_transport=chat_transport,
+        finalize_transport=finalize_transport,
     )
     return manifest, session, calls
 
@@ -2101,7 +2123,9 @@ def test_server_and_client_share_request_aware_tool_call_claims() -> None:
 
     digest = replay.response_trace_claims_sha256(controlled_request, response)
     evidence = extract_exact_vllm_token_ids(controlled_request, response)
-    assert digest == replay._trace_claims_sha256(evidence, "success_tool_call")
+    assert digest == replay._trace_claims_sha256(
+        evidence, "success_tool_call",
+        replay.response_diagnostics_v1(controlled_request, response))
 
 
 @pytest.mark.parametrize(("message", "finish_reason"), [

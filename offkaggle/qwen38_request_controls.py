@@ -8,11 +8,19 @@ from typing import Literal
 
 
 ReasoningEffort = Literal["inherit", "xhigh", "medium", "low"]
-TokenTrace = Literal["disabled", "exact_vllm_token_ids_v1"]
+TokenTrace = Literal[
+    "disabled",
+    "exact_vllm_token_ids_v1",
+    "exact_vllm_token_ids_and_diagnostics_v2",
+]
 
 _REASONING_EFFORTS = frozenset({"inherit", "xhigh", "medium", "low"})
 _OUTPUT_TOKEN_CAPS = frozenset({4096, 8192})
-_TOKEN_TRACES = frozenset({"disabled", "exact_vllm_token_ids_v1"})
+_TOKEN_TRACES = frozenset({
+    "disabled",
+    "exact_vllm_token_ids_v1",
+    "exact_vllm_token_ids_and_diagnostics_v2",
+})
 _CONTROL_KEYS = frozenset({
     "enabled",
     "reasoning_effort",

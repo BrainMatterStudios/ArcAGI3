@@ -118,7 +118,10 @@ def completed_trace(tmp_path_factory: pytest.TempPathFactory):
             ),
             latency_monotonic_seconds=latency,
         )
-    final = log.finalize(manifest=manifest)
+    final = log.finalize(
+        manifest=manifest,
+        final_attempt_summary_v2=trace_fixtures._final_summary(manifest),
+    )
     return manifest_path, trace_dir, final["final_commitment_sha256"]
 
 

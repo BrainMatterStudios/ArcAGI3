@@ -141,15 +141,17 @@ def _handler(serve, token: str, identity: dict, *, authorization: str = "",
     }
     handler.rfile = io.BytesIO(body)
     replies = []
-    handler._reply = lambda code, body, ctype="application/json", replay_challenge=None, replay_session=None, response_receipt=None, append_capability=None: replies.append(
+    handler._reply = lambda code, body, ctype="application/json", replay_challenge=None, replay_session=None, response_receipt=None, append_capability=None, replay_final=None: replies.append(
         ((code, body, ctype) if all(
             item is None for item in (
-                replay_challenge, replay_session, response_receipt, append_capability))
+                replay_challenge, replay_session, response_receipt, append_capability,
+                replay_final))
          else (code, body, ctype, replay_challenge)
          if (replay_challenge is not None and replay_session is None
-             and response_receipt is None and append_capability is None)
+             and response_receipt is None and append_capability is None
+             and replay_final is None)
          else (code, body, ctype, replay_challenge, replay_session,
-               response_receipt, append_capability))
+               response_receipt, append_capability, replay_final))
     )
     return handler, replies
 
@@ -294,7 +296,7 @@ def test_server_issues_durable_session_and_signed_sequence_consuming_response_re
     assert receipt_payload["sequence"] == 0
     assert receipt_payload["append_capability_sha256"] == hashlib.sha256(
         bytes.fromhex(replies[0][6])).hexdigest()
-    assert persisted == ["persisted", "persisted"]
+    assert persisted == ["persisted", "persisted", "persisted"]
 
     replayed, denied = _handler(
         serve, "top-secret", identity, authorization="Bearer top-secret",
@@ -306,6 +308,143 @@ def test_server_issues_durable_session_and_signed_sequence_consuming_response_re
     replayed._handle()
     assert denied == [(409, b'{"error":"replay rejected"}', "application/json")]
 
+
+def test_server_finalizes_only_exact_attempt_ledger_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve = _load("qwen38_signed_replay_final", "modal_vllm_serve_qwen38.py")
+    ledger = tmp_path / "ledger"
+    monkeypatch.setenv("ARC3_REPLAY_CHALLENGE_LEDGER", str(ledger))
+    identity = _identity()
+    raw_challenge = "d" * 64
+    challenge_sha256 = hashlib.sha256(bytes.fromhex(raw_challenge)).hexdigest()
+    handler, replies = _handler(
+        serve, "top-secret", identity, authorization="Bearer top-secret",
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=lambda: None,
+    )
+    handler.headers.update({
+        "X-ARC3-Run-Challenge": raw_challenge,
+        "X-ARC3-Manifest-SHA256": "e" * 64,
+        "X-ARC3-Server-Identity-SHA256": canonical_json_sha256(identity),
+    })
+    handler._handle()
+    session_encoded = replies[0][4]
+    authority = receipt_crypto.decode_header_document(session_encoded)
+    state_path = ledger / f"challenge-{challenge_sha256}.json"
+    state = json.loads(state_path.read_text())
+    state.update(attempts=120, successes=120, errors=0, next_sequence=120)
+    state_path.write_bytes(receipt_crypto.canonical_bytes(state))
+
+    finalizer, final_replies = _handler(
+        serve, "top-secret", identity, authorization="Bearer top-secret",
+        path="/v1/replay/finalize", method="POST",
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=lambda: None,
+    )
+    finalizer.headers["X-ARC3-Replay-Session"] = session_encoded
+    finalizer._handle()
+    assert final_replies[0][:3] == (
+        200, b'{"status":"finalized"}', "application/json")
+    signed_final = receipt_crypto.decode_header_document(final_replies[0][7])
+    payload = receipt_crypto.verify_document_v1(
+        receipt_crypto.public_key_v1_from_private_hex(RECEIPT_PRIVATE_KEY_HEX),
+        signed_final)
+    assert payload == {
+        "schema_version": 2,
+        "domain": "arc3-qwen38-replay-final-v2",
+        "manifest_sha256": "e" * 64,
+        "run_challenge_sha256": challenge_sha256,
+        "session_id": authority["payload"]["session_id"],
+        "server_identity_sha256": canonical_json_sha256(identity),
+        "attempts": 120, "successes": 120, "errors": 0,
+        "next_sequence": 120,
+        "policy": "exactly_one_no_retry_abort_on_non_2xx",
+    }
+    finalizer2, denied = _handler(
+        serve, "top-secret", identity, authorization="Bearer top-secret",
+        path="/v1/replay/finalize", method="POST",
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=lambda: None,
+    )
+    finalizer2.headers["X-ARC3-Replay-Session"] = session_encoded
+    finalizer2._handle()
+    assert denied == [(409, b'{"error":"replay rejected"}', "application/json")]
+
+
+def test_non_2xx_durably_poisons_retry_and_finalization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve = _load("qwen38_signed_replay_error", "modal_vllm_serve_qwen38.py")
+    ledger = tmp_path / "ledger"
+    monkeypatch.setenv("ARC3_REPLAY_CHALLENGE_LEDGER", str(ledger))
+    identity = _identity()
+    raw_challenge = "8" * 64
+    challenge_sha256 = hashlib.sha256(bytes.fromhex(raw_challenge)).hexdigest()
+    identity_handler, replies = _handler(
+        serve, "top-secret", identity, authorization="Bearer top-secret",
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=lambda: None,
+    )
+    identity_handler.headers.update({
+        "X-ARC3-Run-Challenge": raw_challenge,
+        "X-ARC3-Manifest-SHA256": "9" * 64,
+        "X-ARC3-Server-Identity-SHA256": canonical_json_sha256(identity),
+    })
+    identity_handler._handle()
+    session_encoded = replies[0][4]
+    authority = receipt_crypto.decode_header_document(session_encoded)
+    session = authority["payload"]
+    request_body = b'{"model":"synthetic","return_token_ids":true,"stream":false}'
+    request_sha256 = hashlib.sha256(request_body).hexdigest()
+    correlation = canonical_json_sha256({
+        "domain": "arc3-qwen38-request-correlation-v2",
+        "manifest_sha256": session["manifest_sha256"],
+        "run_challenge_sha256": session["run_challenge_sha256"],
+        "session_id": session["session_id"],
+        "sequence": 0,
+        "request_sha256": request_sha256,
+    })
+
+    def upstream_error(*_args, **_kwargs):
+        raise serve.urllib.error.HTTPError(
+            "http://upstream", 503, "unavailable", {}, io.BytesIO(b"{}"))
+
+    monkeypatch.setattr(serve.urllib.request, "urlopen", upstream_error)
+
+    def request_handler(path="/v1/chat/completions", body=request_body):
+        handler, output = _handler(
+            serve, "top-secret", identity, authorization="Bearer top-secret",
+            path=path, method="POST", body=body,
+            receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+            persistence_hook=lambda: None,
+        )
+        handler.headers["X-ARC3-Replay-Session"] = session_encoded
+        if body:
+            handler.headers.update({
+                "X-ARC3-Sequence": "0",
+                "X-ARC3-Request-SHA256": request_sha256,
+                "X-ARC3-Request-Correlation": correlation,
+            })
+        handler._handle()
+        return output
+
+    assert request_handler() == [(503, b"{}", "application/json")]
+    state = json.loads((
+        ledger / f"challenge-{challenge_sha256}.json").read_text())
+    assert state == {
+        "schema_version": 2,
+        "session_authority_v1": authority,
+        "next_sequence": 0,
+        "attempts": 1,
+        "successes": 0,
+        "errors": 1,
+        "finalized": False,
+    }
+    assert request_handler() == [
+        (409, b'{"error":"replay rejected"}', "application/json")]
+    assert request_handler("/v1/replay/finalize", b"") == [
+        (409, b'{"error":"replay rejected"}', "application/json")]
 
 def test_replay_ledger_rejects_symlinked_ancestor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

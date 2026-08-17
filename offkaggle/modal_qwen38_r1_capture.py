@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 
 from offkaggle import modal_vllm_serve_qwen38 as server
 from offkaggle.qwen38_replay_receipt import public_key_v1_from_private_hex
+from offkaggle.qwen38_replay_trace import REPLAY_TOTAL_SESSION_DEADLINE_S
 
 
 if server.modal is None:  # pragma: no cover - depends on optional Modal client
@@ -40,13 +42,19 @@ _local_bearer = ""
 
 app = modal.App("arc3-qwen38-r1-capture")
 
+# Six hours is the intentional total H100 cost guard. A synthetic request that
+# consumes its 300-second client timeout, or a session that cannot complete
+# all 120 rows inside this deadline, is invalid rather than retryable.
+R1_CAPTURE_HARD_TIMEOUT_S = REPLAY_TOTAL_SESSION_DEADLINE_S
+R1_CAPTURE_PLATFORM_TIMEOUT_S = R1_CAPTURE_HARD_TIMEOUT_S + 900
+
 
 @app.function(
     image=server.image,
     gpu=f"{server.GPU_KIND}:{server.N_GPU}",
     volumes={server.CACHE_DIR: server.hf_cache_vol},
     secrets=[receipt_secret],
-    timeout=server.PROXY_UPSTREAM_TIMEOUT_S,
+    timeout=R1_CAPTURE_PLATFORM_TIMEOUT_S,
     scaledown_window=server.IDLE_TIMEOUT_S,
     max_containers=1,
 )
@@ -54,14 +62,34 @@ app = modal.App("arc3-qwen38-r1-capture")
 @modal.web_server(port=server.PROXY_PORT, startup_timeout=server.STARTUP_TIMEOUT_S)
 def serve_replay() -> None:
     """Expose exactly one sequential signed replay session, then scale down."""
-    model_path = server._download_snapshot()
-    server_identity = server._realized_server_identity(model_path)
-    server.hf_cache_vol.commit()
-    process = subprocess.Popen(server.vllm_cmd(model_path))
-    server._wait_for_vllm(server.VLLM_READY_TIMEOUT_S, process)
-    server._start_lifetime_watchdog()
-    server._run_auth_proxy(
-        server_identity, persistence_hook=server.hf_cache_vol.commit)
+    deadline = time.monotonic() + R1_CAPTURE_HARD_TIMEOUT_S
+    process = None
+    proxy = None
+    proxy_thread = None
+    try:
+        model_path = server._download_snapshot()
+        server_identity = server._realized_server_identity(model_path)
+        server.hf_cache_vol.commit()
+        process = subprocess.Popen(
+            server.vllm_cmd(model_path), start_new_session=True)
+        server._wait_for_vllm(server.VLLM_READY_TIMEOUT_S, process)
+        proxy, proxy_thread = server._run_auth_proxy(
+            server_identity, persistence_hook=server.hf_cache_vol.commit)
+        while process.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("R1 capture hard deadline reached")
+            time.sleep(min(1.0, remaining))
+        raise RuntimeError(
+            f"vLLM server exited before capture shutdown: {process.returncode}")
+    finally:
+        try:
+            server._stop_auth_proxy(proxy, proxy_thread)
+        finally:
+            server._terminate_transport_process(process)
 
 
-__all__ = ["app", "serve_replay"]
+__all__ = [
+    "R1_CAPTURE_HARD_TIMEOUT_S", "R1_CAPTURE_PLATFORM_TIMEOUT_S",
+    "app", "serve_replay",
+]

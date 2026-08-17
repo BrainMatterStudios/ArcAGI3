@@ -481,7 +481,8 @@ def _auth_proxy_handler(
                    replay_challenge: str | None = None,
                    replay_session: str | None = None,
                    response_receipt: str | None = None,
-                   append_capability: str | None = None) -> None:
+                   append_capability: str | None = None,
+                   replay_final: str | None = None) -> None:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
@@ -493,6 +494,8 @@ def _auth_proxy_handler(
                 self.send_header("X-ARC3-Response-Receipt", response_receipt)
             if append_capability is not None:
                 self.send_header("X-ARC3-Append-Capability", append_capability)
+            if replay_final is not None:
+                self.send_header("X-ARC3-Replay-Final", replay_final)
             self.end_headers()
             self.wfile.write(body)
 
@@ -546,8 +549,8 @@ def _auth_proxy_handler(
                     challenge_sha256 = hashlib.sha256(
                         bytes.fromhex(raw_challenge)).hexdigest()
                     session_payload = {
-                        "schema_version": 1,
-                        "domain": "arc3-qwen38-replay-session-v1",
+                        "schema_version": 2,
+                        "domain": "arc3-qwen38-replay-session-v2",
                         "manifest_sha256": manifest_sha256,
                         "run_challenge_sha256": challenge_sha256,
                         "session_id": secrets.token_hex(32),
@@ -564,9 +567,13 @@ def _auth_proxy_handler(
                         self._reply(503, b'{"error":"service unavailable"}')
                         return
                     state = {
-                        "schema_version": 1,
+                        "schema_version": 2,
                         "session_authority_v1": authority,
                         "next_sequence": 0,
+                        "attempts": 0,
+                        "successes": 0,
+                        "errors": 0,
+                        "finalized": False,
                     }
                     status = create_replay_state(challenge_sha256, state)
                     if status == "duplicate":
@@ -595,9 +602,12 @@ def _auth_proxy_handler(
             body = self.rfile.read(length) if length else None
             session_header = self.headers.get("X-ARC3-Replay-Session")
             if session_header is not None:
-                if (path_only != "/v1/chat/completions" or self.command != "POST"
+                is_chat = path_only == "/v1/chat/completions" and self.command == "POST"
+                is_finalize = path_only == "/v1/replay/finalize" and self.command == "POST"
+                if (not (is_chat or is_finalize)
                         or replay_public_key is None or persistence_hook is None
-                        or type(body) is not bytes or not body):
+                        or (is_chat and (type(body) is not bytes or not body))
+                        or (is_finalize and body is not None)):
                     self._reply(400, b'{"error":"invalid request"}')
                     return
                 try:
@@ -626,16 +636,17 @@ def _auth_proxy_handler(
                     "request_sha256": request_sha256,
                 })).hexdigest()
                 if (set(session_payload) != authority_keys
-                        or session_payload.get("schema_version") != 1
-                        or session_payload.get("domain") != "arc3-qwen38-replay-session-v1"
+                        or session_payload.get("schema_version") != 2
+                        or session_payload.get("domain") != "arc3-qwen38-replay-session-v2"
                         or session_payload.get("server_identity_sha256")
                         != hashlib.sha256(identity_body).hexdigest()
                         or session_payload.get("receipt_public_key_sha256")
                         != hashlib.sha256(_receipt_canonical_bytes(replay_public_key)).hexdigest()
                         or session_payload.get("expected_record_count") != 120
-                        or type(sequence) is not int or not 0 <= sequence < 120
-                        or request_sha256 != hashlib.sha256(body).hexdigest()
-                        or request_correlation != expected_correlation):
+                        or (is_chat and (
+                            type(sequence) is not int or not 0 <= sequence < 120
+                            or request_sha256 != hashlib.sha256(body).hexdigest()
+                            or request_correlation != expected_correlation))):
                     self._reply(400, b'{"error":"invalid request"}')
                     return
                 directory_fd = -1
@@ -645,13 +656,58 @@ def _auth_proxy_handler(
                         session_payload["run_challenge_sha256"])
                     state = read_locked_replay_state(state_fd)
                     if (set(state) != {
-                            "schema_version", "session_authority_v1", "next_sequence"}
-                            or state.get("schema_version") != 1
+                            "schema_version", "session_authority_v1", "next_sequence",
+                            "attempts", "successes", "errors", "finalized"}
+                            or state.get("schema_version") != 2
                             or _receipt_canonical_bytes(state.get("session_authority_v1"))
                             != _receipt_canonical_bytes(authority)
-                            or state.get("next_sequence") != sequence):
+                            or any(type(state.get(key)) is not int for key in (
+                                "next_sequence", "attempts", "successes", "errors"))
+                            or type(state.get("finalized")) is not bool
+                            or state["attempts"] != state["successes"] + state["errors"]
+                            or state["next_sequence"] != state["successes"]
+                            or state["errors"] != 0
+                            or state["finalized"]
+                            or (is_chat and state.get("next_sequence") != sequence)):
                         self._reply(409, b'{"error":"replay rejected"}')
                         return
+                    if is_finalize:
+                        if state != {
+                            "schema_version": 2,
+                            "session_authority_v1": authority,
+                            "next_sequence": 120,
+                            "attempts": 120,
+                            "successes": 120,
+                            "errors": 0,
+                            "finalized": False,
+                        }:
+                            self._reply(409, b'{"error":"replay rejected"}')
+                            return
+                        final_payload = {
+                            "schema_version": 2,
+                            "domain": "arc3-qwen38-replay-final-v2",
+                            "manifest_sha256": session_payload["manifest_sha256"],
+                            "run_challenge_sha256": session_payload[
+                                "run_challenge_sha256"],
+                            "session_id": session_payload["session_id"],
+                            "server_identity_sha256": session_payload[
+                                "server_identity_sha256"],
+                            "attempts": 120,
+                            "successes": 120,
+                            "errors": 0,
+                            "next_sequence": 120,
+                            "policy": "exactly_one_no_retry_abort_on_non_2xx",
+                        }
+                        final_document = _sign_receipt_document(
+                            receipt_private_key, final_payload)
+                        state["finalized"] = True
+                        write_locked_replay_state(directory_fd, state_fd, state)
+                        self._reply(
+                            200, b'{"status":"finalized"}',
+                            replay_final=_encode_receipt_header(final_document))
+                        return
+                    state["attempts"] += 1
+                    write_locked_replay_state(directory_fd, state_fd, state)
                     req = urllib.request.Request(
                         f"http://{VLLM_HOST}:{VLLM_PORT}{self.path}",
                         data=body, method=self.command)
@@ -676,8 +732,8 @@ def _auth_proxy_handler(
                                     response_trace_claims_sha256,
                                 )
                             receipt_payload = {
-                                "schema_version": 1,
-                                "domain": "arc3-qwen38-response-receipt-v1",
+                                "schema_version": 2,
+                                "domain": "arc3-qwen38-response-receipt-v2",
                                 "manifest_sha256": session_payload["manifest_sha256"],
                                 "run_challenge_sha256": session_payload[
                                     "run_challenge_sha256"],
@@ -689,16 +745,27 @@ def _auth_proxy_handler(
                                 "response_body_sha256": hashlib.sha256(data).hexdigest(),
                                 "trace_claims_sha256": response_trace_claims_sha256(
                                     json.loads(body), parsed),
+                                "response_diagnostics_sha256": "",
                                 "append_capability_sha256": "",
                                 "server_identity_sha256": session_payload[
                                     "server_identity_sha256"],
                             }
                             append_capability = secrets.token_hex(32)
+                            try:
+                                from qwen38_replay_trace import (
+                                    canonical_json_sha256, response_diagnostics_v1)
+                            except ModuleNotFoundError:
+                                from offkaggle.qwen38_replay_trace import (
+                                    canonical_json_sha256, response_diagnostics_v1)
+                            receipt_payload["response_diagnostics_sha256"] = (
+                                canonical_json_sha256(response_diagnostics_v1(
+                                    json.loads(body), parsed)))
                             receipt_payload["append_capability_sha256"] = hashlib.sha256(
                                 bytes.fromhex(append_capability)).hexdigest()
                             receipt = _sign_receipt_document(
                                 receipt_private_key, receipt_payload)
                             receipt_header = _encode_receipt_header(receipt)
+                            state["successes"] += 1
                             state["next_sequence"] = sequence + 1
                             write_locked_replay_state(directory_fd, state_fd, state)
                             self._reply(
@@ -708,9 +775,21 @@ def _auth_proxy_handler(
                                 append_capability=append_capability)
                             return
                     except urllib.error.HTTPError as error:
+                        state["errors"] += 1
+                        write_locked_replay_state(directory_fd, state_fd, state)
                         self._reply(error.code, error.read() or b"{}")
                         return
                 except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                    if state_fd >= 0:
+                        try:
+                            state = read_locked_replay_state(state_fd)
+                            if (type(state) is dict
+                                    and state.get("attempts", 0)
+                                    > state.get("successes", 0) + state.get("errors", 0)):
+                                state["errors"] += 1
+                                write_locked_replay_state(directory_fd, state_fd, state)
+                        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                            pass
                     self._reply(502, b'{"error":"upstream unavailable"}')
                     return
                 finally:
