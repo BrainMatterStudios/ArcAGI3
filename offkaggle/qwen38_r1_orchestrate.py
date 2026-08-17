@@ -73,8 +73,10 @@ class _Run:
         self.process: subprocess.Popen[str] | None = None
         self._cleaned = False
         self._cleaning = False
+        self._stopped_target: str | None = None
         self._pending_signal: int | None = None
         self._lock = threading.RLock()
+        self._output_reader: threading.Thread | None = None
         self._secret_lock = threading.Lock()
         self._redaction_closed = False
         self.secrets: list[str] = []
@@ -87,6 +89,8 @@ class _Run:
                 self.app_id = app_id
             elif self.app_id != app_id:
                 raise RuntimeError("conflicting Modal app IDs")
+            if self._stopped_target not in {None, app_id}:
+                self._cleaned = False
 
     def redact(self, text: str) -> str:
         with self._secret_lock:
@@ -110,6 +114,7 @@ class _Run:
                 return
             self._cleaning = True
         remote_stopped = False
+        exact_attempts = 0
         try:
             process = self.process
             if process is not None:
@@ -126,31 +131,69 @@ class _Run:
                             pass
                 except (OSError, subprocess.SubprocessError):
                     pass
+                with self._lock:
+                    output_reader = self._output_reader
+                if (output_reader is not None
+                        and output_reader is not threading.current_thread()):
+                    try:
+                        output_reader.join(timeout=15)
+                    except RuntimeError:
+                        # A signal can enter cleanup after the reader is
+                        # registered but immediately before Thread.start().
+                        pass
         finally:
             try:
-                for _attempt in range(3):
+                name_attempts = 0
+                while True:
+                    with self._lock:
+                        current_app_id = self.app_id
+                    if current_app_id is None:
+                        if name_attempts >= 3:
+                            break
+                        name_attempts += 1
+                        stop_target = self.app_name
+                    else:
+                        if exact_attempts >= 3:
+                            break
+                        exact_attempts += 1
+                        stop_target = current_app_id
                     try:
-                        with self._lock:
-                            stop_target = self.app_id or self.app_name
                         stopped = subprocess.run(
                             ["modal", "app", "stop", "-y", stop_target],
                             text=True, capture_output=True, check=False, timeout=30)
                     except Exception:  # noqa: BLE001 - cleanup must keep retrying
                         continue
-                    if stopped.returncode == 0:
-                        remote_stopped = True
-                        break
-                    sys.stderr.write(self.redact(stopped.stderr))
+                    with self._lock:
+                        current_app_id = self.app_id
+                        target_superseded = (
+                            current_app_id is not None
+                            and stop_target != current_app_id
+                        )
+                        if stopped.returncode == 0 and not target_superseded:
+                            self._stopped_target = stop_target
+                            self._cleaned = True
+                            remote_stopped = True
+                            break
+                    if stopped.returncode != 0:
+                        sys.stderr.write(self.redact(stopped.stderr))
             finally:
                 with self._secret_lock:
                     for index in range(len(self.secrets)):
                         self.secrets[index] = ""
                     self._redaction_closed = True
                 with self._lock:
-                    self._cleaned = remote_stopped
+                    rerun_for_exact_id = (
+                        self.app_id is not None
+                        and exact_attempts == 0
+                        and self._stopped_target != self.app_id
+                    )
+                    if not remote_stopped or rerun_for_exact_id:
+                        self._cleaned = False
                     self._cleaning = False
                     pending_signal = self._pending_signal
                     self._pending_signal = None
+                if rerun_for_exact_id:
+                    self.cleanup()
                 if pending_signal is not None:
                     raise SystemExit(128 + pending_signal)
 
@@ -186,7 +229,7 @@ def _read_modal_endpoint(
                 if app_id_match is not None:
                     run.record_app_id(app_id_match.group("app_id"))
                     app_id_seen = True
-                if endpoint is None:
+                if app_id_seen and endpoint is None:
                     endpoint_match = _SERVE_REPLAY_ENDPOINT.search(line)
                     if endpoint_match is not None:
                         endpoint = endpoint_match.group("endpoint") + "/v1"
@@ -197,7 +240,10 @@ def _read_modal_endpoint(
             if not endpoint_sent:
                 endpoints.put(None)
 
-    threading.Thread(target=read_lines, daemon=True).start()
+    output_reader = threading.Thread(target=read_lines, daemon=True)
+    with run._lock:
+        run._output_reader = output_reader
+    output_reader.start()
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:

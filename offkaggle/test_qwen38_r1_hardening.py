@@ -98,6 +98,110 @@ def test_cleanup_upgrades_name_fallback_to_exact_id_between_retries(
     assert run._cleaned is True
 
 
+def test_cleanup_rechecks_late_exact_id_after_successful_name_fallback(
+    monkeypatch,
+) -> None:
+    commands: list[list[str]] = []
+    run = orchestrate._Run("best-effort-display-name")
+
+    def stop_app(command, **_kwargs):
+        commands.append(command)
+        if len(commands) == 1:
+            run.record_app_id(APP_ID)
+        return type("Result", (), {"returncode": 0, "stderr": ""})()
+
+    monkeypatch.setattr(orchestrate.subprocess, "run", stop_app)
+
+    run.cleanup()
+
+    assert commands == [
+        ["modal", "app", "stop", "-y", "best-effort-display-name"],
+        ["modal", "app", "stop", "-y", APP_ID],
+    ]
+    assert run._cleaned is True
+
+
+def test_late_reader_id_invalidates_name_success_for_main_owned_cleanup(
+    monkeypatch,
+) -> None:
+    commands: list[list[str]] = []
+    run = orchestrate._Run("best-effort-display-name")
+
+    def stop_app(command, **_kwargs):
+        commands.append(command)
+        return type("Result", (), {"returncode": 0, "stderr": ""})()
+
+    monkeypatch.setattr(orchestrate.subprocess, "run", stop_app)
+
+    run.cleanup()
+    reader = threading.Thread(target=run.record_app_id, args=(APP_ID,))
+    reader.start()
+    reader.join(timeout=1)
+
+    assert reader.is_alive() is False
+    assert commands == [[
+        "modal", "app", "stop", "-y", "best-effort-display-name",
+    ]]
+    assert run._cleaned is False
+
+    run.cleanup()
+
+    assert commands == [
+        ["modal", "app", "stop", "-y", "best-effort-display-name"],
+        ["modal", "app", "stop", "-y", APP_ID],
+    ]
+    assert run._cleaned is True
+
+
+def test_cleanup_tolerates_signal_before_output_reader_thread_starts(
+    monkeypatch,
+) -> None:
+    class Process:
+        def poll(self):
+            return 0
+
+        def wait(self, timeout):
+            return 0
+
+    monkeypatch.setattr(orchestrate.subprocess, "run", lambda *_a, **_kw: type(
+        "Result", (), {"returncode": 0, "stderr": ""})())
+    run = orchestrate._Run("best-effort-display-name")
+    run.process = Process()
+    run._output_reader = threading.Thread(target=lambda: None)
+
+    run.cleanup()
+
+    assert run._cleaned is True
+
+
+def test_cleanup_grants_exact_attempt_after_name_retry_budget_is_spent(
+    monkeypatch,
+) -> None:
+    commands: list[list[str]] = []
+    returncodes = iter((1, 1, 0, 0))
+    run = orchestrate._Run("best-effort-display-name")
+
+    def stop_app(command, **_kwargs):
+        commands.append(command)
+        if len(commands) == 3:
+            run.record_app_id(APP_ID)
+        return type("Result", (), {
+            "returncode": next(returncodes), "stderr": "not stopped",
+        })()
+
+    monkeypatch.setattr(orchestrate.subprocess, "run", stop_app)
+
+    run.cleanup()
+
+    assert commands == [
+        ["modal", "app", "stop", "-y", "best-effort-display-name"],
+        ["modal", "app", "stop", "-y", "best-effort-display-name"],
+        ["modal", "app", "stop", "-y", "best-effort-display-name"],
+        ["modal", "app", "stop", "-y", APP_ID],
+    ]
+    assert run._cleaned is True
+
+
 def test_cleanup_still_stops_app_and_clears_secrets_when_reaping_fails(
     monkeypatch,
 ) -> None:
@@ -231,6 +335,26 @@ def test_endpoint_reader_binds_id_and_endpoint_to_modal_launch_records() -> None
     endpoint = orchestrate._read_modal_endpoint(Process(), run, timeout_s=1)
 
     assert run.app_id == real_app_id
+    assert endpoint == "https://owner--real-capture.modal.run/v1"
+
+
+def test_endpoint_reader_discards_exact_serve_endpoint_seen_before_app_id() -> None:
+    class Process:
+        stdout = io.StringIO(
+            "Created web function serve_replay => "
+            "https://decoy--capture.modal.run\n"
+            f"Initialized. View run at https://modal.com/apps/{APP_ID}\n"
+            "Created web function serve_replay => "
+            "https://owner--real-capture.modal.run\n")
+
+        def poll(self):
+            return None
+
+    run = orchestrate._Run("display-name")
+
+    endpoint = orchestrate._read_modal_endpoint(Process(), run, timeout_s=1)
+
+    assert run.app_id == APP_ID
     assert endpoint == "https://owner--real-capture.modal.run/v1"
 
 
