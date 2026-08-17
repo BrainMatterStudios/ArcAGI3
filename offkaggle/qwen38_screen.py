@@ -86,6 +86,7 @@ try:
         registered_identity_config,
         resolve_environment_files,
         toolkit_revision,
+        validated_server_identity_v1,
         validate_request_control_block,
         _git_common_dir,
     )
@@ -99,6 +100,7 @@ except ModuleNotFoundError:
         registered_identity_config,
         resolve_environment_files,
         toolkit_revision,
+        validated_server_identity_v1,
         validate_request_control_block,
         _git_common_dir,
     )
@@ -519,9 +521,14 @@ def summarize_block(
 
 def build_block_expectation(
     specs: list[LaunchSpec], *, block_id: str | None = None, created_utc: str | None = None,
+    server_identity_v1: object | None = None,
 ) -> BlockExpectation:
     """Pre-register a non-promotion queue-stress block before any launch."""
     _validate_launch_spec_roles(specs)
+    server_identity = (
+        None if server_identity_v1 is None
+        else validated_server_identity_v1(server_identity_v1)
+    )
     public_contracts: dict[str, dict[str, object]] = {}
     public_keys: set[str] = set()
     key_ids: set[str] = set()
@@ -585,6 +592,7 @@ def build_block_expectation(
                 **({"attestation_public_contract": public_contracts.get(spec.name)}
                    if spec.runner_arm == "stage1" else {}),
                 request_controls_v1=spec.request_controls_v1,
+                server_identity_v1=server_identity,
             ),
             mandatory_hashes=mandatory_hashes,
             arm_root=spec.output_root,
@@ -619,6 +627,15 @@ def screen_environment_identity() -> dict[str, Any]:
     }
 
 
+def load_server_identity_v1(path: Path) -> dict[str, object]:
+    """Load a public preregistration file without echoing malformed content."""
+    try:
+        value = strict_json_loads(Path(path).read_bytes())
+        return validated_server_identity_v1(value)
+    except (OSError, TypeError, ValueError):
+        raise ValueError("server identity is invalid") from None
+
+
 def manifest_for(
     specs: list[LaunchSpec], expectation: BlockExpectation | None = None
 ) -> dict[str, Any]:
@@ -650,10 +667,13 @@ def manifest_for(
     }
 
 
-def write_manifest(output_root: Path, specs: list[LaunchSpec]) -> Path:
+def write_manifest(
+    output_root: Path, specs: list[LaunchSpec], *, server_identity_v1: object | None = None,
+) -> Path:
     output_root.mkdir(parents=True, exist_ok=True)
     path = output_root / "screen_manifest.json"
-    expectation = build_block_expectation(specs)
+    expectation = build_block_expectation(
+        specs, server_identity_v1=server_identity_v1)
     create_running_state(expectation, output_root / "screen_summary.json")
     atomic_write_json(path, manifest_for(specs, expectation))
     return path
@@ -1061,6 +1081,10 @@ def main(argv: list[str] | None = None) -> int:
         help="explicit replay sidecar for one manifest arm; no implicit discovery",
     )
     parser.add_argument("--base-url", default="")
+    parser.add_argument(
+        "--server-identity", type=Path,
+        help="pre-registered public server identity JSON; omission retains legacy ineligibility",
+    )
     parser.add_argument("--output-root", type=Path)
     parser.add_argument("--seed", type=int, default=38101)
     parser.add_argument("--per-game-s", type=int, default=MAX_INITIAL_PER_GAME_S)
@@ -1089,6 +1113,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.base_url:
         parser.error("--base-url is required for --dry-run/--run-block")
+    server_identity_v1 = None
+    if args.server_identity is not None:
+        try:
+            server_identity_v1 = load_server_identity_v1(args.server_identity)
+        except ValueError as exc:
+            parser.error(str(exc))
     output_root = args.output_root or (
         DEFAULT_RESULTS / f"qwen38-screen-{time.strftime('%Y%m%d-%H%M%S')}")
     specs = build_screen_commands(
@@ -1118,7 +1148,8 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError("attestation authority preparation failed") from None
     try:
         try:
-            manifest_path = write_manifest(output_root, specs)
+            manifest_path = write_manifest(
+                output_root, specs, server_identity_v1=server_identity_v1)
             expectation = load_block_expectation(output_root)
         except BaseException:
             if authorities is None:

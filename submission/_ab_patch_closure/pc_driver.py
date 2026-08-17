@@ -1061,7 +1061,59 @@ def _pc_install_request_recorder(tool_agent_module, sink):
     return restore_wrapper
 
 
-def _pc_serving_probe():
+def _pc_validated_server_identity(value):
+    """Return an exact, secret-free server identity or fail generically."""
+    keys = {
+        "model_revision", "tokenizer_sha256", "chat_template_sha256",
+        "runtime_versions", "reasoning_parser", "tool_parser",
+        "default_chat_template_kwargs", "max_model_len", "kv_cache_dtype", "mtp",
+    }
+    valid = type(value) is dict and set(value) == keys
+    if valid:
+        digest = lambda item: (type(item) is str and len(item) == 64
+                               and all(char in "0123456789abcdef" for char in item))
+        revision = value.get("model_revision")
+        valid = (type(revision) is str and len(revision) == 40
+                 and all(char in "0123456789abcdef" for char in revision)
+                 and digest(value.get("tokenizer_sha256"))
+                 and digest(value.get("chat_template_sha256"))
+                 and type(value.get("runtime_versions")) is dict
+                 and set(value["runtime_versions"]) == {"vllm", "torch", "flashinfer"}
+                 and all(type(item) is str and item
+                         for item in value["runtime_versions"].values())
+                 and type(value.get("reasoning_parser")) is str
+                 and bool(value["reasoning_parser"])
+                 and type(value.get("tool_parser")) is str
+                 and bool(value["tool_parser"])
+                 and type(value.get("default_chat_template_kwargs")) is dict
+                 and value["default_chat_template_kwargs"] == {
+                     "preserve_thinking": True}
+                 and type(value.get("max_model_len")) is int
+                 and value["max_model_len"] > 0
+                 and type(value.get("kv_cache_dtype")) is str
+                 and bool(value["kv_cache_dtype"])
+                 and type(value.get("mtp")) is dict
+                 and set(value["mtp"]) == {"enabled", "num_speculative_tokens"}
+                 and type(value["mtp"].get("enabled")) is bool
+                 and type(value["mtp"].get("num_speculative_tokens")) is int
+                 and value["mtp"]["num_speculative_tokens"] >= 0)
+    if not valid:
+        raise ValueError("server identity is invalid")
+    return {
+        "model_revision": value["model_revision"],
+        "tokenizer_sha256": value["tokenizer_sha256"],
+        "chat_template_sha256": value["chat_template_sha256"],
+        "runtime_versions": dict(value["runtime_versions"]),
+        "reasoning_parser": value["reasoning_parser"],
+        "tool_parser": value["tool_parser"],
+        "default_chat_template_kwargs": dict(value["default_chat_template_kwargs"]),
+        "max_model_len": value["max_model_len"],
+        "kv_cache_dtype": value["kv_cache_dtype"],
+        "mtp": dict(value["mtp"]),
+    }
+
+
+def _pc_serving_probe(expected_server_identity=None):
     """Both arms serve the SAME base weights, so a light identity probe
     suffices: endpoint configured + /models answers with the expected alias.
     Raises on failure — two hours of a dead endpoint measure nothing."""
@@ -1071,15 +1123,18 @@ def _pc_serving_probe():
     if not base_url:
         raise RuntimeError("[pc] no analyzer base URL configured")
     endpoint = _pc_sanitized_endpoint(base_url, "/v1")
-    with _pc_urlreq.urlopen(base_url + "/models", timeout=30) as r:
-        models = _pc_json.loads(r.read().decode()).get("data", [])
-        ids = [m.get("id", "") for m in models]
+    try:
+        with _pc_urlreq.urlopen(base_url + "/models", timeout=30) as r:
+            models = _pc_json.loads(r.read().decode()).get("data", [])
+            ids = [m.get("id", "") for m in models]
+    except Exception:  # noqa: BLE001
+        raise RuntimeError("[pc] serving probe failed") from None
     if not ids or (expected_id and expected_id not in ids):
-        raise RuntimeError(f"[pc] /models does not serve {expected_id!r}: {ids}")
+        raise RuntimeError("[pc] serving identity mismatch")
     ids_digest = _pc_hashlib.sha256(
         _pc_json.dumps(ids, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     ).hexdigest()
-    return {
+    legacy = {
         "endpoint": endpoint,
         "configured": {"model": expected_id},
         "observed": {
@@ -1095,6 +1150,29 @@ def _pc_serving_probe():
             ],
             "status": "ineligible_unknown_remote_runtime",
         },
+    }
+    if expected_server_identity is None:
+        return legacy
+    expected = _pc_validated_server_identity(expected_server_identity)
+    token = _pc_os.environ.get("LOCAL_ANALYZER_API_KEY", "")
+    if not token:
+        raise RuntimeError("[pc] server identity probe failed")
+    request = _pc_urlreq.Request(
+        base_url + "/identity", method="GET",
+        headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
+    )
+    try:
+        with _pc_urlreq.urlopen(request, timeout=30) as response:
+            realized = _pc_validated_server_identity(
+                _pc_json.loads(response.read().decode("utf-8")))
+    except Exception:  # noqa: BLE001
+        raise RuntimeError("[pc] server identity probe failed") from None
+    if not _pc_exact_contract_value(realized, expected):
+        raise RuntimeError("[pc] server identity differs from immutable manifest")
+    return {
+        "endpoint": endpoint,
+        "configured": {"model": expected_id},
+        "realized": realized,
     }
 
 
@@ -1509,7 +1587,12 @@ async def _pc_main_impl(bm, target, working_dir, arm, arm_env, hypothesis, geome
             _request_restore_holder["restore"] = request_restore
 
         stage["s"] = "serving_probe"
-        identity["serving"] = _pc_serving_probe()
+        expected_server_identity = expected_config.get("server_identity_v1")
+        identity["serving"] = (
+            _pc_serving_probe()
+            if expected_server_identity is None
+            else _pc_serving_probe(expected_server_identity)
+        )
 
         stage["s"] = "install_instruments"
         _pc_install_registry()

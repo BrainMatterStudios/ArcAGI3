@@ -1,0 +1,330 @@
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+
+def _load(name: str, filename: str):
+    path = Path(__file__).parent / filename
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _identity(revision: str = "017b9c7af6b5689d5dd426a76e0bc077eb5ca20a"):
+    return {
+        "model_revision": revision,
+        "tokenizer_sha256": "a" * 64,
+        "chat_template_sha256": "b" * 64,
+        "runtime_versions": {
+            "vllm": "0.19.0", "torch": "2.10.0", "flashinfer": "0.6.6",
+        },
+        "reasoning_parser": "qwen3",
+        "tool_parser": "qwen3_coder",
+        "default_chat_template_kwargs": {"preserve_thinking": True},
+        "max_model_len": 65536,
+        "kv_cache_dtype": "auto",
+        "mtp": {"enabled": False, "num_speculative_tokens": 0},
+    }
+
+
+def test_snapshot_download_is_revision_pinned(monkeypatch: pytest.MonkeyPatch) -> None:
+    serve = _load("qwen38_identity_serve_revision", "modal_vllm_serve_qwen38.py")
+    calls = []
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(
+        snapshot_download=lambda **kwargs: calls.append(kwargs) or "/cache/snapshot",
+    ))
+
+    assert serve._download_snapshot() == "/cache/snapshot"
+    assert calls == [{
+        "repo_id": "Qwen/Qwen3.8-27B-FP8",
+        "revision": "017b9c7af6b5689d5dd426a76e0bc077eb5ca20a",
+    }]
+
+
+def test_realized_identity_hashes_selected_bytes_and_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve = _load("qwen38_identity_serve_realized", "modal_vllm_serve_qwen38.py")
+    snapshot = tmp_path / "snapshots" / serve.HF_MODEL_REVISION
+    snapshot.mkdir(parents=True)
+    tokenizer = b'{"model":{"type":"BPE"}}\n'
+    template = "{% for message in messages %}{{ message.content }}{% endfor %}"
+    (snapshot / "tokenizer.json").write_bytes(tokenizer)
+    (snapshot / "tokenizer_config.json").write_text(
+        json.dumps({"chat_template": template}), encoding="utf-8",
+    )
+    versions = {
+        "vllm": "0.19.0", "torch": "2.10.0", "flashinfer-python": "0.6.6",
+    }
+    monkeypatch.setattr(
+        serve.importlib.metadata, "version", lambda distribution: versions[distribution],
+    )
+
+    observed = serve._realized_server_identity(str(snapshot))
+
+    assert observed == {
+        **_identity(),
+        "tokenizer_sha256": hashlib.sha256(tokenizer).hexdigest(),
+        "chat_template_sha256": hashlib.sha256(template.encode("utf-8")).hexdigest(),
+    }
+
+
+def test_realized_identity_rejects_revision_drift_before_serving(tmp_path: Path) -> None:
+    serve = _load("qwen38_identity_serve_drift", "modal_vllm_serve_qwen38.py")
+    snapshot = tmp_path / "snapshots" / ("0" * 40)
+    snapshot.mkdir(parents=True)
+
+    with pytest.raises(RuntimeError, match="model snapshot identity is invalid") as caught:
+        serve._realized_server_identity(str(snapshot))
+
+    assert "0" * 40 not in str(caught.value)
+
+
+def _handler(serve, token: str, identity: dict, *, authorization: str = "",
+             path: str = "/v1/identity", method: str = "GET"):
+    cls = serve._auth_proxy_handler(token, identity)
+    handler = cls.__new__(cls)
+    handler.command = method
+    handler.path = path
+    handler.headers = {
+        "Authorization": authorization,
+        "Content-Length": "0",
+    }
+    handler.rfile = io.BytesIO()
+    replies = []
+    handler._reply = lambda code, body, ctype="application/json": replies.append(
+        (code, body, ctype)
+    )
+    return handler, replies
+
+
+def test_identity_endpoint_is_authenticated_and_returns_only_allowlisted_identity() -> None:
+    serve = _load("qwen38_identity_serve_auth", "modal_vllm_serve_qwen38.py")
+    identity = _identity()
+    unauthenticated, denied = _handler(serve, "top-secret", identity)
+    unauthenticated._handle()
+    authenticated, allowed = _handler(
+        serve, "top-secret", identity, authorization="Bearer top-secret",
+    )
+    authenticated._handle()
+
+    assert denied == [(401, b'{"error":"unauthorized"}', "application/json")]
+    assert allowed == [(200, json.dumps(
+        identity, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode("ascii"), "application/json")]
+    serialized = allowed[0][1].decode("ascii")
+    for forbidden in ("top-secret", "Authorization", "Bearer", "http://", "TOKEN"):
+        assert forbidden not in serialized
+
+
+def test_proxy_errors_are_generic_and_do_not_echo_backend_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve = _load("qwen38_identity_serve_errors", "modal_vllm_serve_qwen38.py")
+    secret = "backend secret Bearer reusable-value https://user:pass@example.test"
+    monkeypatch.setattr(
+        serve.urllib.request, "urlopen",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError(secret)),
+    )
+    handler, replies = _handler(
+        serve, "top-secret", _identity(), authorization="Bearer top-secret",
+        path="/v1/chat/completions", method="POST",
+    )
+    handler._handle()
+
+    assert replies[0][0] == 502
+    assert replies[0][1] == b'{"error":"upstream unavailable"}'
+    assert secret not in replies[0][1].decode("ascii")
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda value: value.update({"extra": "x"}),
+    lambda value: value.pop("mtp"),
+    lambda value: value.update({"max_model_len": True}),
+    lambda value: value.update({"runtime_versions": {"vllm": "0.19.0"}}),
+    lambda value: value.update({"mtp": {"enabled": 0, "num_speculative_tokens": 0}}),
+])
+def test_driver_rejects_malformed_server_identity(mutation) -> None:
+    driver = _load("qwen38_identity_driver_malformed", "../submission/_ab_patch_closure/pc_driver.py")
+    value = _identity()
+    mutation(value)
+
+    with pytest.raises(ValueError, match="server identity is invalid"):
+        driver._pc_validated_server_identity(value)
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda value: type("DictSubclass", (dict,), {})(value),
+    lambda value: {**value, "runtime_versions": type("DictSubclass", (dict,), {})(
+        value["runtime_versions"])},
+    lambda value: {**value, "mtp": type("DictSubclass", (dict,), {})(value["mtp"])},
+])
+def test_driver_rejects_server_identity_container_subclasses(mutation) -> None:
+    driver = _load("qwen38_identity_driver_subclass", "../submission/_ab_patch_closure/pc_driver.py")
+
+    with pytest.raises(ValueError, match="server identity is invalid"):
+        driver._pc_validated_server_identity(mutation(_identity()))
+
+
+def test_driver_rejects_realized_revision_drift_without_leaking_auth_or_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver = _load("qwen38_identity_driver_drift", "../submission/_ab_patch_closure/pc_driver.py")
+    expected = _identity()
+    realized = _identity("0" * 40)
+    seen = []
+
+    class Response:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return json.dumps(self.payload).encode("utf-8")
+
+    def urlopen(request, timeout):
+        seen.append(request)
+        if isinstance(request, str):
+            return Response({"data": [{"id": "Qwen/Qwen3.8-27B-FP8"}]})
+        return Response(realized)
+
+    monkeypatch.setenv("LOCAL_ANALYZER_BASE_URL", "https://example.test/v1")
+    monkeypatch.setenv("LOCAL_ANALYZER_MODEL_ID", "Qwen/Qwen3.8-27B-FP8")
+    monkeypatch.setenv("LOCAL_ANALYZER_API_KEY", "reusable-secret")
+    monkeypatch.setattr(driver._pc_urlreq, "urlopen", urlopen)
+
+    with pytest.raises(
+        RuntimeError, match="server identity differs from immutable manifest",
+    ) as caught:
+        driver._pc_serving_probe(expected)
+
+    assert len(seen) == 2
+    serialized_error = str(caught.value)
+    for forbidden in ("reusable-secret", "Authorization", "Bearer", "example.test"):
+        assert forbidden not in serialized_error
+
+
+def test_registered_identity_config_freezes_exact_server_identity() -> None:
+    run_wave = _load("qwen38_identity_manifest_exact", "run_wave.py")
+    identity = _identity()
+
+    config = run_wave.registered_identity_config(
+        temperature=0.6, seed=38101, upscale=4, per_game_s=7920,
+        concurrency=28, server_identity_v1=identity,
+    )
+
+    assert config["server_identity_v1"] == identity
+    assert config["server_identity_v1"] is not identity
+    assert "server_identity_v1" not in run_wave.registered_identity_config(
+        temperature=0.6, seed=38101, upscale=4, per_game_s=7920,
+        concurrency=28,
+    )
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda value: value.update({"extra": "x"}),
+    lambda value: value.pop("model_revision"),
+    lambda value: value.update({"model_revision": "0" * 40}),
+    lambda value: value.update({"tokenizer_sha256": "not-a-digest"}),
+    lambda value: value["runtime_versions"].update({"vllm": "0.20.0"}),
+    lambda value: value.update({"reasoning_parser": "other"}),
+    lambda value: value.update({"max_model_len": True}),
+    lambda value: value["mtp"].update({"enabled": 0}),
+])
+def test_registered_identity_config_rejects_server_identity_drift(mutation) -> None:
+    run_wave = _load("qwen38_identity_manifest_drift", "run_wave.py")
+    identity = _identity()
+    mutation(identity)
+
+    with pytest.raises(ValueError, match="server identity is invalid"):
+        run_wave.registered_identity_config(
+            temperature=0.6, seed=38101, upscale=4, per_game_s=7920,
+            concurrency=28, server_identity_v1=identity,
+        )
+
+
+def test_registered_identity_config_rejects_server_identity_subclasses() -> None:
+    run_wave = _load("qwen38_identity_manifest_subclass", "run_wave.py")
+    identity = type("DictSubclass", (dict,), {})(_identity())
+
+    with pytest.raises(ValueError, match="server identity is invalid"):
+        run_wave.registered_identity_config(
+            temperature=0.6, seed=38101, upscale=4, per_game_s=7920,
+            concurrency=28, server_identity_v1=identity,
+        )
+
+
+def test_screen_freezes_server_identity_into_every_controlled_arm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = _load("qwen38_identity_screen_manifest", "qwen38_screen.py")
+    identity = _identity()
+    specs = screen.build_screen_commands(
+        python=Path(sys.executable), runner=Path(__file__).with_name("run_wave.py"),
+        base_url="https://example.test/v1", output_root=tmp_path,
+        seed=38101, per_game_s=3600, runner_arm="shipped",
+    )
+    full_ids = [f"{stem}-00000000" for stem in screen.FOCUS_GAMES]
+    monkeypatch.setattr(screen, "screen_environment_identity", lambda: {
+        "full_game_ids": full_ids,
+        "environment_manifest_sha256": "e" * 64,
+        "toolkit_revision": "toolkit-revision",
+    })
+    monkeypatch.setattr(screen, "identity_code_hashes", lambda *_args, **_kwargs: {
+        "runner": "a" * 64,
+    })
+
+    block = screen.build_block_expectation(
+        specs, block_id="fixed-block", created_utc="2026-08-17T12:00:00Z",
+        server_identity_v1=identity,
+    )
+
+    assert len(block.arms) == 4
+    assert all(arm.config["server_identity_v1"] == identity for arm in block.arms)
+
+    block.arms[0].config["server_identity_v1"]["reasoning_parser"] = "drifted"
+    with pytest.raises(ValueError, match="server identity is invalid"):
+        screen.validate_request_control_block(block)
+
+
+def test_server_identity_file_loader_rejects_extra_keys_without_echoing_values(
+    tmp_path: Path,
+) -> None:
+    screen = _load("qwen38_identity_screen_loader", "qwen38_screen.py")
+    identity = _identity()
+    identity["authorization"] = "Bearer reusable-secret"
+    path = tmp_path / "identity.json"
+    path.write_text(json.dumps(identity), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="server identity is invalid") as caught:
+        screen.load_server_identity_v1(path)
+
+    assert "reusable-secret" not in str(caught.value)
+
+
+def test_manifest_validator_rejects_malformed_identity_on_legacy_arm() -> None:
+    run_wave = _load("qwen38_identity_legacy_manifest", "run_wave.py")
+    invalid = _identity()
+    invalid["tool_parser"] = "drifted"
+    block = SimpleNamespace(arms=(SimpleNamespace(
+        experimental_arm="control", config={"server_identity_v1": invalid},
+    ),))
+
+    with pytest.raises(ValueError, match="server identity is invalid"):
+        run_wave.validate_request_control_block(block)

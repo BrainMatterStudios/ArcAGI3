@@ -192,6 +192,7 @@ EXPERIMENT_ENV_KEYS = frozenset({
     "MULTIMODAL_UPSCALE",
 })
 QWEN38_MODEL_NAME = "Qwen/Qwen3.8-27B-FP8"
+QWEN38_MODEL_REVISION = "017b9c7af6b5689d5dd426a76e0bc077eb5ca20a"
 REQUEST_CONTROLS_V1_ENV = "LOCAL_ANALYZER_REQUEST_CONTROLS_V1"
 _REQUEST_CONTROLS_V1_KEY = "request_controls_v1"
 REQUEST_CONTROL_ARM_GRID = (
@@ -200,6 +201,54 @@ REQUEST_CONTROL_ARM_GRID = (
     ("C", RequestControls(True, "inherit", 8192, "disabled", 512)),
     ("D", RequestControls(True, "medium", 8192, "disabled", 512)),
 )
+
+
+def validated_server_identity_v1(value: object) -> dict[str, object]:
+    """Validate the pre-registered, public server identity without coercion."""
+    required = {
+        "model_revision", "tokenizer_sha256", "chat_template_sha256",
+        "runtime_versions", "reasoning_parser", "tool_parser",
+        "default_chat_template_kwargs", "max_model_len", "kv_cache_dtype", "mtp",
+    }
+    if type(value) is not dict or set(value) != required:
+        raise ValueError("server identity is invalid")
+    digest = lambda item: (type(item) is str and len(item) == 64
+                           and all(char in "0123456789abcdef" for char in item))
+    runtime = value.get("runtime_versions")
+    kwargs = value.get("default_chat_template_kwargs")
+    mtp = value.get("mtp")
+    if (value.get("model_revision") != QWEN38_MODEL_REVISION
+            or not digest(value.get("tokenizer_sha256"))
+            or not digest(value.get("chat_template_sha256"))
+            or type(runtime) is not dict
+            or runtime != {
+                "vllm": "0.19.0", "torch": "2.10.0", "flashinfer": "0.6.6"}
+            or value.get("reasoning_parser") != "qwen3"
+            or value.get("tool_parser") != "qwen3_coder"
+            or type(kwargs) is not dict
+            or set(kwargs) != {"preserve_thinking"}
+            or kwargs.get("preserve_thinking") is not True
+            or type(value.get("max_model_len")) is not int
+            or value.get("max_model_len") != 65536
+            or value.get("kv_cache_dtype") != "auto"
+            or type(mtp) is not dict
+            or set(mtp) != {"enabled", "num_speculative_tokens"}
+            or mtp.get("enabled") is not False
+            or type(mtp.get("num_speculative_tokens")) is not int
+            or mtp.get("num_speculative_tokens") != 0):
+        raise ValueError("server identity is invalid")
+    return {
+        "model_revision": value["model_revision"],
+        "tokenizer_sha256": value["tokenizer_sha256"],
+        "chat_template_sha256": value["chat_template_sha256"],
+        "runtime_versions": dict(runtime),
+        "reasoning_parser": value["reasoning_parser"],
+        "tool_parser": value["tool_parser"],
+        "default_chat_template_kwargs": dict(kwargs),
+        "max_model_len": value["max_model_len"],
+        "kv_cache_dtype": value["kv_cache_dtype"],
+        "mtp": dict(mtp),
+    }
 
 
 def request_controls_v1_from_manifest_config(config: object) -> RequestControls | None:
@@ -227,6 +276,18 @@ def validate_request_control_block(block: object) -> None:
         and _REQUEST_CONTROLS_V1_KEY in arm.config
         for arm in arms
     )
+    identity_values = [
+        arm.config.get("server_identity_v1")
+        for arm in arms
+        if type(getattr(arm, "config", None)) is dict
+        and "server_identity_v1" in arm.config
+    ]
+    if identity_values:
+        if len(identity_values) != len(arms):
+            raise ValueError("server identity is invalid")
+        validated = [validated_server_identity_v1(value) for value in identity_values]
+        if any(value != validated[0] for value in validated[1:]):
+            raise ValueError("server identity is invalid")
     if not uses_grid_names and not has_controls:
         return
     if names != tuple(grid):
@@ -735,6 +796,7 @@ def registered_identity_config(
     arm: str = "shipped",
     attestation_public_contract: object = _ATTESTATION_UNSET,
     request_controls_v1: RequestControls | None = None,
+    server_identity_v1: object | None = None,
 ) -> dict[str, object]:
     """Immutable expectations later checked against effective runtime evidence."""
     if arm not in ARMS:
@@ -746,6 +808,10 @@ def registered_identity_config(
             raise ValueError("request_controls_v1 must be an exact RequestControls")
         if not request_controls_v1.enabled:
             raise ValueError("request_controls_v1 must be enabled when present")
+    server_identity = (
+        None if server_identity_v1 is None
+        else validated_server_identity_v1(server_identity_v1)
+    )
     config = {
         "model": QWEN38_MODEL_NAME,
         "tool_schema_sha256": registered_tool_schema_sha256(arm),
@@ -811,6 +877,8 @@ def registered_identity_config(
             ],
             _REQUEST_CONTROLS_V1_KEY: control,
         })
+    if server_identity is not None:
+        config["server_identity_v1"] = server_identity
     return config
 
 

@@ -68,6 +68,43 @@ def _exact_contract_value(observed: Any, expected: Any) -> bool:
     return observed == expected
 
 
+def _valid_server_identity_v1(value: Any) -> bool:
+    keys = {
+        "model_revision", "tokenizer_sha256", "chat_template_sha256",
+        "runtime_versions", "reasoning_parser", "tool_parser",
+        "default_chat_template_kwargs", "max_model_len", "kv_cache_dtype", "mtp",
+    }
+    if type(value) is not dict or set(value) != keys:
+        return False
+    digest = lambda item: (type(item) is str and len(item) == 64
+                           and all(char in "0123456789abcdef" for char in item))
+    runtime = value.get("runtime_versions")
+    kwargs = value.get("default_chat_template_kwargs")
+    mtp = value.get("mtp")
+    return bool(
+        value.get("model_revision")
+        == "017b9c7af6b5689d5dd426a76e0bc077eb5ca20a"
+        and digest(value.get("tokenizer_sha256"))
+        and digest(value.get("chat_template_sha256"))
+        and type(runtime) is dict
+        and runtime == {
+            "vllm": "0.19.0", "torch": "2.10.0", "flashinfer": "0.6.6"}
+        and value.get("reasoning_parser") == "qwen3"
+        and value.get("tool_parser") == "qwen3_coder"
+        and type(kwargs) is dict
+        and set(kwargs) == {"preserve_thinking"}
+        and kwargs.get("preserve_thinking") is True
+        and type(value.get("max_model_len")) is int
+        and value.get("max_model_len") == 65536
+        and value.get("kv_cache_dtype") == "auto"
+        and type(mtp) is dict
+        and set(mtp) == {"enabled", "num_speculative_tokens"}
+        and mtp.get("enabled") is False
+        and type(mtp.get("num_speculative_tokens")) is int
+        and mtp.get("num_speculative_tokens") == 0
+    )
+
+
 def _promotion_purpose_violations(block: "BlockExpectation") -> list[str]:
     if block.promotion_mode and block.purpose != REGISTERED_PROMOTION_PURPOSE:
         return ["promotion mode requires the registered quality purpose"]
@@ -1357,41 +1394,61 @@ def _validate_effective_identity(
 
     serving = identity.get("serving")
     if isinstance(serving, Mapping):
-        if set(serving) != {"endpoint", "configured", "observed", "unknown"}:
-            violations.append(f"{prefix}.serving schema is not exact")
-        endpoint = serving.get("endpoint")
-        if endpoint != dict(arm.endpoint_fingerprint):
-            violations.append(f"{prefix}.serving.endpoint does not match manifest")
-        configured = serving.get("configured")
-        if not isinstance(configured, Mapping) or set(configured) != {"model"}:
-            violations.append(f"{prefix}.serving.configured schema is not exact")
-        elif configured.get("model") != arm.model:
-            violations.append(f"{prefix}.serving.configured.model does not match manifest")
-        observed = serving.get("observed")
-        if not isinstance(observed, Mapping) or set(observed) != {
-            "expected_model_present", "served_id_count", "served_ids_sha256"
-        }:
-            violations.append(f"{prefix}.serving.observed schema is not exact")
-        else:
-            if observed.get("expected_model_present") is not True:
+        expected_server_identity = arm.config.get("server_identity_v1")
+        if "server_identity_v1" in arm.config:
+            if not _valid_server_identity_v1(expected_server_identity):
+                violations.append(f"{prefix}.manifest server identity is invalid")
+            if type(serving) is not dict or set(serving) != {
+                "endpoint", "configured", "realized",
+            }:
+                violations.append(f"{prefix}.serving schema is not exact")
+            endpoint = serving.get("endpoint")
+            if not _exact_contract_value(endpoint, dict(arm.endpoint_fingerprint)):
+                violations.append(f"{prefix}.serving.endpoint does not match manifest")
+            configured = serving.get("configured")
+            if not _exact_contract_value(configured, {"model": arm.model}):
+                violations.append(f"{prefix}.serving.configured does not match manifest")
+            realized = serving.get("realized")
+            if not _exact_contract_value(realized, expected_server_identity):
                 violations.append(
-                    f"{prefix}.serving.observed.expected_model_present is not literal True")
-            if not _integer(observed.get("served_id_count")) or observed["served_id_count"] < 1:
-                violations.append(f"{prefix}.serving.observed.served_id_count is invalid")
-            digest = observed.get("served_ids_sha256")
-            if (not isinstance(digest, str) or len(digest) != 64
-                    or any(char not in "0123456789abcdef" for char in digest)):
-                violations.append(f"{prefix}.serving.observed.served_ids_sha256 is invalid")
-        unknown = serving.get("unknown")
-        if not isinstance(unknown, Mapping) or set(unknown) != {"fields", "status"}:
-            violations.append(f"{prefix}.serving.unknown schema is not exact")
+                    f"{prefix}.serving.realized does not match manifest")
         else:
-            if unknown.get("fields") != list(REMOTE_UNKNOWN_FIELDS):
-                violations.append(f"{prefix}.serving.unknown.fields is not the mandatory set")
-            if unknown.get("status") != "ineligible_unknown_remote_runtime":
-                violations.append(f"{prefix}.serving.unknown.status is invalid")
-            violations.append(
-                f"{INELIGIBLE_PREFIX} {arm.experimental_arm}: mandatory remote identity is unknown")
+            if set(serving) != {"endpoint", "configured", "observed", "unknown"}:
+                violations.append(f"{prefix}.serving schema is not exact")
+            endpoint = serving.get("endpoint")
+            if endpoint != dict(arm.endpoint_fingerprint):
+                violations.append(f"{prefix}.serving.endpoint does not match manifest")
+            configured = serving.get("configured")
+            if not isinstance(configured, Mapping) or set(configured) != {"model"}:
+                violations.append(f"{prefix}.serving.configured schema is not exact")
+            elif configured.get("model") != arm.model:
+                violations.append(f"{prefix}.serving.configured.model does not match manifest")
+            observed = serving.get("observed")
+            if not isinstance(observed, Mapping) or set(observed) != {
+                "expected_model_present", "served_id_count", "served_ids_sha256"
+            }:
+                violations.append(f"{prefix}.serving.observed schema is not exact")
+            else:
+                if observed.get("expected_model_present") is not True:
+                    violations.append(
+                        f"{prefix}.serving.observed.expected_model_present is not literal True")
+                if (not _integer(observed.get("served_id_count"))
+                        or observed["served_id_count"] < 1):
+                    violations.append(f"{prefix}.serving.observed.served_id_count is invalid")
+                digest = observed.get("served_ids_sha256")
+                if (not isinstance(digest, str) or len(digest) != 64
+                        or any(char not in "0123456789abcdef" for char in digest)):
+                    violations.append(f"{prefix}.serving.observed.served_ids_sha256 is invalid")
+            unknown = serving.get("unknown")
+            if not isinstance(unknown, Mapping) or set(unknown) != {"fields", "status"}:
+                violations.append(f"{prefix}.serving.unknown schema is not exact")
+            else:
+                if unknown.get("fields") != list(REMOTE_UNKNOWN_FIELDS):
+                    violations.append(f"{prefix}.serving.unknown.fields is not the mandatory set")
+                if unknown.get("status") != "ineligible_unknown_remote_runtime":
+                    violations.append(f"{prefix}.serving.unknown.status is invalid")
+                violations.append(
+                    f"{INELIGIBLE_PREFIX} {arm.experimental_arm}: mandatory remote identity is unknown")
 
     request = identity.get("request_sample")
     config = {key: value for key, value in arm.config.items() if key != "policy"}

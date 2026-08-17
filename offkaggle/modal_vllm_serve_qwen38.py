@@ -53,6 +53,8 @@
 # =============================================================================
 from __future__ import annotations
 
+import hashlib
+import importlib.metadata
 import json
 import os
 import subprocess
@@ -90,6 +92,7 @@ VLLM_VERSION = "0.19.0"
 TORCH_VERSION = "2.10.0"
 FLASHINFER_VERSION = "0.6.6"
 HF_MODEL_REPO = "Qwen/Qwen3.8-27B-FP8"
+HF_MODEL_REVISION = "017b9c7af6b5689d5dd426a76e0bc077eb5ca20a"
 SERVED_MODEL_NAME = "Qwen/Qwen3.8-27B-FP8"
 VLLM_MAX_MODEL_LEN = 65536
 VLLM_TENSOR_PARALLEL_SIZE = 1
@@ -147,10 +150,47 @@ def _download_snapshot() -> str:
     from huggingface_hub import snapshot_download
 
     t0 = time.time()
-    path = snapshot_download(repo_id=HF_MODEL_REPO)
+    path = snapshot_download(repo_id=HF_MODEL_REPO, revision=HF_MODEL_REVISION)
     print(f"[arc3-vllm38] snapshot ready at {path} ({round(time.time() - t0, 1)}s)",
           flush=True)
     return path
+
+
+def _realized_server_identity(model_path: str) -> dict[str, object]:
+    """Derive the public identity from selected snapshot bytes and live packages."""
+    snapshot = os.path.realpath(model_path)
+    if os.path.basename(snapshot) != HF_MODEL_REVISION:
+        raise RuntimeError("model snapshot identity is invalid")
+    try:
+        with open(os.path.join(snapshot, "tokenizer.json"), "rb") as handle:
+            tokenizer_bytes = handle.read()
+        with open(os.path.join(snapshot, "tokenizer_config.json"),
+                  encoding="utf-8") as handle:
+            tokenizer_config = json.load(handle)
+        chat_template = tokenizer_config["chat_template"]
+        if type(chat_template) is not str or not chat_template:
+            raise ValueError
+        runtime_versions = {
+            "vllm": importlib.metadata.version("vllm"),
+            "torch": importlib.metadata.version("torch"),
+            "flashinfer": importlib.metadata.version("flashinfer-python"),
+        }
+    except (KeyError, OSError, TypeError, ValueError,
+            importlib.metadata.PackageNotFoundError):
+        raise RuntimeError("model snapshot identity is invalid") from None
+    return {
+        "model_revision": HF_MODEL_REVISION,
+        "tokenizer_sha256": hashlib.sha256(tokenizer_bytes).hexdigest(),
+        "chat_template_sha256": hashlib.sha256(
+            chat_template.encode("utf-8")).hexdigest(),
+        "runtime_versions": runtime_versions,
+        "reasoning_parser": "qwen3",
+        "tool_parser": "qwen3_coder",
+        "default_chat_template_kwargs": {"preserve_thinking": True},
+        "max_model_len": VLLM_MAX_MODEL_LEN,
+        "kv_cache_dtype": "auto",
+        "mtp": {"enabled": False, "num_speculative_tokens": 0},
+    }
 
 
 def _wait_for_vllm(timeout_s: float, process: "subprocess.Popen") -> None:
@@ -187,16 +227,14 @@ def _start_lifetime_watchdog() -> None:
     threading.Thread(target=_reaper, daemon=True).start()
 
 
-def _run_auth_proxy() -> None:
-    """Bearer-token reverse proxy in front of vLLM, stdlib only.
-
-    The harness never streams (build_chat_payload pins "stream": False), so a
-    plain buffered forward is faithful. Threaded server: 28 concurrent
-    long-poll analyzer calls is the working regime.
-    """
+def _auth_proxy_handler(token: str, server_identity: dict[str, object]):
+    """Create the proxy handler while retaining secrets only in its closure."""
     import http.server
 
-    token = os.environ.get("TOKEN", "").strip()
+    identity_body = json.dumps(
+        server_identity, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("ascii")
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -215,13 +253,23 @@ def _run_auth_proxy() -> None:
         def _handle(self) -> None:
             path_only = self.path.split("?", 1)[0]
             if (self.command, path_only) not in AUTH_EXEMPT:
-                if not token:  # fail CLOSED if the secret is missing
-                    self._reply(500, b'{"error":"server has no TOKEN secret"}')
+                if not token:
+                    self._reply(503, b'{"error":"service unavailable"}')
                     return
                 if self.headers.get("Authorization", "") != f"Bearer {token}":
                     self._reply(401, b'{"error":"unauthorized"}')
                     return
-            length = int(self.headers.get("Content-Length") or 0)
+            if path_only == "/v1/identity":
+                if self.command != "GET":
+                    self._reply(405, b'{"error":"method not allowed"}')
+                    return
+                self._reply(200, identity_body)
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                self._reply(400, b'{"error":"invalid request"}')
+                return
             body = self.rfile.read(length) if length else None
             req = urllib.request.Request(
                 f"http://{VLLM_HOST}:{VLLM_PORT}{self.path}",
@@ -235,15 +283,29 @@ def _run_auth_proxy() -> None:
                     data = r.read()
                     self._reply(r.status, data,
                                 r.headers.get("Content-Type", "application/json"))
-            except urllib.error.HTTPError as e:  # forward vLLM errors verbatim
-                self._reply(e.code, e.read() or b"{}")
-            except Exception as e:  # noqa: BLE001
-                self._reply(502, json.dumps(
-                    {"error": f"upstream vLLM unreachable: {e!r}"}).encode())
+            except urllib.error.HTTPError as error:
+                self._reply(error.code, error.read() or b"{}")
+            except Exception:  # noqa: BLE001
+                self._reply(502, b'{"error":"upstream unavailable"}')
 
         do_GET = _handle    # noqa: N815
         do_POST = _handle   # noqa: N815
 
+    return Handler
+
+
+def _run_auth_proxy(server_identity: dict[str, object]) -> None:
+    """Bearer-token reverse proxy in front of vLLM, stdlib only.
+
+    The harness never streams (build_chat_payload pins "stream": False), so a
+    plain buffered forward is faithful. Threaded server: 28 concurrent
+    long-poll analyzer calls is the working regime.
+    """
+    import http.server
+
+    token = os.environ.get("TOKEN", "").strip()
+
+    Handler = _auth_proxy_handler(token, server_identity)
     srv = http.server.ThreadingHTTPServer(("0.0.0.0", PROXY_PORT), Handler)
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -311,13 +373,14 @@ if modal is not None:
     @modal.web_server(port=PROXY_PORT, startup_timeout=STARTUP_TIMEOUT_S)
     def serve() -> None:
         model_path = _download_snapshot()
+        server_identity = _realized_server_identity(model_path)
         hf_cache_vol.commit()
         cmd = vllm_cmd(model_path)
         print("[arc3-vllm38] starting:", " ".join(cmd), flush=True)
         process = subprocess.Popen(cmd)   # logs inherit -> Modal log stream
         _wait_for_vllm(VLLM_READY_TIMEOUT_S, process)
         _start_lifetime_watchdog()
-        _run_auth_proxy()                 # port opens only once vLLM is ready
+        _run_auth_proxy(server_identity)  # port opens only once vLLM is ready
 
     @app.local_entrypoint()
     def smoke(url: str = "", token: str = "") -> None:

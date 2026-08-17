@@ -387,6 +387,127 @@ def test_arm_contract_rejects_effective_identity_drift(
     assert any(fragment in violation for violation in violations), violations
 
 
+def _server_identity_v1() -> dict[str, object]:
+    return {
+        "model_revision": "017b9c7af6b5689d5dd426a76e0bc077eb5ca20a",
+        "tokenizer_sha256": "a" * 64,
+        "chat_template_sha256": "b" * 64,
+        "runtime_versions": {
+            "vllm": "0.19.0", "torch": "2.10.0", "flashinfer": "0.6.6",
+        },
+        "reasoning_parser": "qwen3",
+        "tool_parser": "qwen3_coder",
+        "default_chat_template_kwargs": {"preserve_thinking": True},
+        "max_model_len": 65536,
+        "kv_cache_dtype": "auto",
+        "mtp": {"enabled": False, "num_speculative_tokens": 0},
+    }
+
+
+def _realized_server_result(contract, tmp_path: Path):
+    expectation = _expectations(contract, tmp_path)
+    arm = expectation.arms[0]
+    config = dict(arm.config)
+    config["server_identity_v1"] = _server_identity_v1()
+    object.__setattr__(arm, "config", config)
+    result = _result(contract, arm)
+    result["identity"]["serving"] = {
+        "endpoint": dict(arm.endpoint_fingerprint),
+        "configured": {"model": arm.model},
+        "realized": copy.deepcopy(config["server_identity_v1"]),
+    }
+    return expectation, arm, result
+
+
+def test_result_contract_accepts_exact_realized_server_identity_from_manifest(
+    tmp_path: Path,
+) -> None:
+    contract = load_contract_module()
+    expectation, arm, result = _realized_server_result(contract, tmp_path)
+
+    violations = contract.validate_arm_result(
+        expectation, arm, result, arm.result_root / "result.json",
+    )
+
+    assert not [
+        item for item in violations
+        if "serving" in item or item.startswith(contract.INELIGIBLE_PREFIX)
+    ], violations
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda value: value.update({"model_revision": "0" * 40}),
+    lambda value: value.update({"tokenizer_sha256": "0" * 64}),
+    lambda value: value.update({"chat_template_sha256": "0" * 64}),
+    lambda value: value["runtime_versions"].update({"vllm": "0.20.0"}),
+    lambda value: value.update({"reasoning_parser": "other"}),
+    lambda value: value.update({"tool_parser": "other"}),
+    lambda value: value["default_chat_template_kwargs"].update(
+        {"preserve_thinking": False}),
+    lambda value: value.update({"max_model_len": 32768}),
+    lambda value: value.update({"kv_cache_dtype": "fp8"}),
+    lambda value: value["mtp"].update({"enabled": True}),
+])
+def test_result_contract_rejects_realized_server_identity_drift(
+    tmp_path: Path, mutation,
+) -> None:
+    contract = load_contract_module()
+    expectation, arm, result = _realized_server_result(contract, tmp_path)
+    mutation(result["identity"]["serving"]["realized"])
+
+    violations = contract.validate_arm_result(
+        expectation, arm, result, arm.result_root / "result.json",
+    )
+
+    assert any("serving.realized does not match manifest" in item for item in violations)
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda value: value.update({"secret": "Bearer reusable-value"}),
+    lambda value: value.pop("mtp"),
+    lambda value: value.update({
+        "runtime_versions": type("DictSubclass", (dict,), {})(
+            value["runtime_versions"]),
+    }),
+])
+def test_result_contract_rejects_nonexact_realized_server_identity_secret_free(
+    tmp_path: Path, mutation,
+) -> None:
+    contract = load_contract_module()
+    expectation, arm, result = _realized_server_result(contract, tmp_path)
+    mutation(result["identity"]["serving"]["realized"])
+
+    violations = contract.validate_arm_result(
+        expectation, arm, result, arm.result_root / "result.json",
+    )
+
+    assert any("serving.realized" in item for item in violations)
+    assert "reusable-value" not in json.dumps(violations)
+
+
+@pytest.mark.parametrize("mutation", ["extra", "null"])
+def test_result_contract_rejects_self_consistent_malformed_manifest_server_identity(
+    tmp_path: Path, mutation: str,
+) -> None:
+    contract = load_contract_module()
+    expectation, arm, result = _realized_server_result(contract, tmp_path)
+    if mutation == "extra":
+        arm.config["server_identity_v1"]["authorization"] = "Bearer reusable-value"
+        result["identity"]["serving"]["realized"]["authorization"] = (
+            "Bearer reusable-value")
+    else:
+        arm.config["server_identity_v1"] = None
+        result["identity"]["config"]["server_identity_v1"] = None
+        result["identity"]["serving"]["realized"] = None
+
+    violations = contract.validate_arm_result(
+        expectation, arm, result, arm.result_root / "result.json",
+    )
+
+    assert any("manifest server identity is invalid" in item for item in violations)
+    assert "reusable-value" not in json.dumps(violations)
+
+
 @pytest.mark.parametrize("field,value", [
     ("block_id", "old-block"),
     ("run_id", "old-run"),
