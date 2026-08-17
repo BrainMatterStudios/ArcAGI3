@@ -82,6 +82,23 @@ def _empty_update(revision: int = 0) -> dict[str, object]:
     }
 
 
+def _pinned_image_part(payload: str = "frame") -> dict[str, object]:
+    return {
+        "type": "image_url",
+        "image_url": {"url": f"data:image/png;base64,{payload}"},
+    }
+
+
+def _image_count(messages: list[dict[str, object]]) -> int:
+    return sum(
+        1
+        for message in messages
+        if message.get("role") == "user" and type(message.get("content")) is list
+        for part in message["content"]
+        if type(part) is dict and part.get("type") == "image_url"
+    )
+
+
 def _transaction_modules(behavior: str = "clean"):
     holder: dict[str, object] = {"behavior": behavior, "sandbox_calls": 0}
 
@@ -148,15 +165,47 @@ def _transaction_modules(behavior: str = "clean"):
             return _Dispatch(json.dumps({"error": "unknown"}))
 
         def _chat_completion(self, messages, **kwargs):
+            holder.setdefault("request_messages", []).append(
+                json.loads(json.dumps(messages))
+            )
             return SimpleNamespace(
                 message=holder.get("chat_message", {"content": ""}),
                 finish_reason="tool_calls",
                 usage={},
             )
 
+        def _persistent_history_messages(self, messages, **kwargs):
+            return list(messages[1:])
+
         def analyze(self, state_path, *args, **kwargs):
             self._ensure_session(state_path)
-            response = self._chat_completion([], tools=[{"type": "function"}])
+            image_payload = str(holder.get("image_payload", "pinned-frame"))
+            active_content = holder.get(
+                "active_content",
+                [
+                    {"type": "text", "text": "turn text\n\nCurrent grid image:"},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:image/png;base64,{image_payload}",
+                        },
+                    },
+                ],
+            )
+            messages = [
+                {"role": "system", "content": "system"},
+                *self._history_messages,
+                {
+                    "role": "user",
+                    "content": active_content,
+                },
+            ]
+            response = self._chat_completion(messages, tools=[{"type": "function"}])
+            for additions in holder.get("same_turn_continuations", []):
+                messages.extend(additions)
+                response = self._chat_completion(
+                    messages, tools=[{"type": "function"}]
+                )
             executed = False
             for call in response.message.get("tool_calls", []):
                 function = call["function"]
@@ -166,6 +215,7 @@ def _transaction_modules(behavior: str = "clean"):
                     json.loads(function["arguments"]),
                 )
                 executed = executed or dispatched.step_executed
+            self._history_messages = self._persistent_history_messages(messages)
             return SimpleNamespace(step_executed=executed, retryable_failure=False)
 
     class Session:
@@ -2037,3 +2087,269 @@ def test_action_then_sandbox_raise_commits_shadow_and_records_exact_failure(
     )
     assert report.valid, report.validation_errors
     assert json.loads((root / "manifest.json").read_text())["status"] == "invalid"
+
+
+@pytest.mark.parametrize("continuation", ["native_tool", "markup_recovery", "context_retry"])
+def test_outbound_image_guard_preserves_real_pinned_message_pairings(continuation) -> None:
+    module = _module()
+    old_text = {"type": "text", "text": "historic text must remain byte exact\nline 2"}
+    old_image = _pinned_image_part("old-frame")
+    historical = {"role": "user", "content": [old_text, old_image]}
+    active = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "current turn\n\nCurrent grid image:"},
+            _pinned_image_part("active-frame"),
+        ],
+    }
+    assistant = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "python", "arguments": '{"code":"pass"}'},
+        }],
+    }
+    tool = {"role": "tool", "tool_call_id": "call-1", "content": "result"}
+    messages = [{"role": "system", "content": "system"}, historical, active]
+    if continuation == "native_tool":
+        messages.extend([assistant, tool])
+    elif continuation == "markup_recovery":
+        assistant = {
+            "role": "assistant",
+            "reasoning": "<tool_call>not parsed</tool_call>",
+            "content": "",
+        }
+        messages.extend([assistant, {"role": "user", "content": "retry exactly"}])
+
+    historical_content = historical["content"]
+    active_before = json.dumps(active, separators=(",", ":"))
+    module._prepare_single_active_image(messages, [historical])
+    if continuation == "context_retry":
+        module._prepare_single_active_image(messages, [historical])
+
+    assert _image_count(messages) == 1
+    assert historical["content"] is historical_content
+    assert historical["content"] == [old_text]
+    assert json.dumps(active, separators=(",", ":")) == active_before
+    if continuation == "native_tool":
+        assert messages[-2] is assistant
+        assert messages[-1] is tool
+
+
+@pytest.mark.parametrize(
+    ("messages", "history"),
+    [
+        ([{"role": "user", "content": "no image"}], []),
+        ([{"role": "user", "content": [_pinned_image_part("a"), _pinned_image_part("b")]}], []),
+        ([{"role": "user", "content": {"type": "image_url"}}], []),
+    ],
+)
+def test_outbound_image_guard_fails_closed_on_zero_multiple_or_malformed_content(
+    messages, history
+) -> None:
+    with pytest.raises(ValueError, match="image|content"):
+        _module()._prepare_single_active_image(messages, history)
+
+
+def test_history_image_strip_accepts_non_list_text_but_rejects_malformed_content() -> None:
+    module = _module()
+    string_history = {"role": "user", "content": "unchanged historical text"}
+    active = {
+        "role": "user",
+        "content": [{"type": "text", "text": "now"}, _pinned_image_part()],
+    }
+    module._prepare_single_active_image([string_history, active], [string_history])
+    assert string_history["content"] == "unchanged historical text"
+
+    malformed_history = {"role": "user", "content": {"text": "ambiguous"}}
+    with pytest.raises(ValueError, match="content"):
+        module._prepare_single_active_image(
+            [malformed_history, active], [malformed_history]
+        )
+
+
+@pytest.mark.parametrize(
+    "additions",
+    [
+        [],
+        [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "native-1",
+                    "type": "function",
+                    "function": {"name": "python", "arguments": '{"code":"pass"}'},
+                }],
+            },
+            {"role": "tool", "tool_call_id": "native-1", "content": "result"},
+        ],
+        [
+            {
+                "role": "assistant",
+                "reasoning": "<tool_call>markup recovery</tool_call>",
+                "content": "",
+            },
+            {"role": "user", "content": "retry exactly"},
+        ],
+    ],
+    ids=["context-retry", "native-tool-continuation", "markup-recovery"],
+)
+def test_every_same_turn_http_dispatch_keeps_exactly_one_image(
+    tmp_path: Path, additions
+) -> None:
+    module = _module()
+    holder = _transaction_modules()
+    holder["same_turn_continuations"] = [additions]
+    tool_agent = holder["tool_agent"]
+
+    class Session:
+        def __init__(self, state_path: Path) -> None:
+            self.state_path = state_path
+            self.grid = [[0]]
+            self.analyzer = tool_agent.ToolAgent()
+
+        def current_frame(self):
+            return SimpleNamespace(grid=self.grid, level=1)
+
+        def play(self):
+            self.analyzer.analyze(self.state_path, 0)
+
+        def _execute_action(self, action, **kwargs):
+            raise AssertionError("this test is actionless")
+
+        def _execute_auto_reset(self):
+            return None
+
+        def step_env(self, arguments):
+            return {}
+
+    holder["solver"]._HarnessGameSession = Session
+    module.install(
+        enabled=True,
+        tool_agent_module=tool_agent,
+        solver_module=holder["solver"],
+        sandbox_module=holder["sandbox"],
+        artifact_root=tmp_path / "artifacts",
+    )
+
+    Session(tmp_path / "same-turn.json").play()
+
+    assert len(holder["request_messages"]) == 2
+    assert [_image_count(request) for request in holder["request_messages"]] == [1, 1]
+    if additions:
+        assert holder["request_messages"][1][-len(additions):] == additions
+
+
+def test_active_stage1_request_fails_before_http_when_image_is_missing(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    holder = _transaction_modules()
+    holder["active_content"] = "text-only current turn"
+    tool_agent = holder["tool_agent"]
+
+    class Session:
+        def __init__(self, state_path: Path) -> None:
+            self.state_path = state_path
+            self.grid = [[0]]
+            self.analyzer = tool_agent.ToolAgent()
+
+        def current_frame(self):
+            return SimpleNamespace(grid=self.grid, level=1)
+
+        def play(self):
+            self.analyzer.analyze(self.state_path, 0)
+
+        def _execute_action(self, action, **kwargs):
+            raise AssertionError("this test is actionless")
+
+        def _execute_auto_reset(self):
+            return None
+
+        def step_env(self, arguments):
+            return {}
+
+    holder["solver"]._HarnessGameSession = Session
+    module.install(
+        enabled=True,
+        tool_agent_module=tool_agent,
+        solver_module=holder["solver"],
+        sandbox_module=holder["sandbox"],
+        artifact_root=tmp_path / "artifacts",
+    )
+
+    with pytest.raises(ValueError, match="exactly one image"):
+        Session(tmp_path / "missing-image.json").play()
+
+    assert holder.get("request_messages", []) == []
+
+
+def test_two_analyzer_turns_keep_one_image_and_payload_size_constant(tmp_path: Path) -> None:
+    module = _module()
+    holder = _transaction_modules()
+    holder["image_payload"] = "A" * 100_000
+    tool_agent = holder["tool_agent"]
+
+    class Session:
+        def __init__(self, state_path: Path) -> None:
+            self.state_path = state_path
+            self.grid = [[0]]
+            self.analyzer = tool_agent.ToolAgent()
+
+        def current_frame(self):
+            return SimpleNamespace(grid=self.grid, level=1)
+
+        def play(self):
+            self.analyzer.analyze(self.state_path, 0)
+            self.analyzer.analyze(self.state_path, 1)
+
+        def _execute_action(self, action, **kwargs):
+            raise AssertionError("this test is actionless")
+
+        def _execute_auto_reset(self):
+            return None
+
+        def step_env(self, arguments):
+            return {}
+
+    holder["solver"]._HarnessGameSession = Session
+    module.install(
+        enabled=True,
+        tool_agent_module=tool_agent,
+        solver_module=holder["solver"],
+        sandbox_module=holder["sandbox"],
+        artifact_root=tmp_path / "artifacts",
+    )
+    session = Session(tmp_path / "image-history.json")
+    session.play()
+
+    requests = holder["request_messages"]
+    assert len(requests) == 2
+    assert [_image_count(request) for request in requests] == [1, 1]
+    sizes = [len(json.dumps(request, separators=(",", ":"))) for request in requests]
+    assert sizes[1] < sizes[0] + 1_000
+    assert _image_count(session.analyzer._history_messages) == 0
+
+
+def test_disabled_control_does_not_strip_or_validate_images() -> None:
+    module = _module()
+    holder = _transaction_modules()
+    original = holder["tool_agent"].ToolAgent
+    assert module.install(
+        enabled=False,
+        tool_agent_module=holder["tool_agent"],
+        solver_module=holder["solver"],
+        sandbox_module=holder["sandbox"],
+    ) is False
+    agent = original()
+    agent._history_messages = [{
+        "role": "user",
+        "content": [{"type": "text", "text": "old"}, _pinned_image_part("old")],
+    }]
+
+    agent.analyze(Path("control.json"), 0)
+
+    assert _image_count(holder["request_messages"][0]) == 2

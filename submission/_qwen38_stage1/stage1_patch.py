@@ -184,6 +184,81 @@ def _message_text(value: object) -> str:
     return ""
 
 
+def _validated_image_part(part: object) -> bool:
+    """Return whether an exact pinned multimodal part is an image, or reject it."""
+
+    if type(part) is not dict:
+        raise ValueError("user content parts must be exact objects")
+    if part.get("type") != "image_url":
+        return False
+    image_url = part.get("image_url")
+    if type(image_url) is not dict:
+        raise ValueError("image_url content must be an exact object")
+    url = image_url.get("url")
+    if type(url) is not str or not url.startswith("data:image/"):
+        raise ValueError("image_url must contain a pinned data image URL")
+    return True
+
+
+def _strip_user_message_images(message: dict[str, Any]) -> None:
+    """Remove image parts in place while preserving text objects and list identity."""
+
+    content = message.get("content")
+    if type(content) is str:
+        return
+    if type(content) is not list:
+        raise ValueError("historical user content must be text or an exact parts list")
+    retained = [part for part in content if not _validated_image_part(part)]
+    content[:] = retained
+
+
+def _strip_all_user_images(messages: object) -> None:
+    if type(messages) is not list:
+        raise ValueError("messages must be an exact list")
+    for message in messages:
+        if type(message) is dict and message.get("role") == "user":
+            _strip_user_message_images(message)
+
+
+def _prepare_single_active_image(
+    messages: object, historical_messages: object
+) -> None:
+    """Sanitize persisted users, then enforce one image in the actual request.
+
+    The harness keeps the same message dictionaries when it shallow-trims its
+    context.  Object identity therefore distinguishes persisted history from
+    same-turn recovery users without copying assistant/tool call pairs.
+    """
+
+    if type(messages) is not list or type(historical_messages) is not list:
+        raise ValueError("messages and historical messages must be exact lists")
+    historical_ids = {
+        id(message) for message in historical_messages if type(message) is dict
+    }
+    for message in messages:
+        if (
+            type(message) is dict
+            and message.get("role") == "user"
+            and id(message) in historical_ids
+        ):
+            _strip_user_message_images(message)
+
+    image_count = 0
+    for message in messages:
+        if type(message) is not dict or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if type(content) is str:
+            continue
+        if type(content) is not list:
+            raise ValueError("outbound user content must be text or an exact parts list")
+        image_count += sum(_validated_image_part(part) for part in content)
+    if image_count != 1:
+        raise ValueError(
+            f"Stage 1 outbound request requires exactly one image; found {image_count}"
+        )
+
+
 def prepare_tool_calls(
     message: object, *, update_already_seen: bool = False
 ) -> PreparedToolCalls:
@@ -1394,10 +1469,28 @@ def install(
             self._record_attempt(pending)
             self._stage1_pending_attempt = None
 
+        def _persistent_history_messages(
+            self,
+            messages: list[dict[str, Any]],
+            **kwargs: Any,
+        ) -> list[dict[str, Any]]:
+            # This virtual seam is called by the pinned harness immediately
+            # before it assigns `_history_messages`.  Strip the now-finished
+            # active image here, not after the next request has been built.
+            _strip_all_user_images(messages)
+            history = super()._persistent_history_messages(messages, **kwargs)
+            _strip_all_user_images(history)
+            return history
+
         def _chat_completion(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
+            state = getattr(self, "_stage1_session_state", None)
+            if state is not None and state.initialized and state.current_turn is not None:
+                _prepare_single_active_image(
+                    messages,
+                    getattr(self, "_history_messages", []),
+                )
             if kwargs.get("tools") is None:
                 return super()._chat_completion(messages, **kwargs)
-            state = getattr(self, "_stage1_session_state", None)
             if state is None or not state.initialized or state.current_turn is None:
                 result = super()._chat_completion(messages, **kwargs)
                 prepared = prepare_tool_calls(
@@ -1594,7 +1687,13 @@ def install(
                 _mark_invalid(context, state, "analyze")
                 raise
             finally:
-                state.current_turn = None
+                try:
+                    _strip_all_user_images(getattr(self, "_history_messages", []))
+                except Exception:
+                    _mark_invalid(context, state, "history_image_persistence")
+                    raise
+                finally:
+                    state.current_turn = None
 
         def _build_user_prompt(self, *args: Any, **kwargs: Any) -> str:
             # Clear before the base renderer runs: filtering after rendering is
