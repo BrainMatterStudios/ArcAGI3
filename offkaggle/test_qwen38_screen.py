@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import asyncio
+import builtins
 import copy
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -538,6 +539,246 @@ def test_registered_identity_config_pins_request_runtime_and_serving_controls() 
     }
 
 
+def test_stage1_registration_is_explicit_and_legacy_contract_is_unchanged() -> None:
+    legacy = run_wave.registered_identity_config(
+        temperature=0.6, seed=38101, upscale=4, per_game_s=3600, concurrency=7
+    )
+
+    assert run_wave.ARMS == ("shipped", "base", "stage1")
+    assert legacy["tool_schema_sha256"] == (
+        "259b74e297c3ac5bf018d43c8f14dc217807a3e4423468ea4d318f0528b035a7"
+    )
+    assert not any(key.startswith("stage1_") for key in legacy)
+
+    candidate = run_wave.registered_identity_config(
+        arm="stage1", temperature=0.6, seed=38101, upscale=4,
+        per_game_s=3600, concurrency=7,
+    )
+    assert candidate["stage1_enabled"] is True
+    assert candidate["stage1_schema_version"] == 1
+    assert len(candidate["stage1_source_sha256"]) == 64
+    assert candidate["tool_schema_sha256"] != legacy["tool_schema_sha256"]
+
+
+def test_stage1_source_is_bound_only_for_stage1_arm() -> None:
+    runner = Path(run_wave.__file__).resolve()
+    legacy = run_wave.identity_code_paths(runner)
+    candidate = run_wave.identity_code_paths(runner, arm="stage1")
+
+    assert "stage1_patch" not in legacy
+    assert candidate["stage1_patch"] == (
+        run_wave.REPO / "submission/_qwen38_stage1/stage1_patch.py"
+    )
+
+
+def test_legacy_registration_does_not_import_stage1(monkeypatch: pytest.MonkeyPatch) -> None:
+    canonical = "submission._qwen38_stage1.stage1_patch"
+    monkeypatch.delitem(sys.modules, canonical, raising=False)
+
+    run_wave.registered_identity_config(
+        arm="shipped", temperature=0.6, seed=38101, upscale=4,
+        per_game_s=3600, concurrency=7,
+    )
+    run_wave.identity_code_paths(Path(run_wave.__file__).resolve(), arm="base")
+
+    assert canonical not in sys.modules
+
+
+def test_stage1_registration_reads_schema_without_importing_patch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    canonical = "submission._qwen38_stage1.stage1_patch"
+    monkeypatch.delitem(sys.modules, canonical, raising=False)
+    original_import = builtins.__import__
+    imported = []
+    identities = (
+        run_wave.registered_tool_schema,
+        run_wave.identity_code_paths,
+        run_wave.verified_source_roots,
+    )
+
+    def guarded_import(name, *args, **kwargs):
+        if name.startswith("submission._qwen38_stage1"):
+            imported.append(name)
+            raise AssertionError("registration imported Stage 1 executable code")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+
+    config = run_wave.registered_identity_config(
+        arm="stage1", temperature=0.6, seed=38101, upscale=4,
+        per_game_s=3600, concurrency=7,
+    )
+
+    assert config["stage1_enabled"] is True
+    assert canonical not in sys.modules
+    assert imported == []
+    assert identities == (
+        run_wave.registered_tool_schema,
+        run_wave.identity_code_paths,
+        run_wave.verified_source_roots,
+    )
+
+
+def test_runner_stage1_installer_binds_verified_source_and_secret_free_order_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: dict[str, object] = {}
+    schema = [{"type": "function", "function": {"name": "python"}}]
+    tool_agent = SimpleNamespace(ToolAgent=type("BaseAgent", (), {}))
+
+    class Stage1:
+        @staticmethod
+        def install(**kwargs):
+            calls.update(kwargs)
+            tool_agent.ToolAgent = type(
+                "Stage1ToolAgent", (), {"_qwen38_stage1_agent": True})
+            tool_agent._QWEN38_STAGE1_INSTALLATION = {
+                "schema_version": 1,
+                "source_sha256": kwargs["source_sha256"],
+                "tool_schema": schema,
+                "patch_order": [
+                    "duck_patches", "behavior_probe", "stage1", "pc_driver",
+                ],
+                "transfer_explorer_allowed": False,
+                "plan_queue_direct_actions_allowed": False,
+                "plan_queue_wrapper_observed": True,
+            }
+            return True
+
+    monkeypatch.setattr(run_wave, "module_from_verified_bytes", lambda *args: Stage1)
+    source = b"verified-stage1-source"
+    proof = run_wave.install_stage1_adapter(
+        workdir=tmp_path / "run", snapshot_root=tmp_path / "snapshot",
+        execution_inputs={"stage1_patch": source},
+        tool_agent_module=tool_agent, solver_module=object(), sandbox_module=object(),
+    )
+
+    assert calls["source_sha256"] == hashlib.sha256(source).hexdigest()
+    assert calls["artifact_root"] == tmp_path / "run/stage1"
+    assert proof == {
+        "schema_version": 1,
+        "source_sha256": hashlib.sha256(source).hexdigest(),
+        "patch_order": ["duck_patches", "behavior_probe", "stage1", "pc_driver"],
+        "transfer_explorer_allowed": False,
+        "plan_queue_direct_actions_allowed": False,
+        "plan_queue_wrapper_observed": True,
+    }
+
+
+def test_stage1_registered_schema_matches_exported_runtime_transform() -> None:
+    stage1_path = run_wave.REPO / "submission/_qwen38_stage1/stage1_patch.py"
+    spec = importlib.util.spec_from_file_location("qwen38_stage1_schema_test", stage1_path)
+    assert spec is not None and spec.loader is not None
+    stage1 = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = stage1
+    spec.loader.exec_module(stage1)
+    try:
+        expected = hashlib.sha256(json.dumps(
+            stage1.tool_schema(run_wave.registered_tool_schema()),
+            sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        ).encode("utf-8")).hexdigest()
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    assert run_wave.registered_tool_schema_sha256("stage1") == expected
+
+
+@pytest.mark.parametrize("image_enabled,expected_count", [(True, 1), (False, 0)])
+def test_pc_effective_config_uses_installed_schema_and_exact_image_mode(
+    image_enabled: bool, expected_count: int,
+) -> None:
+    driver = load_pc_driver_module()
+    runtime_schema = [{"type": "function", "function": {
+        "name": "python", "description": "stage1", "parameters": {
+            "type": "object", "properties": {
+                "code": {"type": "string"},
+                "state_update": {"type": "object"},
+            }, "required": ["code"], "additionalProperties": False,
+        },
+    }}]
+    effective_module = SimpleNamespace(
+        _LOCAL_ANALYZER_TEMPERATURE=0.6,
+        _LOCAL_ANALYZER_TOP_P=0.95,
+        _LOCAL_ANALYZER_TOP_K=20,
+        _LOCAL_ANALYZER_SEED=38101,
+        _LOCAL_ANALYZER_CONTEXT_WINDOW=32768,
+        _LOCAL_ANALYZER_MAX_OUTPUT=0,
+        _LOCAL_ANALYZER_TOOL_STEPS=0,
+        _LOCAL_ANALYZER_TOOL_TIMEOUT=30,
+        _LOCAL_ANALYZER_TOOL_OUTPUT_TOKENS=1024,
+        _LOCAL_ANALYZER_YIELD_SECONDS=60.0,
+        _LOCAL_ANALYZER_ENABLE_THINKING=True,
+        _build_system_prompt=lambda **kwargs: "system prompt",
+        current_grid_image_enabled=lambda: image_enabled,
+        _QWEN38_STAGE1_INSTALLATION={
+            "schema_version": 1,
+            "source_sha256": "a" * 64,
+            "tool_schema": runtime_schema,
+        },
+    )
+    solver = SimpleNamespace(
+        analyzer_model=SimpleNamespace(model_id="effective-model"),
+        analyzer_timeout=900, max_runtime_s_per_game=3600,
+        max_actions_per_game=None, concurrency=7,
+    )
+
+    observed = driver._pc_effective_config(effective_module, solver, upscale=4)
+
+    assert observed["image_count"] == expected_count
+    assert observed["tool_schema_sha256"] == driver._pc_tool_schema_sha256(runtime_schema)
+    assert observed["stage1_enabled"] is True
+    assert observed["stage1_schema_version"] == 1
+    assert observed["stage1_source_sha256"] == "a" * 64
+
+
+def test_stage1_request_accepts_candidate_schema_and_rejects_legacy_hash() -> None:
+    driver = load_pc_driver_module()
+    stage1_schema = [{"type": "function", "function": {
+        "name": "python", "description": "stage1", "parameters": {
+            "type": "object", "properties": {
+                "code": {"type": "string"},
+                "state_update": {"type": "object"},
+            }, "required": ["code"], "additionalProperties": False,
+        },
+    }}]
+    system_prompt = "exact system"
+    payload = {
+        "chat_template_kwargs": {"enable_thinking": True},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": "current state"},
+        ],
+        "model": "effective-model", "seed": 38101, "stream": False,
+        "temperature": 0.6, "tool_choice": "auto", "tools": stage1_schema,
+        "top_k": 20, "top_p": 0.95,
+    }
+    observed = driver._pc_request_contract_record(
+        "https://example.test/v1/chat/completions",
+        {"Authorization": "Bearer test", "Content-Type": "application/json"},
+        payload, 900.0,
+    )
+    expected = {
+        "request_schema_version": 1,
+        "endpoint": driver._pc_sanitized_endpoint(
+            "https://example.test/v1/chat/completions"),
+        "model": "effective-model", "temperature": 0.6, "top_p": 0.95,
+        "top_k": 20, "seed": 38101, "max_tokens": None, "thinking": True,
+        "request_timeout_s": 900.0, "stream": False, "tool_choice": "auto",
+        "stop_tokens": [], "system_prompt_sha256": hashlib.sha256(
+            system_prompt.encode()).hexdigest(),
+        "message_schema_version": 1, "image_schema_version": 1,
+        "image_count": 0,
+        "payload_keys": sorted(payload), "tool_names": ["python"],
+        "tool_schema_sha256": driver._pc_tool_schema_sha256(stage1_schema),
+    }
+
+    driver._pc_validate_request_contract(observed, expected)
+    expected["tool_schema_sha256"] = run_wave.registered_tool_schema_sha256("base")
+    with pytest.raises(RuntimeError, match="tool_schema_sha256"):
+        driver._pc_validate_request_contract(observed, expected)
+
+
 def test_identity_code_hashes_bind_content_not_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -578,6 +819,54 @@ def test_screen_commands_pass_external_manifest_and_experimental_arm(tmp_path: P
         arm_index = spec.argv.index("--experimental-arm")
         assert spec.argv[manifest_index + 1] == str(tmp_path / "screen_manifest.json")
         assert spec.argv[arm_index + 1] == spec.name
+
+
+def test_screen_stage1_arm_flows_into_commands_manifest_config_and_hashes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    screen = load_screen_module()
+    specs = screen.build_screen_commands(
+        python=Path("python3"), runner=Path("offkaggle/run_wave.py"),
+        base_url="https://example--q38.modal.run/v1", output_root=tmp_path,
+        seed=38101, runner_arm="stage1",
+    )
+    assert all(spec.runner_arm == "stage1" for spec in specs)
+    assert all(spec.argv[spec.argv.index("--arm") + 1] == "stage1" for spec in specs)
+
+    full_ids = tuple(f"{stem}-hash" for stem in screen.FOCUS_GAMES)
+    monkeypatch.setattr(screen, "screen_environment_identity", lambda: {
+        "full_game_ids": full_ids,
+        "environment_manifest_sha256": "e" * 64,
+        "toolkit_revision": "toolkit-rev",
+    })
+    calls = []
+
+    def code_hashes(runner, *, arm=None):
+        calls.append(arm)
+        return {"runner": "a" * 64, "stage1_patch": "b" * 64}
+
+    monkeypatch.setattr(screen, "identity_code_hashes", code_hashes)
+    expectation = screen.build_block_expectation(
+        specs, block_id="stage1-block", created_utc="2026-08-17T12:00:00Z")
+
+    assert calls == ["stage1"] * 4
+    assert all(arm.runner_arm == "stage1" for arm in expectation.arms)
+    assert all(arm.config["stage1_enabled"] is True for arm in expectation.arms)
+    assert all("stage1_patch" in arm.mandatory_hashes for arm in expectation.arms)
+
+
+@pytest.mark.parametrize("runner_arm", ["", "candidate", "STAGE1", "stage1 "])
+def test_screen_rejects_unknown_runner_arm_before_manifest(
+    tmp_path: Path, runner_arm: str,
+) -> None:
+    screen = load_screen_module()
+    with pytest.raises(ValueError, match="runner_arm"):
+        screen.build_screen_commands(
+            python=Path("python3"), runner=Path("offkaggle/run_wave.py"),
+            base_url="https://example--q38.modal.run/v1", output_root=tmp_path,
+            seed=38101, runner_arm=runner_arm,
+        )
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_screen_rejects_secret_bearing_endpoint_before_manifest(tmp_path: Path) -> None:
@@ -826,6 +1115,48 @@ def test_request_recorder_rejects_unsafe_url_before_wrapped_http_call() -> None:
     with pytest.raises(ValueError):
         module.requests.post("https://user:secret@example.test/v1/chat/completions")
     assert called["http"] is False
+
+
+@pytest.mark.parametrize("mutation", ["source", "schema"])
+def test_request_recorder_revalidates_stage1_installation_before_every_send(
+    mutation: str,
+) -> None:
+    driver = load_pc_driver_module()
+    called = {"http": 0}
+    schema = [{"type": "function", "function": {"name": "python"}}]
+    marker = {
+        "schema_version": 1,
+        "source_sha256": "a" * 64,
+        "tool_schema": schema,
+        "patch_order": ["duck_patches", "behavior_probe", "stage1", "pc_driver"],
+        "transfer_explorer_allowed": False,
+        "plan_queue_direct_actions_allowed": False,
+        "plan_queue_wrapper_observed": True,
+    }
+
+    def real_post(*args, **kwargs):
+        called["http"] += 1
+        return SimpleNamespace(json=lambda: {"usage": {}})
+
+    module = SimpleNamespace(
+        requests=SimpleNamespace(post=real_post),
+        _QWEN38_STAGE1_INSTALLATION=marker,
+    )
+    expected = {
+        "stage1_enabled": True,
+        "stage1_schema_version": 1,
+        "stage1_source_sha256": "a" * 64,
+        "tool_schema_sha256": driver._pc_tool_schema_sha256(schema),
+    }
+    driver._pc_install_request_recorder(module, {"sample": None, "expected": expected})
+    if mutation == "source":
+        marker["source_sha256"] = "b" * 64
+    else:
+        marker["tool_schema"] = []
+
+    with pytest.raises(RuntimeError, match="stage1_"):
+        module.requests.post("https://example.test/v1/chat/completions", json={})
+    assert called["http"] == 0
 
 
 @pytest.mark.parametrize("mutation", [

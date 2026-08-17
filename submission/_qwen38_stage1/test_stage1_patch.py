@@ -346,6 +346,15 @@ def test_enabled_install_subclasses_effective_agent_and_is_idempotent(tmp_path: 
     assert issubclass(installed, base)
     assert installed.marker is base.marker
     assert installed.__name__ == "Stage1ToolAgent"
+    assert tool_agent._QWEN38_STAGE1_INSTALLATION["patch_order"] == [
+        "duck_patches", "behavior_probe", "stage1", "pc_driver",
+    ]
+    assert tool_agent._QWEN38_STAGE1_INSTALLATION["transfer_explorer_allowed"] is False
+    assert tool_agent._QWEN38_STAGE1_INSTALLATION[
+        "plan_queue_direct_actions_allowed"] is False
+    assert tool_agent._QWEN38_STAGE1_INSTALLATION["tool_schema"] == (
+        installed()._tools(tmp_path / "state.json")
+    )
     first_seams = (
         installed,
         solver._HarnessGameSession.play,
@@ -372,6 +381,23 @@ def test_enabled_install_subclasses_effective_agent_and_is_idempotent(tmp_path: 
         tool_agent.run_sandboxed_python,
         sandbox.run_sandboxed_python,
     )
+
+
+def test_install_rejects_transfer_explorer_direct_action_wrapper(tmp_path: Path) -> None:
+    module = _module()
+    tool_agent, solver, sandbox = _fake_modules()
+
+    def analyze(self, *args, **kwargs):
+        return None
+
+    analyze._tool_agent_patched = True
+    tool_agent.ToolAgent.analyze = analyze
+
+    with pytest.raises(RuntimeError, match="TransferExplorer"):
+        module.install(
+            enabled=True, tool_agent_module=tool_agent, solver_module=solver,
+            sandbox_module=sandbox, artifact_root=tmp_path,
+        )
 
 
 def test_tool_schema_requires_exact_code_and_allows_shallow_state_update(tmp_path: Path) -> None:

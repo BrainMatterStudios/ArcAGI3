@@ -143,6 +143,12 @@ def _python_tools(base_tools: object) -> list[dict[str, Any]]:
     ]
 
 
+def tool_schema(base_tools: object) -> list[dict[str, Any]]:
+    """Return the exact Stage 1 model-visible schema without installing it."""
+
+    return _python_tools(base_tools)
+
+
 class _DuplicateKey(ValueError):
     pass
 
@@ -2259,6 +2265,7 @@ def install(
     solver_module: Any = None,
     sandbox_module: Any = None,
     artifact_root: Path | None = None,
+    source_sha256: str | None = None,
 ) -> bool:
     """Install the Stage 1 adapter once; disabled mode is an exact no-op."""
 
@@ -2272,6 +2279,39 @@ def install(
     base_agent = tool_agent_module.ToolAgent
     if getattr(base_agent, "_qwen38_stage1_agent", False):
         return False
+    if source_sha256 is None:
+        source_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    if type(source_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", source_sha256):
+        raise ValueError("Stage 1 source_sha256 must be an exact lowercase SHA-256")
+    inherited_analyze = getattr(base_agent, "analyze", None)
+    if getattr(inherited_analyze, "_tool_agent_patched", False):
+        raise RuntimeError("Stage 1 forbids TransferExplorer model-free actions")
+    plan_queue_wrapped = bool(getattr(inherited_analyze, "_plan_queue_patched", False))
+    plan_state = getattr(inherited_analyze, "__globals__", {}).get("_compact_state")
+    if plan_queue_wrapped and not callable(plan_state):
+        raise RuntimeError("Stage 1 cannot audit the inherited plan queue")
+
+    description = getattr(tool_agent_module, "_PYTHON_TOOL_DESCRIPTION", None)
+    if type(description) is not str or not description:
+        description = "Run one ephemeral Python snippet against the current game state."
+    base_schema = [{
+        "type": "function",
+        "function": {
+            "name": "python",
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": {"code": {
+                    "type": "string",
+                    "description": (
+                        "Python code to run. The snippet is ephemeral and is not saved across tool calls."
+                    ),
+                }},
+                "required": ["code"],
+            },
+        },
+    }]
+    installed_schema = tool_schema(base_schema)
 
     session_cls = solver_module._HarnessGameSession
     context = getattr(session_cls, "_qwen38_stage1_context_holder", None)
@@ -2501,6 +2541,16 @@ def install(
         def analyze(self, *args: Any, **kwargs: Any) -> Any:
             if not args:
                 return super().analyze(*args, **kwargs)
+            if plan_queue_wrapped:
+                inherited_state = plan_state(self, runtime_dir=Path(args[0]).parent)
+                queued = inherited_state.get("queue")
+                if type(queued) is not list:
+                    raise RuntimeError("Stage 1 inherited plan queue state is invalid")
+                if queued:
+                    inherited_state["queue"] = []
+                    inherited_state["queue_report"] = (
+                        "PLAN QUEUE DISABLED: Stage 1 requires each action to be model-authorized."
+                    )
             self._ensure_session(Path(args[0]))
             state = self._stage1_session_state
             if not state.initialized:
@@ -2774,7 +2824,22 @@ def install(
     _patch_bootstrap(sandbox_module)
     _wrap_sandbox(tool_agent_module, sandbox_module)
     _install_solver_wrappers(context, solver_module)
+    tool_agent_module._QWEN38_STAGE1_INSTALLATION = {
+        "schema_version": 1,
+        "source_sha256": source_sha256,
+        "tool_schema": copy.deepcopy(installed_schema),
+        "patch_order": ["duck_patches", "behavior_probe", "stage1", "pc_driver"],
+        "transfer_explorer_allowed": False,
+        "plan_queue_direct_actions_allowed": False,
+        "plan_queue_wrapper_observed": plan_queue_wrapped,
+    }
     return True
 
 
-__all__ = ["PreparedToolCalls", "Stage1ToolAgent", "install", "prepare_tool_calls"]
+__all__ = [
+    "PreparedToolCalls",
+    "Stage1ToolAgent",
+    "install",
+    "prepare_tool_calls",
+    "tool_schema",
+]

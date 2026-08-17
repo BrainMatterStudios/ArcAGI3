@@ -147,6 +147,7 @@ class LaunchSpec:
     temperature: float
     upscale: int
     endpoint: str = ""
+    runner_arm: str = "shipped"
 
 
 def validate_screen_budget(specs: list[LaunchSpec]) -> None:
@@ -159,6 +160,8 @@ def validate_screen_budget(specs: list[LaunchSpec]) -> None:
     if len({spec.output_root for spec in specs}) != len(specs):
         raise ValueError("each arm must have a unique output root")
     for spec in specs:
+        if spec.runner_arm not in {"shipped", "base", "stage1"}:
+            raise ValueError(f"{spec.name}: runner arm is invalid")
         if spec.clones != len(FOCUS_GAMES) or spec.concurrency != spec.clones:
             raise ValueError(f"{spec.name}: expected seven clones at concurrency seven")
         if spec.games != FOCUS_GAMES:
@@ -178,6 +181,7 @@ def build_screen_commands(
     output_root: Path,
     seed: int,
     per_game_s: int = MAX_INITIAL_PER_GAME_S,
+    runner_arm: str = "shipped",
 ) -> list[LaunchSpec]:
     base_url = base_url.rstrip("/")
     parsed_endpoint = urllib.parse.urlsplit(base_url)
@@ -189,6 +193,8 @@ def build_screen_commands(
         raise ValueError(f"base URL must end in /v1, got {base_url!r}")
     if per_game_s <= 0 or per_game_s > MAX_INITIAL_PER_GAME_S:
         raise ValueError(f"initial per-game time must be 1..{MAX_INITIAL_PER_GAME_S}s")
+    if runner_arm not in {"shipped", "base", "stage1"}:
+        raise ValueError("runner_arm must be shipped, base, or stage1")
 
     specs: list[LaunchSpec] = []
     games_arg = ",".join(FOCUS_GAMES)
@@ -197,7 +203,7 @@ def build_screen_commands(
         argv = (
             str(python),
             str(runner),
-            "--arm", "shipped",
+            "--arm", runner_arm,
             "--base-url", base_url,
             "--clones", "7",
             "--concurrency", "7",
@@ -223,6 +229,7 @@ def build_screen_commands(
                 per_game_s=per_game_s,
                 seed=seed,
                 temperature=temperature,
+                runner_arm=runner_arm,
                 upscale=upscale,
                 endpoint=base_url,
             )
@@ -463,20 +470,24 @@ def build_block_expectation(
     runner_path = Path(specs[0].argv[1]) if specs else DEFAULT_RUNNER
     if not runner_path.is_absolute():
         runner_path = REPO / runner_path
-    code_hashes = identity_code_hashes(runner_path)
-    mandatory_hashes = {
-        **code_hashes,
-        "environment_manifest_sha256": environment["environment_manifest_sha256"],
-        "toolkit_revision_sha256": hashlib.sha256(
-            environment["toolkit_revision"].encode("utf-8")).hexdigest(),
-    }
     arms: list[ArmExpectation] = []
     for spec in specs:
+        code_hashes = (
+            identity_code_hashes(runner_path)
+            if spec.runner_arm == "shipped"
+            else identity_code_hashes(runner_path, arm=spec.runner_arm)
+        )
+        mandatory_hashes = {
+            **code_hashes,
+            "environment_manifest_sha256": environment["environment_manifest_sha256"],
+            "toolkit_revision_sha256": hashlib.sha256(
+                environment["toolkit_revision"].encode("utf-8")).hexdigest(),
+        }
         start = created_dt
         end = start + timedelta(seconds=MAX_INITIAL_PER_GAME_S * 2)
         arms.append(ArmExpectation(
             experimental_arm=spec.name,
-            runner_arm="shipped",
+            runner_arm=spec.runner_arm,
             block_id=immutable_block_id,
             run_id=f"{immutable_block_id}-{spec.name}-{uuid.uuid4()}",
             source_ids=source_ids,
@@ -488,7 +499,8 @@ def build_block_expectation(
             model=QWEN38_MODEL,
             config=registered_identity_config(
                 temperature=spec.temperature, seed=spec.seed, upscale=spec.upscale,
-                per_game_s=spec.per_game_s, concurrency=spec.concurrency),
+                per_game_s=spec.per_game_s, concurrency=spec.concurrency,
+                **({} if spec.runner_arm == "shipped" else {"arm": spec.runner_arm})),
             mandatory_hashes=mandatory_hashes,
             arm_root=spec.output_root,
             result_root=spec.output_root,
@@ -741,8 +753,10 @@ def run_block(specs: list[LaunchSpec]) -> dict[str, int]:
             handle.close()
 
 
-def find_arm_result(arm_root: Path) -> Path:
-    matches = sorted(arm_root.glob(f"*-shipped/{RESULT_FILENAME}"))
+def find_arm_result(arm_root: Path, runner_arm: str = "shipped") -> Path:
+    if runner_arm not in {"shipped", "base", "stage1"}:
+        raise ValueError("runner_arm must be shipped, base, or stage1")
+    matches = sorted(arm_root.glob(f"*-{runner_arm}/{RESULT_FILENAME}"))
     if len(matches) != 1:
         raise RuntimeError(f"expected one result under {arm_root}, found {matches}")
     return matches[0]
@@ -776,6 +790,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--per-game-s", type=int, default=MAX_INITIAL_PER_GAME_S)
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
     parser.add_argument("--runner", type=Path, default=DEFAULT_RUNNER)
+    parser.add_argument(
+        "--runner-arm", choices=("shipped", "base", "stage1"), default="shipped")
     parser.add_argument("--preflight-timeout", type=float, default=3600)
     args = parser.parse_args(argv)
 
@@ -806,6 +822,7 @@ def main(argv: list[str] | None = None) -> int:
         output_root=output_root,
         seed=args.seed,
         per_game_s=args.per_game_s,
+        runner_arm=args.runner_arm,
     )
     manifest_path = write_manifest(output_root, specs)
     expectation = load_block_expectation(output_root)
@@ -824,7 +841,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[screen] failed arm statuses: {statuses}", file=sys.stderr)
         return 2
     result_paths = {
-        arm.experimental_arm: find_arm_result(arm.arm_root) for arm in expectation.arms
+        arm.experimental_arm: find_arm_result(arm.arm_root, arm.runner_arm)
+        for arm in expectation.arms
     }
     summary = summarize_block(expectation, result_paths)
     if summary["status"] == COMPLETE_VALID_STATUS:

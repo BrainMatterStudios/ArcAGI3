@@ -47,6 +47,7 @@ wave is a plumbing check, never a certification.
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import functools
 import hashlib
@@ -76,7 +77,7 @@ DEFAULT_OUT = REPO / "offkaggle/results"
 
 RESULT_FILENAME = "patch_closure_result.json"  # pc_driver's own artifact name
 DEADLINE_REPORT_FILENAME = "deadline_policy_report.json"
-ARMS = ("shipped", "base")
+ARMS = ("shipped", "base", "stage1")
 
 # Candidate sensitivity inputs for the local observation sidecar.  These do
 # not alter the scored notebook or its registered no-soft-end-time policy.
@@ -344,10 +345,10 @@ def _sha256_content(path: Path) -> str:
     return hashlib.sha256(_regular_bytes(Path(path))).hexdigest()
 
 
-def identity_code_paths(runner: Path) -> dict[str, Path]:
+def identity_code_paths(runner: Path, *, arm: str | None = None) -> dict[str, Path]:
     common = _git_common_dir(REPO)
     toolkit = resolve_checkout_path(REPO, common, Path("reference/arc-agi-toolkit"))
-    return {
+    paths = {
         "source": AB / "build_patch_closure.py",
         "build_shipped_screen": AB / "build_shipped_screen.py",
         "dry_run": AB / "dry_run.py",
@@ -382,26 +383,37 @@ def identity_code_paths(runner: Path) -> dict[str, Path]:
         "toolkit_scorecard": toolkit / "arc_agi/scorecard.py",
         "toolkit_server": toolkit / "arc_agi/server.py",
     }
+    if arm == "stage1":
+        paths["stage1_patch"] = REPO / "submission/_qwen38_stage1/stage1_patch.py"
+    return paths
 
 
-def identity_code_hashes(runner: Path) -> dict[str, str]:
+def identity_code_hashes(runner: Path, *, arm: str | None = None) -> dict[str, str]:
+    paths = identity_code_paths(runner) if arm is None else identity_code_paths(
+        runner, arm=arm)
     hashes = {
         name: _sha256_content(path)
-        for name, path in identity_code_paths(runner).items()
+        for name, path in paths.items()
     }
-    graph = capture_verified_source_graph(verified_source_roots())
+    roots = verified_source_roots() if arm is None else verified_source_roots(arm=arm)
+    graph = capture_verified_source_graph(roots)
     hashes["verified_source_graph"] = verified_source_graph_sha256(graph)
     return hashes
 
 
-def verified_source_roots() -> dict[str, Path]:
+def verified_source_roots(*, arm: str | None = None) -> dict[str, Path]:
     toolkit = resolve_checkout_path(REPO, _git_common_dir(REPO), Path("reference/arc-agi-toolkit"))
-    return {
+    roots = {
         "ab": AB, "rig": RIG,
         "inference": TAAF_ROOT / "src/ARC3-Inference",
         "taaf": TAAF_ROOT / "src/tufa-arc-agi-framework/src",
         "toolkit": toolkit,
     }
+    if arm == "stage1":
+        roots["submission/_qwen38_stage1"] = (
+            REPO / "submission/_qwen38_stage1"
+        )
+    return roots
 
 
 def verified_source_graph_sha256(captured: dict[str, bytes]) -> str:
@@ -586,12 +598,15 @@ def module_from_verified_bytes(name: str, path: Path, source: bytes):
 
 
 def registered_identity_config(
-    *, temperature: float, seed: int, upscale: int, per_game_s: int, concurrency: int
+    *, temperature: float, seed: int, upscale: int, per_game_s: int, concurrency: int,
+    arm: str = "shipped",
 ) -> dict[str, object]:
     """Immutable expectations later checked against effective runtime evidence."""
-    return {
+    if arm not in ARMS:
+        raise ValueError(f"unknown arm {arm!r} (choose from {ARMS})")
+    config = {
         "model": QWEN38_MODEL_NAME,
-        "tool_schema_sha256": registered_tool_schema_sha256(),
+        "tool_schema_sha256": registered_tool_schema_sha256(arm),
         "system_prompt_sha256": "2ffc92d92f494419d8c97105d9045d203edcbc63bb0970e6a0ce64f9a70f4ccc",
         "request_schema_version": 1,
         "message_schema_version": 1,
@@ -626,11 +641,19 @@ def registered_identity_config(
             "scorecard_cleanup_mode": "local_server_no_cleanup_loop",
         },
     }
+    if arm == "stage1":
+        source = _regular_bytes(REPO / "submission/_qwen38_stage1/stage1_patch.py")
+        config.update({
+            "stage1_enabled": True,
+            "stage1_schema_version": 1,
+            "stage1_source_sha256": hashlib.sha256(source).hexdigest(),
+        })
+    return config
 
 
-def registered_tool_schema_sha256() -> str:
-    """Hash the exact model-visible Python tool, including all descriptions."""
-    schema = [{
+def registered_tool_schema() -> list[dict[str, object]]:
+    """Return the exact legacy model-visible Python tool schema."""
+    return [{
         "type": "function",
         "function": {
             "name": "python",
@@ -658,6 +681,58 @@ def registered_tool_schema_sha256() -> str:
             },
         },
     }]
+
+
+def registered_tool_schema_sha256(arm: str = "shipped") -> str:
+    """Hash the exact arm-specific model-visible tool schema."""
+    schema = registered_tool_schema()
+    if arm == "stage1":
+        source = _regular_bytes(
+            REPO / "submission/_qwen38_stage1/stage1_patch.py").decode("utf-8")
+        tree = ast.parse(source, filename="stage1_patch.py")
+        update_schema = None
+        for node in tree.body:
+            value = None
+            if (isinstance(node, ast.Assign)
+                    and any(isinstance(target, ast.Name)
+                            and target.id == "_STATE_UPDATE_SCHEMA"
+                            for target in node.targets)):
+                value = node.value
+            elif (isinstance(node, ast.AnnAssign)
+                  and isinstance(node.target, ast.Name)
+                  and node.target.id == "_STATE_UPDATE_SCHEMA"):
+                value = node.value
+            if value is not None:
+                update_schema = ast.literal_eval(value)
+                break
+        if type(update_schema) is not dict:
+            raise RuntimeError("Stage 1 source lacks a literal state-update schema")
+        function = schema[0]["function"]
+        description = function["description"]
+        schema = [{
+            "type": "function",
+            "function": {
+                "name": "python",
+                "description": description,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": (
+                                "Python code to run. The snippet is ephemeral and is not saved across tool calls."
+                            ),
+                        },
+                        "state_update": update_schema,
+                    },
+                    "required": ["code"],
+                    "additionalProperties": False,
+                },
+            },
+        }]
+    elif arm not in {"shipped", "base"}:
+        raise ValueError(f"unknown arm {arm!r} (choose from {ARMS})")
     return hashlib.sha256(json.dumps(
         schema, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
     ).encode("utf-8")).hexdigest()
@@ -960,6 +1035,9 @@ def arm_contract(arm: str) -> dict:
     if arm == "base":
         return {"arm_env": dict(ARM_ENV["base"]), "hypothesis": HYPOTHESIS,
                 "reading": None, "patch_sha256": None}  # None -> real hash later
+    if arm == "stage1":
+        return {"arm_env": dict(ARM_ENV["base"]), "hypothesis": HYPOTHESIS,
+                "reading": None, "patch_sha256": None}
     raise ValueError(f"unknown arm {arm!r} (choose from {ARMS})")
 
 
@@ -1003,13 +1081,14 @@ def _install_env(
         "ARC_ENVIRONMENTS_DIR": str(environment_files),
         "RECORDINGS_DIR": str(workdir / "server_recording"),
     })
-    if arm == "base":
+    if arm in {"base", "stage1"}:
         from patch_closure_config import ARM_ENV  # AB on path via arm_contract
         os.environ.update(ARM_ENV["base"])
 
 
-def _install_paths(snapshot_root: Path) -> None:
-    live = tuple(path.resolve(strict=False) for path in verified_source_roots().values())
+def _install_paths(snapshot_root: Path, *, arm: str | None = None) -> None:
+    roots = verified_source_roots() if arm is None else verified_source_roots(arm=arm)
+    live = tuple(path.resolve(strict=False) for path in roots.values())
     evict_live_source_modules(live)
     retained = []
     for entry in sys.path:
@@ -1021,6 +1100,11 @@ def _install_paths(snapshot_root: Path) -> None:
         path = snapshot_root / label
         assert path.is_dir(), f"missing verified snapshot path {path}"
         sys.path.insert(0, str(path))
+    if arm == "stage1":
+        assert (snapshot_root / "submission/_qwen38_stage1").is_dir(), (
+            "missing verified Stage 1 snapshot path"
+        )
+        sys.path.insert(0, str(snapshot_root))
     importlib.invalidate_caches()
     verify_loaded_snapshot_modules(snapshot_root)
 
@@ -1072,6 +1156,34 @@ def _preflight(base_url: str, token: str, deadline_s: float) -> None:
 
 
 # --- arm setup (dry_run_shipped machinery, remote brain) --------------------
+
+
+def install_stage1_adapter(
+    *, workdir: Path, snapshot_root: Path, execution_inputs: dict[str, bytes],
+    tool_agent_module: object, solver_module: object, sandbox_module: object,
+) -> dict[str, object]:
+    """Install the verified Stage 1 bytes and return a secret-free order proof."""
+    stage1_path = snapshot_root / "submission/_qwen38_stage1/stage1_patch.py"
+    stage1 = module_from_verified_bytes(
+        "submission._qwen38_stage1.stage1_patch", stage1_path,
+        execution_inputs["stage1_patch"],
+    )
+    source_sha256 = hashlib.sha256(execution_inputs["stage1_patch"]).hexdigest()
+    installed = stage1.install(
+        enabled=True,
+        tool_agent_module=tool_agent_module,
+        solver_module=solver_module,
+        sandbox_module=sandbox_module,
+        artifact_root=workdir / "stage1",
+        source_sha256=source_sha256,
+    )
+    assert installed, "Stage 1 adapter did not install"
+    marker = getattr(tool_agent_module, "_QWEN38_STAGE1_INSTALLATION", None)
+    assert type(marker) is dict and marker.get("source_sha256") == source_sha256
+    assert getattr(tool_agent_module.ToolAgent, "_qwen38_stage1_agent", False)
+    proof = dict(marker)
+    proof.pop("tool_schema", None)
+    return proof
 
 
 def _setup_arm(arm: str, workdir: Path, execution_inputs: dict[str, bytes], snapshot_root: Path) -> dict:
@@ -1131,6 +1243,20 @@ def _setup_arm(arm: str, workdir: Path, execution_inputs: dict[str, bytes], snap
     verify_loaded_snapshot_modules(snapshot_root)
     assert behav_probe.install(), "behavioural probe failed to install"
 
+    stage1_proof = None
+    if arm == "stage1":
+        from inference.agent import tool_agent as stage1_tool_agent
+        from inference.framework import solver as stage1_solver
+        stage1_proof = install_stage1_adapter(
+            workdir=workdir,
+            snapshot_root=snapshot_root,
+            execution_inputs=execution_inputs,
+            tool_agent_module=stage1_tool_agent,
+            solver_module=stage1_solver,
+            sandbox_module=ptx,
+        )
+        print("[wave] Stage 1 adapter: installed after duck/probe layers", flush=True)
+
     drv = module_from_verified_bytes(
         "pc_driver", bound_ab / "pc_driver.py", execution_inputs["driver"])
     verify_loaded_snapshot_modules(snapshot_root)
@@ -1170,7 +1296,8 @@ def _setup_arm(arm: str, workdir: Path, execution_inputs: dict[str, bytes], snap
         exec(compile(SHIPPED_PRELUDE, "<shipped-prelude>", "exec"), drv.__dict__)  # noqa: S102
 
     return {"drv": drv, "behav_probe": behav_probe, "bm": bm, "target": target,
-            "source_hash": source_hash, "patch_hash": patch_hash}
+            "source_hash": source_hash, "patch_hash": patch_hash,
+            "stage1_proof": stage1_proof}
 
 
 def _post_asserts(arm: str, result: dict, geometry: dict) -> None:
@@ -1253,9 +1380,9 @@ def main(argv: list[str] | None = None) -> int:
         validate_cli_endpoint(base_url, provenance["endpoint_fingerprint"])
     except ValueError as exc:
         parser.error(str(exc))
-    identity_paths = identity_code_paths(Path(__file__).resolve())
+    identity_paths = identity_code_paths(Path(__file__).resolve(), arm=args.arm)
     execution_inputs = verified_execution_inputs(identity_paths)
-    source_graph = capture_verified_source_graph(verified_source_roots())
+    source_graph = capture_verified_source_graph(verified_source_roots(arm=args.arm))
     bound_code_hashes = {
         name: hashlib.sha256(content).hexdigest()
         for name, content in execution_inputs.items()
@@ -1267,7 +1394,7 @@ def main(argv: list[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     snapshot_root = out_dir / ".verified_source_snapshot"
     materialize_verified_source_graph(snapshot_root, source_graph)
-    _install_paths(snapshot_root)
+    _install_paths(snapshot_root, arm=args.arm)
 
     bound_ab = snapshot_root / "ab"
     module_from_verified_bytes(
@@ -1341,12 +1468,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     state = _setup_arm(args.arm, out_dir, execution_inputs, snapshot_root)
     deadline_budget.mark_setup_complete()
-    verify_imported_snapshot_origins(snapshot_root, (
+    imported_modules = (
         "patch_closure_config", "shipped_screen_config", "build_patch_closure",
         "dry_run", "behav_probe", "pc_driver", "inference.agent.tool_agent",
         "inference.agent.python_tool_sandbox", "inference.framework.solver",
         "taaf.benchmark", "taaf.competition_arcade", "taaf.game_api", "arc_agi",
-    ))
+    )
+    if args.arm == "stage1":
+        imported_modules += (
+            "submission._qwen38_stage1.stage1_patch",
+            "submission._qwen38_stage1.evidence_store",
+            "submission._qwen38_stage1.typed_state",
+        )
+    verify_imported_snapshot_origins(snapshot_root, imported_modules)
     if args.host_check:
         print("[wave] local host check: exact harness and scored artifacts OK", flush=True)
         return 0
@@ -1357,7 +1491,7 @@ def main(argv: list[str] | None = None) -> int:
     def re_attest_identity():
         current_revision = toolkit_revision()
         return {
-            **identity_code_hashes(Path(__file__).resolve()),
+            **identity_code_hashes(Path(__file__).resolve(), arm=args.arm),
             "environment_manifest_sha256": environment_manifest_sha256(environment_root),
             "toolkit_revision_sha256": hashlib.sha256(
                 current_revision.encode("utf-8")).hexdigest(),

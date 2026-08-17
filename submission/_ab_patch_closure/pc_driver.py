@@ -299,7 +299,17 @@ def _pc_effective_config(tool_agent_module, solver, upscale):
     model = str(getattr(getattr(solver, "analyzer_model", None), "model_id", ""))
     system_prompt = tool_agent_module._build_system_prompt(
         tool_output_tokens=int(tool_agent_module._LOCAL_ANALYZER_TOOL_OUTPUT_TOKENS))
-    return {
+    image_mode_probe = getattr(tool_agent_module, "current_grid_image_enabled", None)
+    image_enabled = image_mode_probe() if callable(image_mode_probe) else True
+    if type(image_enabled) is not bool:
+        raise RuntimeError("[pc] current_grid_image_enabled must return an exact boolean")
+    installation = getattr(tool_agent_module, "_QWEN38_STAGE1_INSTALLATION", None)
+    runtime_schema = None
+    if type(installation) is dict:
+        runtime_schema = installation.get("tool_schema")
+        if type(runtime_schema) is not list:
+            raise RuntimeError("[pc] Stage 1 installed schema marker is invalid")
+    config = {
         "temperature": float(tool_agent_module._LOCAL_ANALYZER_TEMPERATURE),
         "top_p": float(tool_agent_module._LOCAL_ANALYZER_TOP_P),
         "top_k": int(tool_agent_module._LOCAL_ANALYZER_TOP_K),
@@ -318,13 +328,17 @@ def _pc_effective_config(tool_agent_module, solver, upscale):
         "max_actions_per_game": getattr(solver, "max_actions_per_game"),
         "concurrency": int(getattr(solver, "concurrency")),
         "model": model,
-        "tool_schema_sha256": _pc_expected_tool_schema_sha256(tool_agent_module),
+        "tool_schema_sha256": (
+            _pc_tool_schema_sha256(runtime_schema)
+            if runtime_schema is not None
+            else _pc_expected_tool_schema_sha256(tool_agent_module)
+        ),
         "system_prompt_sha256": _pc_hashlib.sha256(
             system_prompt.encode("utf-8")).hexdigest(),
         "request_schema_version": 1,
         "message_schema_version": 1,
         "image_schema_version": 1,
-        "image_count": 1,
+        "image_count": 1 if image_enabled else 0,
         "request_payload_keys": [
             "chat_template_kwargs", "messages", "model", "seed", "stream",
             "temperature", "tool_choice", "tools", "top_k", "top_p",
@@ -332,6 +346,13 @@ def _pc_effective_config(tool_agent_module, solver, upscale):
         "stream": False,
         "tool_choice": "auto",
     }
+    if type(installation) is dict:
+        config.update({
+            "stage1_enabled": True,
+            "stage1_schema_version": installation.get("schema_version"),
+            "stage1_source_sha256": installation.get("source_sha256"),
+        })
+    return config
 
 
 def _pc_code_names(code):
@@ -817,6 +838,35 @@ def _pc_validate_request_contract(observed, expected):
             "[pc] immutable request contract drifted: " + ",".join(sorted(mismatches)))
 
 
+def _pc_validate_stage1_installation(tool_agent_module, expected):
+    """Fail before transport if the candidate installation marker has drifted."""
+    if expected.get("stage1_enabled") is not True:
+        return
+    marker = getattr(tool_agent_module, "_QWEN38_STAGE1_INSTALLATION", None)
+    if type(marker) is not dict:
+        raise RuntimeError("[pc] immutable request contract drifted: stage1_marker")
+    schema = marker.get("tool_schema")
+    checks = {
+        "schema_version": expected.get("stage1_schema_version"),
+        "source_sha256": expected.get("stage1_source_sha256"),
+        "patch_order": ["duck_patches", "behavior_probe", "stage1", "pc_driver"],
+        "transfer_explorer_allowed": False,
+        "plan_queue_direct_actions_allowed": False,
+        "plan_queue_wrapper_observed": True,
+    }
+    mismatches = [
+        name for name, value in checks.items()
+        if not _pc_exact_contract_value(marker.get(name), value)
+    ]
+    if (type(schema) is not list
+            or _pc_tool_schema_sha256(schema) != expected.get("tool_schema_sha256")):
+        mismatches.append("tool_schema_sha256")
+    if mismatches:
+        raise RuntimeError(
+            "[pc] immutable request contract drifted: "
+            + ",".join(sorted(set("stage1_" + name for name in mismatches))))
+
+
 def _pc_append_request_record(sink, request):
     with sink["lock"]:
         sequence = int(sink.get("count", 0))
@@ -862,6 +912,9 @@ def _pc_install_request_recorder(tool_agent_module, sink):
 
     def post(url, *args, **kwargs):
         strict = isinstance(state["sink"].get("expected"), dict)
+        if strict:
+            _pc_validate_stage1_installation(
+                tool_agent_module, state["sink"]["expected"])
         observed_request = _pc_request_contract_record(
             url, kwargs.get("headers") or {}, kwargs.get("json") or {},
             kwargs.get("timeout"), strict=strict,
@@ -1327,6 +1380,9 @@ async def _pc_main_impl(bm, target, working_dir, arm, arm_env, hypothesis, geome
                 "payload_keys": expected_config.get("request_payload_keys"),
                 "tool_names": ["python"],
                 "tool_schema_sha256": expected_config.get("tool_schema_sha256"),
+                "stage1_enabled": expected_config.get("stage1_enabled", False),
+                "stage1_schema_version": expected_config.get("stage1_schema_version"),
+                "stage1_source_sha256": expected_config.get("stage1_source_sha256"),
             },
         }
         request_restore = _pc_install_request_recorder(_ta, request_evidence)
