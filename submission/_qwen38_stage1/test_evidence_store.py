@@ -17,7 +17,7 @@ def _initial(*, level: int = 1, score: int = 0) -> dict[str, object]:
     return {
         "level": level,
         "score": score,
-        "valid_actions": ["UP", "DOWN", "RESET"],
+        "valid_actions": ["UP", "DOWN", "LEFT", "RIGHT", "MOUSE", "RESET"],
         "done": False,
         "game_over": False,
         "run_complete": False,
@@ -46,7 +46,7 @@ def _transition(
         "score": score,
         "reward": reward,
         "board_changed": changed,
-        "valid_actions": ["UP", "DOWN", "RESET"],
+        "valid_actions": ["UP", "DOWN", "LEFT", "RIGHT", "MOUSE", "RESET"],
         "done": terminal.get("done", False),
         "game_over": terminal.get("game_over", False),
         "level_completed": terminal.get("level_completed", False),
@@ -70,6 +70,28 @@ def _query(
             "params": params,
         }
     )
+
+
+def _prior_params(**overrides: object) -> dict[str, object]:
+    return {
+        "before_transition": 0,
+        "limit": 1,
+        "action": None,
+        "before_state": None,
+        "role": None,
+        **overrides,
+    }
+
+
+def _loop_params(**overrides: object) -> dict[str, object]:
+    return {
+        "before_transition": 0,
+        "limit": 1,
+        "max_period": 4,
+        "min_repeats": 2,
+        "scan_limit": 128,
+        **overrides,
+    }
 
 
 def _size(value: object, seen: set[int] | None = None) -> int:
@@ -248,13 +270,13 @@ def test_prior_actions_changes_and_ineffective_loops_are_exact_and_bounded(tmp_p
     store.append_transition(_transition("DOWN", score=1, reward=1.0), [[2]])
     store.append_transition(_transition("RESET", level=2, score=0), [[3]])
 
-    prior = _query(store, "prior_actions", {"before_transition": 4, "limit": 3})
+    prior = _query(store, "prior_actions", _prior_params(before_transition=4, limit=3))
     changes = _query(store, "changes", {"start_transition": 0, "end_transition": 3, "limit": 32})
-    loops = _query(store, "ineffective_loops", {"before_transition": 4, "limit": 32})
+    loops = _query(store, "ineffective_loops", _loop_params(before_transition=4, limit=32))
 
     assert [item["transition_index"] for item in prior["data"]] == [1, 2, 3]
     assert [(item["transition_index"], item["score_changed"], item["level_changed"]) for item in changes["data"]] == [(2, True, False), (3, True, True)]
-    assert loops["data"] == [{"action": {"action": "UP", "data": {}}, "content_hash": loops["data"][0]["content_hash"], "start_transition": 0, "end_transition": 1, "count": 2}]
+    assert loops["data"] == [{"period": 1, "repeats": 2, "start_transition": 0, "end_transition": 1}]
 
 
 def test_contradictions_require_same_exact_state_and_action_with_different_outcome(tmp_path) -> None:
@@ -274,7 +296,7 @@ def test_semantic_role_queries_return_unavailable_without_typed_bindings(tmp_pat
     store = EvidenceStore(tmp_path / "evidence", "session-a")
     store.record_initial_frame([[1]], _initial())
 
-    result = _query(store, query_name, {})
+    result = _query(store, query_name, {"role": "avatar"} if query_name == "same_role" else {})
 
     assert result["ok"] is True
     assert result["data"] == {"status": "unavailable", "reason": "no authoritative typed role binding"}
@@ -297,7 +319,7 @@ def test_semantic_role_queries_return_unavailable_without_typed_bindings(tmp_pat
 def test_malformed_queries_fail_closed_without_raising_or_mutating(tmp_path, mutation) -> None:
     store = EvidenceStore(tmp_path / "evidence", "session-a")
     store.record_initial_frame([[1]], _initial())
-    request = {"schema_version": 1, "snapshot_revision": 0, "query": "prior_actions", "params": {"before_transition": 0, "limit": 1}}
+    request = {"schema_version": 1, "snapshot_revision": 0, "query": "prior_actions", "params": _prior_params()}
     mutation(request)
     before = store.stats()
 
@@ -412,16 +434,176 @@ def test_query_schemas_are_exact_for_every_supported_query(tmp_path) -> None:
         "frame": {"frame_indices": [0]},
         "transition": {"transition_indices": [0]},
         "repeated_states": {"frame_index": 0, "limit": 1},
-        "prior_actions": {"before_transition": 1, "limit": 1},
+        "prior_actions": _prior_params(before_transition=1),
         "changes": {"start_transition": 0, "end_transition": 0, "limit": 1},
-        "ineffective_loops": {"before_transition": 1, "limit": 1},
+        "ineffective_loops": _loop_params(before_transition=1),
         "contradictions": {"before_transition": 1, "limit": 1},
         "avatar": {},
         "inventory": {},
-        "same_role": {},
+        "same_role": {"role": "avatar"},
     }
     for name, params in valid.items():
         assert _query(store, name, params)["ok"] is True
         malformed = copy.deepcopy(params)
         malformed["extra"] = 1
         assert _query(store, name, malformed)["ok"] is False
+
+
+def test_cross_writer_query_never_labels_new_rows_with_an_old_snapshot(tmp_path) -> None:
+    root = tmp_path / "evidence"
+    writer = EvidenceStore(root, "session-a")
+    writer.record_initial_frame([[1]], _initial())
+    reader = EvidenceStore(root, "session-a")
+    assert writer.append_transition(_transition(), [[2]]).accepted
+
+    stale = _query(reader, "frame", {"frame_indices": [0]}, revision=0)
+
+    assert stale["ok"] is False
+    assert "stale" in stale["error"]
+
+
+def test_second_writer_refreshes_state_and_cannot_overwrite_an_index(tmp_path) -> None:
+    root = tmp_path / "evidence"
+    first = EvidenceStore(root, "session-a")
+    first.record_initial_frame([[1]], _initial())
+    second = EvidenceStore(root, "session-a")
+    assert first.append_transition(_transition("UP"), [[2]]).accepted
+
+    appended = second.append_transition(_transition("DOWN"), [[3]])
+
+    assert appended.accepted is True
+    assert second.revision == 2
+
+
+def test_reopen_detects_deep_transition_and_session_tampering(tmp_path) -> None:
+    root = tmp_path / "evidence"
+    store = EvidenceStore(root, "session-a")
+    store.record_initial_frame([[1]], _initial())
+    store.append_transition(_transition(), [[2]])
+    store.close()
+    connection = module.sqlite3.connect(root / "evidence.sqlite3")
+    connection.execute("DROP TRIGGER transitions_no_update")
+    connection.execute("UPDATE transitions SET valid_actions_json='[\"LEFT\",\"LEFT\"]' WHERE transition_index=0")
+    connection.commit()
+    connection.close()
+
+    with pytest.raises(ValueError, match="integrity|valid_actions"):
+        EvidenceStore(root, "session-a")
+
+
+def test_store_meta_is_immutable_and_session_tampering_breaks_integrity(tmp_path) -> None:
+    root = tmp_path / "evidence"
+    store = EvidenceStore(root, "session-a")
+    store.record_initial_frame([[1]], _initial())
+    with pytest.raises(module.sqlite3.DatabaseError, match="append-only"):
+        store._connection.execute("UPDATE store_meta SET value='session-b' WHERE key='session_id'")
+    with pytest.raises(AttributeError, match="immutable"):
+        store._session_id = "session-b"
+    with pytest.raises(AttributeError, match="immutable"):
+        del store._session_id
+    store.close()
+
+
+def test_batch_must_be_contiguous_and_terminal_or_illegal_actions_cannot_continue(tmp_path) -> None:
+    store = EvidenceStore(tmp_path / "evidence", "session-a")
+    store.record_initial_frame([[1]], _initial())
+    assert store.append_transition(_transition("UP", batch_index=1, batch_size=2), [[2]]).accepted
+    assert not store.append_transition(_transition("DOWN", batch_index=1, batch_size=1), [[3]]).accepted
+    second = _transition("DOWN", batch_index=2, batch_size=2)
+    second["valid_actions"] = ["UP", "DOWN", "RESET"]
+    assert store.append_transition(second, [[3]]).accepted
+    illegal = store.append_transition(_transition("LEFT"), [[4]])
+    assert illegal.accepted is False and "allowed" in illegal.errors[0]
+
+    terminal = EvidenceStore(tmp_path / "terminal", "session-b")
+    terminal.record_initial_frame([[1]], _initial())
+    event = _transition("UP", done=True, run_complete=True)
+    event["valid_actions"] = []
+    assert terminal.append_transition(event, [[2]]).accepted
+    assert not terminal.append_transition(_transition("UP"), [[3]]).accepted
+
+
+def test_reset_requires_previous_authoritative_valid_actions(tmp_path) -> None:
+    store = EvidenceStore(tmp_path / "evidence", "session-a")
+    initial = _initial()
+    initial["valid_actions"] = ["UP"]
+    store.record_initial_frame([[1]], initial)
+    assert not store.append_transition(_transition("RESET"), [[2]]).accepted
+
+
+def test_ineffective_loop_detects_period_two_but_not_progress(tmp_path) -> None:
+    store = EvidenceStore(tmp_path / "evidence", "session-a")
+    store.record_initial_frame([[1]], _initial())
+    for action, grid in [("UP", [[2]]), ("DOWN", [[1]]), ("UP", [[2]]), ("DOWN", [[1]])]:
+        assert store.append_transition(_transition(action), grid).accepted
+    result = _query(store, "ineffective_loops", _loop_params(before_transition=4, max_period=2))
+    assert result["data"] == [{"period": 2, "repeats": 2, "start_transition": 0, "end_transition": 3}]
+
+    progress = EvidenceStore(tmp_path / "progress", "session-b")
+    progress.record_initial_frame([[1]], _initial())
+    progress.append_transition(_transition("UP", score=1, reward=1.0), [[2]])
+    progress.append_transition(_transition("DOWN", score=1), [[1]])
+    progress.append_transition(_transition("UP", score=1), [[2]])
+    progress.append_transition(_transition("DOWN", score=1), [[1]])
+    assert _query(progress, "ineffective_loops", _loop_params(before_transition=4, max_period=2))["data"] == []
+
+
+def test_contradictions_include_valid_actions_in_authoritative_outcome(tmp_path) -> None:
+    store = EvidenceStore(tmp_path / "evidence", "session-a")
+    store.record_initial_frame([[1]], _initial())
+    store.append_transition(_transition("UP"), [[2]])
+    store.append_transition(_transition("DOWN"), [[1]])
+    event = _transition("UP")
+    event["valid_actions"] = ["LEFT", "RESET"]
+    store.append_transition(event, [[2]])
+    result = _query(store, "contradictions", {"before_transition": 3, "limit": 32})
+    assert result["data"] == [{"left_transition": 0, "right_transition": 2}]
+
+
+def test_typed_role_bindings_enable_role_queries_and_filtered_prior_actions(tmp_path) -> None:
+    store = EvidenceStore(tmp_path / "evidence", "session-a")
+    store.record_initial_frame([[1]], _initial())
+    store.append_transition(_transition("UP"), [[2]])
+    bound = store.bind_roles({
+        "schema_version": 1,
+        "snapshot_revision": 1,
+        "bindings": [{"role": "avatar", "value": {"color": 2}, "evidence_indices": [0]}],
+    })
+    assert bound.accepted
+    avatar = _query(store, "avatar", {})
+    same = _query(store, "same_role", {"role": "avatar"})
+    prior = _query(store, "prior_actions", _prior_params(before_transition=1, role="avatar"))
+    assert avatar["data"]["status"] == "available"
+    assert same["data"]["bindings"][0]["evidence_indices"] == [0]
+    assert [item["transition_index"] for item in prior["data"]] == [0]
+
+
+def test_conflicting_typed_role_bindings_are_explicitly_ambiguous(tmp_path) -> None:
+    store = EvidenceStore(tmp_path / "evidence", "session-a")
+    store.record_initial_frame([[1]], _initial())
+    store.append_transition(_transition("UP"), [[2]])
+    assert store.bind_roles({"schema_version": 1, "snapshot_revision": 1, "bindings": [
+        {"role": "inventory", "value": {"items": [1]}, "evidence_indices": [0]},
+        {"role": "inventory", "value": {"items": [2]}, "evidence_indices": [0]},
+    ]}).accepted
+    assert _query(store, "inventory", {})["data"]["status"] == "ambiguous"
+
+
+def test_mouse_coordinates_are_limited_to_real_grid_bounds(tmp_path) -> None:
+    store = EvidenceStore(tmp_path / "evidence", "session-a")
+    initial = _initial(); initial["valid_actions"] = ["MOUSE"]
+    store.record_initial_frame([[1]], initial)
+    event = _transition("MOUSE"); event["data"] = {"row": 64, "col": 0}
+    assert not store.append_transition(event, [[2]]).accepted
+
+
+def test_seal_checkpoints_to_one_digest_and_forbids_further_access(tmp_path) -> None:
+    root = tmp_path / "evidence"
+    store = EvidenceStore(root, "session-a")
+    store.record_initial_frame([[1]], _initial())
+    artifact = store.seal()
+    assert set(artifact) == {"schema_version", "path", "size", "sha256", "wal"}
+    assert artifact["wal"] == {"present": False}
+    assert len(artifact["sha256"]) == 64
+    assert not store.append_transition(_transition(), [[2]]).accepted
+    assert store.query({"schema_version": 1, "snapshot_revision": 0, "query": "avatar", "params": {}})["ok"] is False
