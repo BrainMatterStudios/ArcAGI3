@@ -552,6 +552,90 @@ def test_update_and_action_attempt_authorities_require_valid_tool_responses(
     assert not _evaluate(attempts, [turn]).valid
 
 
+@pytest.mark.parametrize(
+    "later_status",
+    ["valid_tool_call", "malformed_args", "missing_tool_call", "request_error"],
+)
+def test_action_attempt_must_be_final_even_if_later_attempt_is_not_valid(
+    later_status: str,
+) -> None:
+    turn = _turn(0, action_attempt=0)
+    attempts = [
+        _attempt(0, 0),
+        _attempt(0, 1, status=later_status, attempt_kind="tool_continuation"),
+    ]
+    assert not _evaluate(attempts, [turn]).valid
+
+
+def test_action_attempt_rejects_later_query_and_continuation_attempts() -> None:
+    turn = _turn(
+        0,
+        accepted_attempt=0,
+        action_attempt=1,
+        update=_update(0, []),
+        receipt_ids=["receipt-1"],
+    )
+    receipt = _receipt(
+        _item(),
+        _update(0, [], used=["rule-1"]),
+        turn_id=0,
+        attempt_index=2,
+        issued_sequence=23,
+    )
+    attempts = [
+        _attempt(0, 0),
+        _attempt(0, 1, attempt_kind="tool_continuation"),
+        _attempt(0, 2, attempt_kind="tool_continuation"),
+        _attempt(0, 3, attempt_kind="tool_continuation"),
+    ]
+    assert not _evaluate(attempts, [turn], [receipt]).valid
+
+
+@pytest.mark.parametrize(
+    "failure_status",
+    [
+        "malformed_args",
+        "missing_tool_call",
+        "request_error",
+        "invalid_python",
+        "unknown_tool",
+        "schema_rejected",
+    ],
+)
+def test_actionless_update_is_rolled_back_after_any_later_failed_attempt(
+    failure_status: str,
+) -> None:
+    attempts = [
+        _attempt(0, 0),
+        _attempt(0, 1, status=failure_status, attempt_kind="tool_continuation"),
+    ]
+    retained = _turn(
+        0,
+        accepted_attempt=0,
+        action_attempt=None,
+        update=_update(0, []),
+        actions=[],
+    )
+    assert not _evaluate(attempts, [retained]).valid
+
+    rolled_back = _turn(0, accepted_attempt=None, actions=[])
+    next_update = _turn(
+        1,
+        accepted_attempt=0,
+        action_attempt=None,
+        update=_update(0, []),
+        actions=[],
+    )
+    report = _evaluate(
+        attempts + [_attempt(1)],
+        [rolled_back, next_update],
+    )
+    assert report.valid
+    assert report.counters["raw_responses"] == (
+        2 if failure_status == "request_error" else 3
+    )
+
+
 def test_attempt_outcomes_are_separate_and_missing_is_a_successful_raw_completion() -> None:
     statuses = [
         ("valid_tool_call", "native"),
@@ -612,7 +696,7 @@ def test_receipt_backed_prior_reuse_and_creator_credit() -> None:
     turns = [
         _turn(0),
         _turn(1, update=create),
-        _turn(2, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"]),
+        _turn(2, accepted_attempt=0, action_attempt=1, update=reuse, receipt_ids=["receipt-1"]),
     ]
     report = _evaluate(attempts, turns, [receipt])
     assert report.valid
@@ -640,7 +724,7 @@ def test_forged_stale_late_foreign_or_action_mismatched_receipt_gets_no_credit(c
     item = _item()
     reuse = _update(1, [], used=["rule-1"])
     receipt = _receipt(item, reuse, turn_id=2, issued_sequence=203)
-    turn = _turn(2, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])
+    turn = _turn(2, accepted_attempt=0, action_attempt=1, update=reuse, receipt_ids=["receipt-1"])
     change(receipt, reuse, turn)
     report = _evaluate(
         [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1)],
@@ -672,7 +756,7 @@ def test_registry_receipts_are_one_use_and_turn_can_only_name_issued_receipts() 
     turns = [
         _turn(0),
         _turn(1, update=_update(0, [_add(item)])),
-        _turn(2, accepted_attempt=1, update=reuse1, receipt_ids=["receipt-1"]),
+        _turn(2, accepted_attempt=0, action_attempt=1, update=reuse1, receipt_ids=["receipt-1"]),
         _turn(3, update=reuse2, receipt_ids=["receipt-1"]),
     ]
     assert not _evaluate(attempts, turns, [receipt]).valid
@@ -771,7 +855,7 @@ def test_typed_state_and_evidence_snapshot_revisions_are_independent_domains() -
     )
     report = _evaluate(
         [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1)],
-        [_turn(0), _turn(1, update=_update(0, [_add(item)])), _turn(2, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
+        [_turn(0), _turn(1, update=_update(0, [_add(item)])), _turn(2, accepted_attempt=0, action_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
         [receipt],
     )
     assert report.valid
@@ -792,7 +876,7 @@ def test_update_applies_before_reuse_so_same_update_retract_has_no_credit() -> N
     receipt = _receipt(item, reuse, turn_id=2, issued_sequence=203)
     report = _evaluate(
         [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1)],
-        [_turn(0), _turn(1, update=_update(0, [_add(item)])), _turn(2, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
+        [_turn(0), _turn(1, update=_update(0, [_add(item)])), _turn(2, accepted_attempt=0, action_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
         [receipt],
     )
     assert report.valid
@@ -811,7 +895,7 @@ def test_same_identity_amend_and_explicit_typed_supersession_preserve_ancestry()
         _turn(1, update=_update(0, [_add(original)])),
         _turn(2, update=_update(1, [_amend(amended)])),
         _turn(3, update=_update(2, [_add(replacement, supersedes=["rule-1"])])),
-        _turn(4, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"], actions=[_action("UP")]),
+        _turn(4, accepted_attempt=0, action_attempt=1, update=reuse, receipt_ids=["receipt-1"], actions=[_action("UP")]),
     ]
     report = _evaluate(attempts, turns, [receipt])
     assert report.valid
@@ -860,7 +944,7 @@ def test_identity_changing_amend_with_explicit_marker_preserves_ancestry_until_r
             _turn(0),
             _turn(1, update=_update(0, [_add(original)])),
             _turn(2, update=_update(1, [_amend(changed, supersedes_current=True)])),
-            _turn(3, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"]),
+            _turn(3, accepted_attempt=0, action_attempt=1, update=reuse, receipt_ids=["receipt-1"]),
         ],
         [receipt],
     )
@@ -898,7 +982,7 @@ def test_receipt_query_attempt_must_itself_be_a_successful_tool_call() -> None:
     receipt = _receipt(item, reuse, turn_id=2, issued_sequence=203)
     report = _evaluate(
         [_attempt(0), _attempt(1), _attempt(2, 0, status="missing_tool_call"), _attempt(2, 1)],
-        [_turn(0), _turn(1, update=_update(0, [_add(item)])), _turn(2, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
+        [_turn(0), _turn(1, update=_update(0, [_add(item)])), _turn(2, accepted_attempt=1, action_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
         [receipt],
     )
     assert report.valid
@@ -914,7 +998,7 @@ def test_generic_metadata_relation_cannot_claim_causal_relevance() -> None:
     receipt = _receipt(item, reuse, turn_id=2, issued_sequence=203)
     report = _evaluate(
         [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1)],
-        [_turn(0), _turn(1, update=_update(0, [_add(item)])), _turn(2, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
+        [_turn(0), _turn(1, update=_update(0, [_add(item)])), _turn(2, accepted_attempt=0, action_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
         [receipt],
     )
     assert report.valid
@@ -935,7 +1019,7 @@ def test_causal_receipt_requires_grounded_action_condition_and_concrete_transiti
         receipt["result_digest"] = _digest(receipt["result_payload"])
     report = _evaluate(
         [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1)],
-        [_turn(0), _turn(1, update=_update(0, [_add(item)])), _turn(2, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
+        [_turn(0), _turn(1, update=_update(0, [_add(item)])), _turn(2, accepted_attempt=0, action_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
         [receipt],
     )
     assert report.valid

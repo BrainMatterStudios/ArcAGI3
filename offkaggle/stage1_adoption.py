@@ -1233,7 +1233,8 @@ def _validate_turn_attempt_binding(turns: tuple[_Turn, ...], attempts: Mapping[t
                 raise _InvalidEvidence("action-bearing attempt is out of range")
             action_attempt = group[turn.action_attempt_index]
             if (
-                action_attempt.status != "valid_tool_call"
+                turn.action_attempt_index != final_attempt.attempt_index
+                or action_attempt.status != "valid_tool_call"
                 or action_attempt.response_sequence is None
                 or turn.first_action_sequence is None
                 or action_attempt.response_sequence >= turn.first_action_sequence
@@ -1257,6 +1258,13 @@ def _validate_turn_attempt_binding(turns: tuple[_Turn, ...], attempts: Mapping[t
             ):
                 raise _InvalidEvidence(
                     "accepted update was issued after the action-bearing frontier"
+                )
+            if action_attempt is None and any(
+                attempt.status != "valid_tool_call"
+                for attempt in group[turn.accepted_attempt_index + 1 :]
+            ):
+                raise _InvalidEvidence(
+                    "actionless provisional update was not cleanly finalized"
                 )
         if turn.update is not None and turn.update.observed != turn.observed:
             raise _InvalidEvidence("turn and accepted update observed transitions disagree")
@@ -1384,10 +1392,16 @@ def _receipt_is_causal(
         return False
     if receipt.session_id != turn.session_id or receipt.game_id != turn.game_id or receipt.turn_id != turn.turn_id:
         return False
-    if receipt.attempt_index >= len(attempts) - 1:
+    if (
+        turn.accepted_attempt_index is None
+        or turn.action_attempt_index is None
+        or receipt.attempt_index != turn.accepted_attempt_index
+        or turn.action_attempt_index != receipt.attempt_index + 1
+        or turn.action_attempt_index >= len(attempts)
+    ):
         return False
     query_attempt = attempts[receipt.attempt_index]
-    next_attempt = attempts[receipt.attempt_index + 1]
+    next_attempt = attempts[turn.action_attempt_index]
     if query_attempt.status != "valid_tool_call" or query_attempt.response_sequence is None:
         return False
     if next_attempt.attempt_kind != "tool_continuation":
@@ -1638,6 +1652,19 @@ def evaluate_adoption(
                     raise _InvalidEvidence("receipt is unissued or reused")
                 used_receipts.add(receipt_id)
                 turn_receipts.append(receipt_by_id[receipt_id])
+
+            if turn.action_attempt_index is not None:
+                action_authority = candidate_groups[turn.key][
+                    turn.action_attempt_index
+                ]
+                if any(
+                    receipt.attempt_index >= turn.action_attempt_index
+                    or receipt.issued_sequence >= action_authority.request_sequence
+                    for receipt in turn_receipts
+                ):
+                    raise _InvalidEvidence(
+                        "a query receipt exists at or after the action frontier"
+                    )
 
             if turn.eligible:
                 eligible_by_game.setdefault(turn.game_id, []).append(turn.display_id)
