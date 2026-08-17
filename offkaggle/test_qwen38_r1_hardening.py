@@ -16,6 +16,8 @@ from offkaggle import qwen38_replay_trace as replay
 
 
 REPO = Path(__file__).resolve().parents[1]
+APP_ID = "ap-HASX1234567890abcdef12"
+DECOY_APP_ID = "ap-DECOY1234567890abcdef1"
 
 
 def test_orchestrator_installs_cleanup_before_modal_and_uses_no_secret_args() -> None:
@@ -31,7 +33,6 @@ def test_orchestrator_installs_cleanup_before_modal_and_uses_no_secret_args() ->
                       if isinstance(node.func, ast.Attribute)
                       and node.func.attr == "Popen")
     assert cleanup_line < popen_line
-    assert '["modal", "app", "stop", "-y", self.app_name]' in source
     assert "pass_fds=(challenge_fd, bearer_fd)" in source
     modal_serve = source[source.index('["modal", "serve"'):source.index(
         "stdout=subprocess.PIPE")]
@@ -39,7 +40,7 @@ def test_orchestrator_installs_cleanup_before_modal_and_uses_no_secret_args() ->
         assert secret_name not in modal_serve
 
 
-def test_orchestrator_cleanup_terminates_waits_stops_app_and_clears_secrets(
+def test_cleanup_attempts_app_name_fallback_when_exact_app_id_is_unknown(
     monkeypatch,
 ) -> None:
     events: list[object] = []
@@ -69,6 +70,32 @@ def test_orchestrator_cleanup_terminates_waits_stops_app_and_clears_secrets(
         ["modal", "app", "stop", "-y", "one-use-app"],
     ]
     assert run.secrets == ["", ""]
+
+
+def test_cleanup_upgrades_name_fallback_to_exact_id_between_retries(
+    monkeypatch,
+) -> None:
+    commands: list[list[str]] = []
+    run = orchestrate._Run("best-effort-display-name")
+
+    def stop_app(command, **_kwargs):
+        commands.append(command)
+        if len(commands) == 1:
+            run.record_app_id(APP_ID)
+            return type("Result", (), {
+                "returncode": 1, "stderr": "name not found",
+            })()
+        return type("Result", (), {"returncode": 0, "stderr": ""})()
+
+    monkeypatch.setattr(orchestrate.subprocess, "run", stop_app)
+
+    run.cleanup()
+
+    assert commands == [
+        ["modal", "app", "stop", "-y", "best-effort-display-name"],
+        ["modal", "app", "stop", "-y", APP_ID],
+    ]
+    assert run._cleaned is True
 
 
 def test_cleanup_still_stops_app_and_clears_secrets_when_reaping_fails(
@@ -168,7 +195,10 @@ def test_deferred_signal_finishes_cleanup_before_exit(monkeypatch) -> None:
 def test_endpoint_reader_consumes_text_wrapper_buffered_lines(capsys) -> None:
     class Process:
         stdout = io.StringIO(
-            "first line\nhttps://owner--arc3-r1-serve-dev.modal.run\n")
+            "first line\n"
+            f"Initialized. View run at https://modal.com/apps/{APP_ID}\n"
+            "Created web function serve_replay => "
+            "https://owner--arc3-r1-serve-dev.modal.run\n")
 
         def poll(self):
             return None
@@ -177,7 +207,67 @@ def test_endpoint_reader_consumes_text_wrapper_buffered_lines(capsys) -> None:
     endpoint = orchestrate._read_modal_endpoint(Process(), run, timeout_s=1)
 
     assert endpoint == "https://owner--arc3-r1-serve-dev.modal.run/v1"
+    assert getattr(run, "app_id", None) == APP_ID
     assert "first line" in capsys.readouterr().err
+
+
+def test_endpoint_reader_binds_id_and_endpoint_to_modal_launch_records() -> None:
+    real_app_id = "ap-REALX1234567890abcdef1"
+
+    class Process:
+        stdout = io.StringIO(
+            "remote text https://decoy--model.modal.run\n"
+            f"Initialized. {DECOY_APP_ID} View run at "
+            f"https://modal.com/apps/{real_app_id}\n"
+            "Created web function other => https://other--fn.modal.run\n"
+            "Created web function serve_replay => "
+            "https://owner--real-capture.modal.run\n")
+
+        def poll(self):
+            return None
+
+    run = orchestrate._Run("display-name")
+
+    endpoint = orchestrate._read_modal_endpoint(Process(), run, timeout_s=1)
+
+    assert run.app_id == real_app_id
+    assert endpoint == "https://owner--real-capture.modal.run/v1"
+
+
+def test_run_rejects_non_modal_app_id_shape() -> None:
+    run = orchestrate._Run("display-name")
+
+    with pytest.raises(ValueError, match="invalid Modal app ID"):
+        run.record_app_id("ap-short")
+
+
+def test_cleanup_stops_exact_app_id_parsed_from_modal_view_run(
+    monkeypatch,
+) -> None:
+    commands: list[list[str]] = []
+
+    class Process:
+        stdout = io.StringIO(
+            f"Initialized. View run at https://modal.com/apps/{APP_ID}\n"
+            "Created web function serve_replay => "
+            "https://owner--arc3-r1-serve-dev.modal.run\n")
+
+        def poll(self):
+            return 0
+
+    def stop_app(command, **_kwargs):
+        commands.append(command)
+        return type("Result", (), {"returncode": 0, "stderr": ""})()
+
+    monkeypatch.setattr(orchestrate.subprocess, "run", stop_app)
+    run = orchestrate._Run("display-name-is-not-an-app-id")
+    endpoint = orchestrate._read_modal_endpoint(Process(), run, timeout_s=1)
+    run.cleanup()
+
+    assert endpoint == "https://owner--arc3-r1-serve-dev.modal.run/v1"
+    assert commands == [[
+        "modal", "app", "stop", "-y", APP_ID,
+    ]]
 
 
 def test_endpoint_reader_redacted_drains_same_burst_after_url(monkeypatch) -> None:
@@ -185,6 +275,8 @@ def test_endpoint_reader_redacted_drains_same_burst_after_url(monkeypatch) -> No
 
     class Process:
         stdout = io.StringIO(
+            f"Initialized. View run at https://modal.com/apps/{APP_ID}\n"
+            "Created web function serve_replay => "
             "https://owner--arc3-r1-serve-dev.modal.run\n"
             f"same burst {secret}\n")
 
@@ -222,8 +314,16 @@ def test_late_reader_output_after_cleanup_cannot_leak_cleared_secret(
         def __next__(self):
             self.index += 1
             if self.index == 1:
-                return "https://owner--arc3-r1-serve-dev.modal.run\n"
+                return (
+                    "Initialized. View run at "
+                    f"https://modal.com/apps/{APP_ID}\n"
+                )
             if self.index == 2:
+                return (
+                    "Created web function serve_replay => "
+                    "https://owner--arc3-r1-serve-dev.modal.run\n"
+                )
+            if self.index == 3:
                 release.wait(timeout=1)
                 return f"buffered {secret}\n"
             raise StopIteration
@@ -264,8 +364,16 @@ def test_endpoint_reader_drains_later_logs_without_queue_retention(
         def __next__(self):
             self.index += 1
             if self.index == 1:
-                return "https://owner--arc3-r1-serve-dev.modal.run\n"
+                return (
+                    "Initialized. View run at "
+                    f"https://modal.com/apps/{APP_ID}\n"
+                )
             if self.index == 2:
+                return (
+                    "Created web function serve_replay => "
+                    "https://owner--arc3-r1-serve-dev.modal.run\n"
+                )
+            if self.index == 3:
                 release.wait(timeout=1)
                 return "later remote log\n"
             raise StopIteration
@@ -681,7 +789,9 @@ def test_readiness_failure_cleans_up_without_preparing_replay(
     events: list[object] = []
 
     class Process:
-        stdout = io.StringIO("https://capture.modal.run\n")
+        stdout = io.StringIO(
+            f"Initialized. View run at https://modal.com/apps/{APP_ID}\n"
+            "Created web function serve_replay => https://capture.modal.run\n")
 
         def poll(self):
             return None
@@ -714,7 +824,7 @@ def test_readiness_failure_cleans_up_without_preparing_replay(
 
     assert events == [
         "terminate", ("wait", 15),
-        ["modal", "app", "stop", "-y", events[-1][-1]],
+        ["modal", "app", "stop", "-y", APP_ID],
     ]
     assert not output_dir.exists()
 

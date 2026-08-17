@@ -20,7 +20,18 @@ import urllib.request
 from offkaggle.qwen38_r1_capture import prepare_capture_bundle_v1
 
 
-_URL = re.compile(r"https://[a-zA-Z0-9-]+(?:--[a-zA-Z0-9-]+)?\.modal\.run")
+_APP_ID_TEXT = r"ap-[a-zA-Z0-9]{22}"
+_APP_ID = re.compile(_APP_ID_TEXT)
+_VIEW_RUN_APP_ID = re.compile(
+    rf"View run at[^\r\n]*?https://modal\.com/apps/"
+    rf"(?:[a-zA-Z0-9._~-]+/)*(?P<app_id>{_APP_ID_TEXT})"
+    r"(?=[/?#\s\x1b]|$)"
+)
+_SERVE_REPLAY_ENDPOINT = re.compile(
+    r"Created web function serve_replay\s*=>[^\r\n]*?"
+    r"(?P<endpoint>https://[a-zA-Z0-9-]+\.modal\.run)"
+    r"(?=[/\s\x1b]|$)"
+)
 _EXPECTED_MODEL_ID = "Qwen/Qwen3.8-27B-FP8"
 _STARTUP_BUDGET_S = 45 * 60
 _READINESS_ATTEMPT_TIMEOUT_S = 5.0
@@ -58,6 +69,7 @@ def _write_pipe(value: str) -> int:
 class _Run:
     def __init__(self, app_name: str) -> None:
         self.app_name = app_name
+        self.app_id: str | None = None
         self.process: subprocess.Popen[str] | None = None
         self._cleaned = False
         self._cleaning = False
@@ -66,6 +78,15 @@ class _Run:
         self._secret_lock = threading.Lock()
         self._redaction_closed = False
         self.secrets: list[str] = []
+
+    def record_app_id(self, app_id: str) -> None:
+        if _APP_ID.fullmatch(app_id) is None:
+            raise ValueError("invalid Modal app ID")
+        with self._lock:
+            if self.app_id is None:
+                self.app_id = app_id
+            elif self.app_id != app_id:
+                raise RuntimeError("conflicting Modal app IDs")
 
     def redact(self, text: str) -> str:
         with self._secret_lock:
@@ -109,8 +130,10 @@ class _Run:
             try:
                 for _attempt in range(3):
                     try:
+                        with self._lock:
+                            stop_target = self.app_id or self.app_name
                         stopped = subprocess.run(
-                            ["modal", "app", "stop", "-y", self.app_name],
+                            ["modal", "app", "stop", "-y", stop_target],
                             text=True, capture_output=True, check=False, timeout=30)
                     except Exception:  # noqa: BLE001 - cleanup must keep retrying
                         continue
@@ -154,14 +177,22 @@ def _read_modal_endpoint(
 
     def read_lines() -> None:
         endpoint_sent = False
+        endpoint: str | None = None
+        app_id_seen = False
         try:
             for line in process.stdout:
                 sys.stderr.write(run.redact(line))
-                if not endpoint_sent:
-                    match = _URL.search(line)
-                    if match is not None:
-                        endpoints.put(match.group(0).rstrip("/") + "/v1")
-                        endpoint_sent = True
+                app_id_match = _VIEW_RUN_APP_ID.search(line)
+                if app_id_match is not None:
+                    run.record_app_id(app_id_match.group("app_id"))
+                    app_id_seen = True
+                if endpoint is None:
+                    endpoint_match = _SERVE_REPLAY_ENDPOINT.search(line)
+                    if endpoint_match is not None:
+                        endpoint = endpoint_match.group("endpoint") + "/v1"
+                if app_id_seen and endpoint is not None and not endpoint_sent:
+                    endpoints.put(endpoint)
+                    endpoint_sent = True
         finally:
             if not endpoint_sent:
                 endpoints.put(None)

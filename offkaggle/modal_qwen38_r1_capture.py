@@ -19,25 +19,26 @@ from offkaggle.qwen38_replay_trace import (
 
 if server.modal is None:  # pragma: no cover - depends on optional Modal client
     raise RuntimeError("the Modal client is required for R1 capture")
+modal = server.modal
 
 _RECEIPT_ENV = "ARC3_REPLAY_RECEIPT_PRIVATE_KEY"
-_BEARER_ENV = "ARC3_R1_BEARER_TOKEN"
+_LOCAL_BEARER_ENV = "ARC3_R1_BEARER_TOKEN"
+_REMOTE_BEARER_ENV = "TOKEN"
+_is_local = modal.is_local()
+_context = "local modal serve process" if _is_local else "remote Modal function"
 _local_private_key = os.environ.get(_RECEIPT_ENV, "")
 if not _local_private_key:
     raise RuntimeError(
-        "ARC3_REPLAY_RECEIPT_PRIVATE_KEY must be present only in the local "
-        "modal serve process")
+        f"{_RECEIPT_ENV} must be present in the {_context}")
 public_key_v1_from_private_hex(_local_private_key)
-_local_bearer = os.environ.get(_BEARER_ENV, "")
+_bearer_env = _LOCAL_BEARER_ENV if _is_local else _REMOTE_BEARER_ENV
+_local_bearer = os.environ.get(_bearer_env, "")
 if (not _local_bearer or any(char.isspace() for char in _local_bearer)):
-    raise RuntimeError(
-        "ARC3_R1_BEARER_TOKEN must be present only in the local modal serve "
-        "process")
+    raise RuntimeError(f"{_bearer_env} must be present in the {_context}")
 
-modal = server.modal
 receipt_secret = modal.Secret.from_dict({
     _RECEIPT_ENV: _local_private_key,
-    "TOKEN": _local_bearer,
+    _REMOTE_BEARER_ENV: _local_bearer,
 })
 _local_private_key = ""
 _local_bearer = ""

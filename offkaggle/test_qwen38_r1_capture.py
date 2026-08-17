@@ -249,15 +249,31 @@ def test_ephemeral_modal_module_requires_local_receipt_key_and_imports_with_it()
     missing_bearer = subprocess.run(
         [modal_python, "-c", "import offkaggle.modal_qwen38_r1_capture"],
         cwd=REPO, text=True, capture_output=True, check=False,
-        env={**os.environ, "ARC3_REPLAY_RECEIPT_PRIVATE_KEY": RECEIPT_PRIVATE_KEY},
+        env={
+            **{
+                key: value for key, value in os.environ.items()
+                if key != "ARC3_R1_BEARER_TOKEN"
+            },
+            "ARC3_REPLAY_RECEIPT_PRIVATE_KEY": RECEIPT_PRIVATE_KEY,
+            "TOKEN": R1_BEARER,
+        },
     )
     assert missing_bearer.returncode != 0
     assert "ARC3_R1_BEARER_TOKEN" in missing_bearer.stderr
 
     present = subprocess.run(
         [modal_python, "-c", (
+            "import modal, os; "
+            "observed = []; "
+            "original = modal.Secret.from_dict; "
+            "modal.Secret.from_dict = lambda values: "
+            "(observed.append(dict(values)), original(values))[1]; "
             "import offkaggle.modal_qwen38_r1_capture as app; "
-            "assert app.serve_replay is not None"
+            "assert app.serve_replay is not None; "
+            "assert observed == [{"
+            "'ARC3_REPLAY_RECEIPT_PRIVATE_KEY': "
+            "os.environ['ARC3_REPLAY_RECEIPT_PRIVATE_KEY'], "
+            "'TOKEN': os.environ['ARC3_R1_BEARER_TOKEN']}]"
         )],
         cwd=REPO, text=True, capture_output=True, check=False,
         env={
@@ -267,3 +283,65 @@ def test_ephemeral_modal_module_requires_local_receipt_key_and_imports_with_it()
         },
     )
     assert present.returncode == 0, present.stderr
+
+
+def test_ephemeral_modal_module_remote_import_reads_injected_token() -> None:
+    modal_python = shutil.which("python3")
+    if modal_python is None:
+        pytest.skip("system Modal Python is unavailable")
+    modal_probe = subprocess.run(
+        [modal_python, "-c", "import modal"], capture_output=True, check=False)
+    if modal_probe.returncode != 0:
+        pytest.skip("system Modal Python is unavailable")
+    environment = {
+        key: value for key, value in os.environ.items()
+        if key not in {"ARC3_R1_BEARER_TOKEN", "TOKEN"}
+    }
+    environment.update({
+        "ARC3_REPLAY_RECEIPT_PRIVATE_KEY": RECEIPT_PRIVATE_KEY,
+        "TOKEN": R1_BEARER,
+    })
+
+    remote = subprocess.run(
+        [modal_python, "-c", (
+            "import modal; "
+            "modal.is_local = lambda: False; "
+            "import offkaggle.modal_qwen38_r1_capture as app; "
+            "assert app.serve_replay is not None"
+        )],
+        cwd=REPO, text=True, capture_output=True, check=False,
+        env=environment,
+    )
+
+    assert remote.returncode == 0, remote.stderr
+    assert RECEIPT_PRIVATE_KEY not in remote.stdout + remote.stderr
+    assert R1_BEARER not in remote.stdout + remote.stderr
+
+
+def test_ephemeral_modal_module_remote_import_requires_injected_token() -> None:
+    modal_python = shutil.which("python3")
+    if modal_python is None:
+        pytest.skip("system Modal Python is unavailable")
+    modal_probe = subprocess.run(
+        [modal_python, "-c", "import modal"], capture_output=True, check=False)
+    if modal_probe.returncode != 0:
+        pytest.skip("system Modal Python is unavailable")
+    environment = {
+        key: value for key, value in os.environ.items()
+        if key not in {"ARC3_R1_BEARER_TOKEN", "TOKEN"}
+    }
+    environment["ARC3_REPLAY_RECEIPT_PRIVATE_KEY"] = RECEIPT_PRIVATE_KEY
+
+    missing = subprocess.run(
+        [modal_python, "-c", (
+            "import modal; "
+            "modal.is_local = lambda: False; "
+            "import offkaggle.modal_qwen38_r1_capture"
+        )],
+        cwd=REPO, text=True, capture_output=True, check=False,
+        env=environment,
+    )
+
+    assert missing.returncode != 0
+    assert "TOKEN" in missing.stderr
+    assert RECEIPT_PRIVATE_KEY not in missing.stdout + missing.stderr
