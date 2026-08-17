@@ -141,6 +141,13 @@ STARTUP_TIMEOUT_S = 45 * 60   # cold start = 30 GB download + FP8 load
 VLLM_READY_TIMEOUT_S = 40 * 60
 PROXY_UPSTREAM_TIMEOUT_S = 3600  # per-request read timeout proxy -> vLLM
 
+# Task 7 is a one-shot remote function, never a web endpoint.  Its outer
+# platform cap includes startup; its shorter internal deadline reserves time
+# for forced child-process cleanup before Modal tears the container down.
+TRANSPORT_GATE_FUNCTION_TIMEOUT_S = 1500
+TRANSPORT_GATE_STARTUP_TIMEOUT_S = 900
+TRANSPORT_GATE_INTERNAL_DEADLINE_S = 1420
+
 # --- cost guards (deploy-time env overrides; defaults are the contract) -----
 IDLE_TIMEOUT_S = int(os.environ.get("ARC3_IDLE_TIMEOUT_S", "600"))       # 10 min
 MAX_LIFETIME_S = int(os.environ.get("ARC3_MAX_LIFETIME_S", str(6 * 3600)))  # 6 h
@@ -274,6 +281,22 @@ def _start_lifetime_watchdog() -> None:
         os._exit(0)
 
     threading.Thread(target=_reaper, daemon=True).start()
+
+
+def _terminate_transport_process(process: "subprocess.Popen | None") -> None:
+    """Always reap the one-shot gate's vLLM child before returning."""
+    if process is None or process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            # The Modal function timeout remains the final hard backstop.
+            pass
 
 
 def _auth_proxy_handler(
@@ -703,7 +726,10 @@ def _auth_proxy_handler(
     return Handler
 
 
-def _run_auth_proxy(server_identity: dict[str, object], *, persistence_hook=None) -> None:
+def _run_auth_proxy(
+    server_identity: dict[str, object], *, persistence_hook=None,
+    bind_host: str = "0.0.0.0",
+) -> None:
     """Bearer-token reverse proxy in front of vLLM, stdlib only.
 
     The harness never streams (build_chat_payload pins "stream": False), so a
@@ -719,7 +745,7 @@ def _run_auth_proxy(server_identity: dict[str, object], *, persistence_hook=None
     Handler = _auth_proxy_handler(
         token, server_identity, receipt_private_key=receipt_private_key,
         persistence_hook=persistence_hook)
-    srv = http.server.ThreadingHTTPServer(("0.0.0.0", PROXY_PORT), Handler)
+    srv = http.server.ThreadingHTTPServer((bind_host, PROXY_PORT), Handler)
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     print(f"[arc3-vllm38] auth proxy on :{PROXY_PORT} "
@@ -797,6 +823,93 @@ if modal is not None:
         _run_auth_proxy(
             server_identity, persistence_hook=hf_cache_vol.commit,
         )  # port opens only once vLLM is ready
+
+    @app.function(
+        image=image,
+        gpu=f"{GPU_KIND}:{N_GPU}",
+        volumes={CACHE_DIR: hf_cache_vol},
+        secrets=[modal.Secret.from_name(SECRET_NAME)],
+        timeout=TRANSPORT_GATE_FUNCTION_TIMEOUT_S,
+        max_containers=1,
+    )
+    def transport_gate() -> dict[str, object]:
+        """Run Task 7 wholly inside one private H100 container.
+
+        The function is deliberately not a Modal web server or deployment. It
+        starts vLLM and a loopback-only proxy, sends authenticated localhost
+        requests with the mounted bearer, returns only a redacted receipt, and
+        force-reaps vLLM before the one-shot container exits.
+        """
+        try:
+            from qwen38_replay_trace import extract_exact_vllm_token_ids
+            from qwen38_transport_gate import (
+                EXPECTED_SERVER_IDENTITY_V1,
+                run_transport_gate,
+            )
+        except ModuleNotFoundError:
+            from offkaggle.qwen38_replay_trace import extract_exact_vllm_token_ids
+            from offkaggle.qwen38_transport_gate import (
+                EXPECTED_SERVER_IDENTITY_V1,
+                run_transport_gate,
+            )
+
+        token = os.environ.get("TOKEN", "").strip()
+        if not token:
+            raise RuntimeError("transport gate TOKEN secret is unavailable")
+        deadline = time.monotonic() + TRANSPORT_GATE_INTERNAL_DEADLINE_S
+        process: subprocess.Popen | None = None
+
+        class _LoopbackClient:
+            """Authenticated transport whose bearer remains in this closure."""
+
+            def request(
+                self, method: str, path: str, payload: object, *, authenticated: bool,
+            ) -> tuple[int, object]:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("transport gate internal deadline elapsed")
+                data = None if payload is None else json.dumps(
+                    payload, sort_keys=True, separators=(",", ":"),
+                    ensure_ascii=True, allow_nan=False,
+                ).encode("ascii")
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:8080{path}", data=data, method=method,
+                )
+                request.add_header("Accept", "application/json")
+                if data is not None:
+                    request.add_header("Content-Type", "application/json")
+                if authenticated:
+                    request.add_header("Authorization", f"Bearer {token}")
+                timeout = min(120.0, max(1.0, remaining))
+                try:
+                    with urllib.request.urlopen(request, timeout=timeout) as response:
+                        status, raw = response.status, response.read()
+                except urllib.error.HTTPError as response:
+                    status, raw = response.code, response.read()
+                try:
+                    body = json.loads(raw)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    body = {}
+                return status, body
+
+        try:
+            model_path = _download_snapshot()
+            server_identity = _realized_server_identity(model_path)
+            if server_identity != EXPECTED_SERVER_IDENTITY_V1:
+                raise RuntimeError("realized identity does not match frozen constants")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("transport gate internal deadline elapsed")
+            cmd = vllm_cmd(model_path)
+            print("[arc3-vllm38] Task 7 local transport gate starting vLLM", flush=True)
+            process = subprocess.Popen(cmd)
+            remaining_startup = deadline - time.monotonic()
+            if remaining_startup <= 0:
+                raise TimeoutError("transport gate internal deadline elapsed")
+            _wait_for_vllm(min(TRANSPORT_GATE_STARTUP_TIMEOUT_S, remaining_startup), process)
+            _run_auth_proxy(server_identity, bind_host=VLLM_HOST)
+            return run_transport_gate(_LoopbackClient(), extract_exact_vllm_token_ids)
+        finally:
+            _terminate_transport_process(process)
 
     @app.local_entrypoint()
     def smoke(url: str = "", token: str = "") -> None:
