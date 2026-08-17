@@ -73,6 +73,15 @@ ROLE_EFFECT_RELATIONS: Final = frozenset(
     {"moves", "opens", "consumes", "reveals", "changes", "reaches"}
 )
 PRECONDITION_RELATIONS: Final = frozenset({"blocks", "requires"})
+GROUNDED_ITEM_KINDS: Final = frozenset(
+    {
+        "confirmed_rule",
+        "recent_effect",
+        "contradiction",
+        "failed_plan",
+        "level_geometry",
+    }
+)
 _ID_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _DIGEST_RE: Final = re.compile(r"^[0-9a-f]{64}$")
 
@@ -164,7 +173,9 @@ _ITEM_REQUIRED: Final = frozenset(
     {"item_id", "item_kind", "scope", "statement", "evidence_indices"}
 )
 _ITEM_OPTIONAL: Final = frozenset({"subject_role", "relation", "condition"})
-_CLEAR_KEYS: Final = frozenset({"event", "reason", "base_revision", "new_revision"})
+_CLEAR_KEYS: Final = frozenset(
+    {"event", "reason", "base_revision", "new_revision", "applied_sequence"}
+)
 _QUERY_RESULT_KEYS: Final = frozenset(
     {
         "derivation",
@@ -172,9 +183,12 @@ _QUERY_RESULT_KEYS: Final = frozenset(
         "item_identity",
         "evidence_indices",
         "action",
+        "applicable_condition_action",
         "role",
         "relation",
         "predicted_effect_signature",
+        "effect",
+        "effect_signature",
     }
 )
 _OUTCOME_KEYS: Final = frozenset(
@@ -194,8 +208,18 @@ _OUTCOME_KEYS: Final = frozenset(
     }
 )
 _OUTCOME_RESULT_KEYS: Final = frozenset(
-    {"action", "transition_index", "reset", "level_completed"}
+    {"action", "transition_index", "reset", "level_completed", "terminal"}
 )
+_EFFECT_KEYS: Final = frozenset(
+    {
+        "transition_index",
+        "action",
+        "before_frame_digest",
+        "after_frame_digest",
+        "changed",
+    }
+)
+_TERMINAL_KEYS: Final = frozenset({"done", "game_over", "run_complete"})
 
 
 class _InvalidEvidence(ValueError):
@@ -309,6 +333,7 @@ class _Lifecycle:
     reason: str
     base_revision: int
     new_revision: int
+    applied_sequence: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,9 +384,16 @@ class _Receipt:
     item_identity: _Identity
     evidence_indices: tuple[int, ...]
     result_action: tuple[object, ...]
+    applicable_condition_action: tuple[object, ...]
     result_role: str | None
     result_relation: str
     result_predicted_effect_signature: str
+    effect_transition_index: int
+    effect_action: tuple[object, ...]
+    before_frame_digest: str
+    after_frame_digest: str
+    effect_changed: bool
+    effect_signature: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -377,6 +409,9 @@ class _ActionOutcome:
     transition_index: int
     reset: bool
     level_completed: bool
+    done: bool
+    game_over: bool
+    run_complete: bool
 
 
 @dataclass(slots=True)
@@ -708,7 +743,12 @@ def _parse_lifecycle(value: object, path: str) -> _Lifecycle:
     new = _integer(data["new_revision"], f"{path}.new_revision")
     if new != base + 1:
         raise _InvalidEvidence(f"{path} lifecycle revision is not contiguous")
-    return _Lifecycle(str(data["reason"]), base, new)
+    return _Lifecycle(
+        str(data["reason"]),
+        base,
+        new,
+        _integer(data["applied_sequence"], f"{path}.applied_sequence"),
+    )
 
 
 def _parse_turn(value: object, path: str) -> _Turn:
@@ -812,6 +852,12 @@ def _parse_receipt(value: object, path: str) -> _Receipt:
         or result_evidence != evidence_indices
     ):
         raise _InvalidEvidence(f"{path} receipt envelope and result payload disagree")
+    effect = _keys(result["effect"], _EFFECT_KEYS, f"{path}.result_payload.effect")
+    effect_signature = _digest_text(
+        result["effect_signature"], f"{path}.result_payload.effect_signature"
+    )
+    if effect_signature != _digest(effect):
+        raise _InvalidEvidence(f"{path} effect signature does not bind its payload")
     return _Receipt(
         receipt_id=receipt_id,
         session_id=_identifier(data["session_id"], f"{path}.session_id"),
@@ -829,12 +875,35 @@ def _parse_receipt(value: object, path: str) -> _Receipt:
         item_identity=identity,
         evidence_indices=evidence_indices,
         result_action=_parse_action(result["action"], f"{path}.result_payload.action"),
+        applicable_condition_action=_parse_action(
+            result["applicable_condition_action"],
+            f"{path}.result_payload.applicable_condition_action",
+        ),
         result_role=result_role,
         result_relation=result_relation,
         result_predicted_effect_signature=_digest_text(
             result["predicted_effect_signature"],
             f"{path}.result_payload.predicted_effect_signature",
         ),
+        effect_transition_index=_integer(
+            effect["transition_index"],
+            f"{path}.result_payload.effect.transition_index",
+        ),
+        effect_action=_parse_action(
+            effect["action"], f"{path}.result_payload.effect.action"
+        ),
+        before_frame_digest=_digest_text(
+            effect["before_frame_digest"],
+            f"{path}.result_payload.effect.before_frame_digest",
+        ),
+        after_frame_digest=_digest_text(
+            effect["after_frame_digest"],
+            f"{path}.result_payload.effect.after_frame_digest",
+        ),
+        effect_changed=_boolean(
+            effect["changed"], f"{path}.result_payload.effect.changed"
+        ),
+        effect_signature=effect_signature,
     )
 
 
@@ -855,6 +924,16 @@ def _parse_outcome(value: object, path: str) -> _ActionOutcome:
     level_completed = _boolean(
         payload["level_completed"], f"{path}.result_payload.level_completed"
     )
+    terminal = _keys(
+        payload["terminal"], _TERMINAL_KEYS, f"{path}.result_payload.terminal"
+    )
+    done = _boolean(terminal["done"], f"{path}.result_payload.terminal.done")
+    game_over = _boolean(
+        terminal["game_over"], f"{path}.result_payload.terminal.game_over"
+    )
+    run_complete = _boolean(
+        terminal["run_complete"], f"{path}.result_payload.terminal.run_complete"
+    )
     if reset != (action == ("RESET",)):
         raise _InvalidEvidence(f"{path} RESET outcome disagrees with its action")
     return _ActionOutcome(
@@ -871,6 +950,9 @@ def _parse_outcome(value: object, path: str) -> _ActionOutcome:
         ),
         reset=reset,
         level_completed=level_completed,
+        done=done,
+        game_over=game_over,
+        run_complete=run_complete,
     )
 
 
@@ -1121,6 +1203,12 @@ def _active_items(ledger: TypedStateLedger) -> dict[str, StateItem]:
     return {item.item_id: item for item in ledger.items}
 
 
+def _action_condition(action: tuple[object, ...]) -> str:
+    if action[0] == "MOUSE":
+        return f"mouse:{action[1]}:{action[2]}"
+    return str(action[0]).casefold()
+
+
 def _receipt_is_causal(
     receipt: _Receipt,
     turn: _Turn,
@@ -1167,6 +1255,7 @@ def _receipt_is_causal(
         return False
     if not update.planned_actions:
         return False
+    first_action = update.planned_actions[0]
     expected_role = active_identity.subject_role
     expected_relation = active_identity.relation
     relation_is_qualifying = (
@@ -1179,11 +1268,24 @@ def _receipt_is_causal(
     predicted_signature = _digest(update.predicted_effect)
     if (
         not relation_is_qualifying
+        or active_identity.item_kind not in GROUNDED_ITEM_KINDS
+        or not receipt.evidence_indices
         or expected_role is None
-        or receipt.result_action != update.planned_actions[0]
+        or active_identity.condition != _action_condition(first_action)
+        or receipt.result_action != first_action
+        or receipt.applicable_condition_action != first_action
         or receipt.result_role != expected_role
         or receipt.result_relation != expected_relation
         or receipt.result_predicted_effect_signature != predicted_signature
+        or receipt.effect_action != first_action
+        or receipt.effect_transition_index not in receipt.evidence_indices
+        or owners.get((turn.session_id, receipt.effect_transition_index))
+        != turn.game_id
+    ):
+        return False
+    if receipt.query_kind == "role_action_effect" and (
+        not receipt.effect_changed
+        or receipt.before_frame_digest == receipt.after_frame_digest
     ):
         return False
     args = {
@@ -1385,6 +1487,22 @@ def evaluate_adoption(
             level_completed = any(
                 outcome.level_completed for outcome in bound_outcomes
             )
+            terminal_flags = [
+                outcome.done or outcome.game_over or outcome.run_complete
+                for outcome in bound_outcomes
+            ]
+            derived_terminal = terminal_flags[-1] if terminal_flags else False
+            if any(terminal_flags[:-1]) or turn.terminal != derived_terminal:
+                raise _InvalidEvidence(
+                    "turn terminal status disagrees with final authoritative outcome"
+                )
+            if any(
+                outcome.reset or outcome.level_completed
+                for outcome in bound_outcomes[:-1]
+            ):
+                raise _InvalidEvidence(
+                    "RESET or level completion is followed by another action"
+                )
             must_clear = reset_observed or level_completed
             if len(turn.lifecycle) != int(must_clear):
                 raise _InvalidEvidence(
@@ -1394,6 +1512,15 @@ def evaluate_adoption(
                 expected_reason = "reset" if reset_observed else "level_transition"
                 if turn.lifecycle[0].reason != expected_reason:
                     raise _InvalidEvidence("clear-level reason disagrees with action outcome")
+                if (
+                    not bound_outcomes
+                    or turn.lifecycle[0].applied_sequence
+                    != bound_outcomes[-1].issued_sequence + 1
+                    or turn.lifecycle[0].applied_sequence >= turn.completion_sequence
+                ):
+                    raise _InvalidEvidence(
+                        "clear-level cleanup is not immediately after the final outcome"
+                    )
 
             for lifecycle in turn.lifecycle:
                 if lifecycle.base_revision != projection.ledger.revision:
