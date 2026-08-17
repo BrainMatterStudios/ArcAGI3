@@ -341,28 +341,28 @@
 - Create: `docs/test-artifacts-2026-08-16/STAGE0-EVALUATION-FIDELITY.md`
 - Update: plan checkboxes and the SDD ledger only after evidence exists.
 
-- [ ] **Step 1: Run all focused tests and compile checks in clean subprocesses**
+- [x] **Step 1: Run all focused tests and compile checks in clean subprocesses**
 
-- [ ] **Step 2: Run defect fixtures, atomic interruption, block-isolation, blinded-panel, deadline, geometry, and replay demonstrations**
+- [x] **Step 2: Run defect fixtures, atomic interruption, block-isolation, blinded-panel, deadline, geometry, and replay demonstrations**
 
-- [ ] **Step 3: Dispatch an independent artifact/provenance adversary**
+- [x] **Step 3: Dispatch an independent artifact/provenance adversary**
 
   Search for copied, stale, symlinked, shared-root, wrong-model, wrong-request,
   unquarantined, and stale-summary paths to `complete_valid`.
 
-- [ ] **Step 4: Dispatch an independent methodology/runtime adversary**
+- [x] **Step 4: Dispatch an independent methodology/runtime adversary**
 
   Audit one-use blinding, exact-score inference, concentration, calibration
   honesty, deadline enforcement, telemetry labels, gateway parity, and replay
   non-circularity.
 
-- [ ] **Step 5: Fix accepted findings with fresh RED/GREEN cycles**
+- [x] **Step 5: Fix accepted findings with fresh RED/GREEN cycles**
 
-- [ ] **Step 6: Write the evidence handoff**
+- [x] **Step 6: Write the evidence handoff**
 
   Include commands, counts, defect outcomes, known limits, unavailable measured
   saturation evidence, broad-suite baseline failures, and the exact Stage 1
   entry gate. Do not claim Kaggle readiness without GPU saturation telemetry and
   a one-use finalist evaluation.
 
-- [ ] **Step 7: Run final verification and commit the audit**
+- [x] **Step 7: Run final verification and commit the audit**
