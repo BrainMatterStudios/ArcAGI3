@@ -388,7 +388,8 @@ def test_stale_snapshot_and_out_of_range_indices_fail_closed(tmp_path) -> None:
 
 
 def test_ten_thousand_transitions_keep_resident_state_and_initial_payload_bounded(tmp_path) -> None:
-    store = EvidenceStore(tmp_path / "evidence", "session-a")
+    root = tmp_path / "evidence"
+    store = EvidenceStore(root, "session-a")
     store.record_initial_frame([[0]], _initial())
     for index in range(10_000):
         value = index % 16
@@ -412,6 +413,10 @@ def test_ten_thousand_transitions_keep_resident_state_and_initial_payload_bounde
     assert payload["transition_count"] == 10_000
     assert oldest["ok"] is True
     assert oldest["data"][0]["transition_index"] == 0
+    store.close()
+    reopened = EvidenceStore(root, "session-a")
+    assert reopened.revision == 10_000
+    assert _query(reopened, "transition", {"transition_indices": [0]})["data"][0]["transition_index"] == 0
 
 
 def test_initial_payload_is_constant_shape_and_never_serializes_raw_history(tmp_path) -> None:
@@ -680,3 +685,127 @@ def test_affordance_change_is_progress_not_an_ineffective_periodic_loop(tmp_path
         assert store.append_transition(event, grid).accepted
     result = _query(store, "ineffective_loops", _loop_params(before_transition=4, max_period=2))
     assert result["data"] == []
+
+
+def test_pinned_generic_action7_is_recorded_exactly_with_empty_data(tmp_path) -> None:
+    """The pinned solver transcripts contain generic ACTION7, not a direction alias."""
+    store = EvidenceStore(tmp_path / "evidence", "session-a")
+    initial = _initial(); initial["valid_actions"] = ["ACTION7"]
+    store.record_initial_frame([[1]], initial)
+    event = _transition("ACTION7")
+    assert store.append_transition(event, [[2]]).accepted
+    row = _query(store, "transition", {"transition_indices": [0]})["data"][0]
+    assert row["action"] == {"action": "ACTION7", "data": {}}
+
+    for action, data in [("ACTION7", {"x": 1}), ("ACTION8", {})]:
+        malformed = _transition("UP"); malformed["action"] = action; malformed["data"] = data
+        assert not store.append_transition(malformed, [[3]]).accepted
+
+
+@pytest.mark.parametrize("reason", ["legality_change", "should_stop", "action_error"])
+def test_authenticated_partial_batch_finalization_permits_next_analyzer_batch(tmp_path, reason) -> None:
+    store = EvidenceStore(tmp_path / "evidence", f"session-{reason}")
+    store.record_initial_frame([[1]], _initial())
+    assert store.append_transition(_transition("UP", batch_index=1, batch_size=3), [[2]]).accepted
+    request = {
+        "schema_version": 1,
+        "snapshot_revision": 1,
+        "source": "host_solver",
+        "batch_start_transition": 0,
+        "declared_size": 3,
+        "executed_count": 1,
+        "reason": reason,
+    }
+    finalized = store.finalize_batch(request)
+    assert finalized.accepted and finalized.revision == 2
+    assert store.append_transition(_transition("DOWN", batch_index=1, batch_size=1), [[3]]).accepted
+    store.close()
+    reopened = EvidenceStore(tmp_path / "evidence", f"session-{reason}")
+    rows = _query(reopened, "transition", {"transition_indices": [0, 1]})["data"]
+    assert [row["transition_index"] for row in rows] == [0, 1]
+
+
+def test_partial_batch_without_finalization_blocks_next_batch_and_seal(tmp_path) -> None:
+    store = EvidenceStore(tmp_path / "evidence", "session-a")
+    store.record_initial_frame([[1]], _initial())
+    assert store.append_transition(_transition("UP", batch_index=1, batch_size=2), [[2]]).accepted
+    assert not store.append_transition(_transition("DOWN", batch_index=1, batch_size=1), [[3]]).accepted
+    with pytest.raises(ValueError, match="incomplete batch"):
+        store.seal()
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda value: value.update(snapshot_revision=0),
+        lambda value: value.update(source="model"),
+        lambda value: value.update(batch_start_transition=1),
+        lambda value: value.update(declared_size=2),
+        lambda value: value.update(executed_count=2),
+        lambda value: value.update(reason="unknown"),
+        lambda value: value.update(extra=True),
+    ],
+)
+def test_invalid_batch_finalization_fails_closed(tmp_path, mutation) -> None:
+    store = EvidenceStore(tmp_path / "evidence", "session-a")
+    store.record_initial_frame([[1]], _initial())
+    assert store.append_transition(_transition("UP", batch_index=1, batch_size=3), [[2]]).accepted
+    request = {"schema_version": 1, "snapshot_revision": 1, "source": "host_solver", "batch_start_transition": 0, "declared_size": 3, "executed_count": 1, "reason": "should_stop"}
+    mutation(request)
+    rejected = store.finalize_batch(request)
+    assert rejected.accepted is False and store.revision == 1
+
+
+def test_duplicate_batch_finalization_is_rejected(tmp_path) -> None:
+    store = EvidenceStore(tmp_path / "evidence", "session-a")
+    store.record_initial_frame([[1]], _initial())
+    store.append_transition(_transition("UP", batch_index=1, batch_size=3), [[2]])
+    request = {"schema_version": 1, "snapshot_revision": 1, "source": "host_solver", "batch_start_transition": 0, "declared_size": 3, "executed_count": 1, "reason": "action_error"}
+    assert store.finalize_batch(request).accepted
+    duplicate = dict(request); duplicate["snapshot_revision"] = 2
+    assert not store.finalize_batch(duplicate).accepted
+
+
+def test_stale_hosts_cannot_race_two_finalizations_for_one_batch(tmp_path) -> None:
+    root = tmp_path / "evidence"
+    winner = EvidenceStore(root, "session-a")
+    winner.record_initial_frame([[1]], _initial())
+    winner.append_transition(_transition("UP", batch_index=1, batch_size=3), [[2]])
+    loser = EvidenceStore(root, "session-a")
+    request = {"schema_version": 1, "snapshot_revision": 1, "source": "host_solver", "batch_start_transition": 0, "declared_size": 3, "executed_count": 1, "reason": "action_error"}
+
+    assert winner.finalize_batch(request).accepted
+    rejected = loser.finalize_batch(request)
+
+    assert rejected.accepted is False
+    assert rejected.revision == 2
+    assert "stale" in rejected.errors[0]
+
+
+def test_finalized_partial_batch_can_be_sealed_and_tampering_is_detected(tmp_path) -> None:
+    root = tmp_path / "evidence"
+    store = EvidenceStore(root, "session-a")
+    store.record_initial_frame([[1]], _initial())
+    assert store.append_transition(_transition("UP", batch_index=1, batch_size=3), [[2]]).accepted
+    assert store.append_transition(_transition("DOWN", batch_index=2, batch_size=3), [[3]]).accepted
+    request = {"schema_version": 1, "snapshot_revision": 2, "source": "host_solver", "batch_start_transition": 0, "declared_size": 3, "executed_count": 2, "reason": "should_stop"}
+    assert store.finalize_batch(request).accepted
+    artifact = store.seal_and_close()
+    assert module.hashlib.sha256(Path(artifact["path"]).read_bytes()).hexdigest() == artifact["sha256"]
+
+    # The external seal is authoritative even if SQLite's append-only trigger is bypassed.
+    connection = module.sqlite3.connect(root / "evidence.sqlite3")
+    connection.execute("DROP TRIGGER batch_finalizations_no_update")
+    connection.execute("UPDATE batch_finalizations SET reason='action_error'")
+    connection.commit(); connection.close()
+    with pytest.raises(ValueError, match="integrity|digest"):
+        EvidenceStore(root, "session-a")
+
+
+def test_declared_batch_size_is_rejected_before_store_execution_boundary(tmp_path) -> None:
+    assert EvidenceStore.validate_batch_size(32) is True
+    for value in (0, 33, True, 1.0, None):
+        assert EvidenceStore.validate_batch_size(value) is False
+    store = EvidenceStore(tmp_path / "evidence", "session-a")
+    store.record_initial_frame([[1]], _initial())
+    assert not store.append_transition(_transition("UP", batch_index=1, batch_size=33), [[2]]).accepted

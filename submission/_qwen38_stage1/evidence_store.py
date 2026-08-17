@@ -39,7 +39,7 @@ MAX_RESPONSE_BYTES: Final = 256 * 1024
 MAX_INITIAL_PAYLOAD_BYTES: Final = 64 * 1024
 MAX_QUERY_SCAN: Final = 1_024
 MAX_ROLE_BINDINGS: Final = 32
-ACTION_IDS: Final = frozenset({"UP", "DOWN", "LEFT", "RIGHT", "SPACE", "MOUSE", "RESET"})
+ACTION_IDS: Final = frozenset({"UP", "DOWN", "LEFT", "RIGHT", "SPACE", "MOUSE", "RESET", "ACTION7"})
 
 _INITIAL_KEYS: Final = frozenset(
     {"level", "score", "valid_actions", "done", "game_over", "run_complete"}
@@ -78,6 +78,8 @@ _QUERY_PARAM_KEYS: Final = {
 
 _ROLE_REQUEST_KEYS: Final = frozenset({"schema_version", "snapshot_revision", "bindings"})
 _ROLE_BINDING_KEYS: Final = frozenset({"role", "value", "evidence_indices"})
+_BATCH_FINALIZATION_KEYS: Final = frozenset({"schema_version", "snapshot_revision", "source", "batch_start_transition", "declared_size", "executed_count", "reason"})
+_BATCH_FINALIZATION_REASONS: Final = frozenset({"legality_change", "should_stop", "action_error"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,6 +399,16 @@ class EvidenceStore:
                 object_hash TEXT NOT NULL,
                 chain_hash TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS batch_finalizations (
+                finalization_index INTEGER PRIMARY KEY NOT NULL,
+                snapshot_revision INTEGER UNIQUE NOT NULL,
+                batch_start_transition INTEGER UNIQUE NOT NULL,
+                declared_size INTEGER NOT NULL,
+                executed_count INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                source TEXT NOT NULL,
+                integrity_hash TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS frame_occurrences_hash ON frame_occurrences(content_hash, frame_index);
             CREATE INDEX IF NOT EXISTS transitions_before_hash ON transitions(before_frame_hash, transition_index);
             CREATE INDEX IF NOT EXISTS transitions_state_action ON transitions(before_frame_hash, action_json, before_valid_actions_json, transition_index);
@@ -410,6 +422,8 @@ class EvidenceStore:
             CREATE TRIGGER IF NOT EXISTS role_bindings_no_delete BEFORE DELETE ON role_bindings BEGIN SELECT RAISE(ABORT, 'append-only'); END;
             CREATE TRIGGER IF NOT EXISTS integrity_roots_no_update BEFORE UPDATE ON integrity_roots BEGIN SELECT RAISE(ABORT, 'append-only'); END;
             CREATE TRIGGER IF NOT EXISTS integrity_roots_no_delete BEFORE DELETE ON integrity_roots BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+            CREATE TRIGGER IF NOT EXISTS batch_finalizations_no_update BEFORE UPDATE ON batch_finalizations BEGIN SELECT RAISE(ABORT, 'append-only'); END;
+            CREATE TRIGGER IF NOT EXISTS batch_finalizations_no_delete BEFORE DELETE ON batch_finalizations BEGIN SELECT RAISE(ABORT, 'append-only'); END;
             CREATE TRIGGER IF NOT EXISTS store_meta_no_update BEFORE UPDATE ON store_meta BEGIN SELECT RAISE(ABORT, 'append-only'); END;
             CREATE TRIGGER IF NOT EXISTS store_meta_no_delete BEFORE DELETE ON store_meta BEGIN SELECT RAISE(ABORT, 'append-only'); END;
             """
@@ -489,8 +503,12 @@ class EvidenceStore:
         frame_count = self._connection.execute("SELECT COUNT(*) FROM frame_occurrences").fetchone()[0]
         transition_count = self._connection.execute("SELECT COUNT(*) FROM transitions").fetchone()[0]
         role_count = self._connection.execute("SELECT COUNT(*) FROM role_bindings").fetchone()[0]
+        finalization_count = self._connection.execute("SELECT COUNT(*) FROM batch_finalizations").fetchone()[0]
         revision_rows = self._connection.execute(
-            "SELECT snapshot_revision FROM transitions UNION ALL SELECT snapshot_revision FROM role_bindings ORDER BY snapshot_revision"
+            """SELECT snapshot_revision FROM transitions
+               UNION ALL SELECT snapshot_revision FROM role_bindings
+               UNION ALL SELECT snapshot_revision FROM batch_finalizations
+               ORDER BY snapshot_revision"""
         )
         for expected_revision, row in enumerate(revision_rows, start=1):
             if row[0] != expected_revision:
@@ -499,7 +517,7 @@ class EvidenceStore:
             raise ValueError("frame and transition counts are inconsistent")
         if not frame_count:
             root_count = self._connection.execute("SELECT COUNT(*) FROM integrity_roots").fetchone()[0]
-            if set(meta_rows) != {"session_id"} or transition_count or role_count or root_count:
+            if set(meta_rows) != {"session_id"} or transition_count or role_count or finalization_count or root_count:
                 raise ValueError("empty store metadata is inconsistent")
             self._revision, self._transition_count, self._frame_count, self._initialized = 0, 0, 0, False
             return
@@ -538,7 +556,7 @@ class EvidenceStore:
         valid_actions = initial["valid_actions"]
         terminal = initial["done"] or initial["game_over"] or initial["run_complete"]
         previous_game_over = initial["game_over"]
-        pending_size = pending_next = None
+        pending_size = pending_next = pending_start = None
         for index, row in enumerate(self._connection.execute("SELECT * FROM transitions ORDER BY transition_index")):
             after_hash, after_canonical = validate_frame(next(occurrence_cursor), index + 1)
             try:
@@ -589,9 +607,17 @@ class EvidenceStore:
             if (terminal and not auto_reset) or (not terminal and (item["action_origin"] != "model" or item["action"] not in valid_actions)):
                 raise ValueError(f"transition {index} action authority is invalid")
             batch = item["batch_position"]
+            if pending_next is not None:
+                finalization = self._connection.execute(
+                    "SELECT snapshot_revision FROM batch_finalizations WHERE batch_start_transition=?",
+                    (pending_start,),
+                ).fetchone()
+                if finalization is not None and finalization["snapshot_revision"] < row["snapshot_revision"]:
+                    pending_size = pending_next = pending_start = None
             if pending_next is None:
                 if batch["index"] != 1:
                     raise ValueError(f"transition {index} batch does not start at one")
+                pending_start = index
             elif batch["size"] != pending_size or batch["index"] != pending_next:
                 raise ValueError(f"transition {index} batch continuity is invalid")
             pending_size = batch["size"]
@@ -601,6 +627,8 @@ class EvidenceStore:
                 and not (item["done"] or item["game_over"] or item["run_complete"] or item["level_completed"])
                 else None
             )
+            if pending_next is None:
+                pending_start = None
             payload = self._integrity_payload(index, row)
             chain = _transition_integrity(chain, payload)
             if row["integrity_hash"] != chain:
@@ -613,10 +641,12 @@ class EvidenceStore:
         referenced_blobs = self._connection.execute("SELECT COUNT(DISTINCT content_hash) FROM frame_occurrences").fetchone()[0]
         if blob_count != referenced_blobs:
             raise ValueError("orphan or duplicate frame blobs exist")
-        self._validate_role_rows(transition_count, transition_count + role_count)
-        self._validate_integrity_roots(meta_rows["initial_integrity"], transition_count + role_count)
+        total_revision = transition_count + role_count + finalization_count
+        self._validate_role_rows(transition_count, total_revision)
+        self._validate_batch_finalizations(transition_count, total_revision)
+        self._validate_integrity_roots(meta_rows["initial_integrity"], total_revision)
         self._transition_count = transition_count
-        self._revision, self._frame_count, self._initialized = transition_count + role_count, frame_count, True
+        self._revision, self._frame_count, self._initialized = total_revision, frame_count, True
 
     @staticmethod
     def _integrity_payload(index: int, row: sqlite3.Row) -> dict[str, object]:
@@ -652,6 +682,74 @@ class EvidenceStore:
             if row["integrity_hash"] != expected:
                 raise ValueError("role binding integrity failed")
 
+    def _validate_batch_finalizations(self, transition_count: int, revision: int) -> None:
+        for expected_index, row in enumerate(
+            self._connection.execute("SELECT * FROM batch_finalizations ORDER BY finalization_index")
+        ):
+            integer_fields = (
+                "finalization_index",
+                "snapshot_revision",
+                "batch_start_transition",
+                "declared_size",
+                "executed_count",
+            )
+            if any(type(row[key]) is not int for key in integer_fields):
+                raise ValueError("batch finalization integer storage type is invalid")
+            if row["finalization_index"] != expected_index:
+                raise ValueError("batch finalization indices are not contiguous")
+            if not 1 <= row["snapshot_revision"] <= revision:
+                raise ValueError("batch finalization revision is invalid")
+            if row["source"] != "host_solver" or row["reason"] not in _BATCH_FINALIZATION_REASONS:
+                raise ValueError("batch finalization authority is invalid")
+            if not _is_int(row["declared_size"], minimum=2, maximum=MAX_BATCH_SIZE):
+                raise ValueError("batch finalization declared size is invalid")
+            if not _is_int(row["executed_count"], minimum=1, maximum=row["declared_size"] - 1):
+                raise ValueError("batch finalization executed count is invalid")
+            start = row["batch_start_transition"]
+            end = start + row["executed_count"] - 1
+            if not _is_int(start) or end >= transition_count:
+                raise ValueError("batch finalization transition range is invalid")
+            transitions = list(self._connection.execute(
+                """SELECT transition_index,batch_index,batch_size,snapshot_revision,
+                          done,game_over,run_complete,level_completed
+                   FROM transitions WHERE transition_index BETWEEN ? AND ?
+                   ORDER BY transition_index""",
+                (start, end),
+            ))
+            if len(transitions) != row["executed_count"] or any(
+                transition["transition_index"] != start + offset
+                or transition["batch_index"] != offset + 1
+                or transition["batch_size"] != row["declared_size"]
+                for offset, transition in enumerate(transitions)
+            ):
+                raise ValueError("batch finalization does not identify an executed batch prefix")
+            last = transitions[-1]
+            if any(last[key] for key in ("done", "game_over", "run_complete", "level_completed")):
+                raise ValueError("batch finalization cannot replace a terminal batch boundary")
+            if row["snapshot_revision"] <= last["snapshot_revision"]:
+                raise ValueError("batch finalization precedes its executed batch prefix")
+            next_transition = self._connection.execute(
+                "SELECT snapshot_revision,batch_index FROM transitions WHERE transition_index=?",
+                (end + 1,),
+            ).fetchone()
+            if next_transition is not None and (
+                next_transition["snapshot_revision"] <= row["snapshot_revision"]
+                or next_transition["batch_index"] != 1
+            ):
+                raise ValueError("batch finalization does not precede a new batch")
+            payload = {
+                "session_id": self._session_id,
+                "index": row["finalization_index"],
+                "revision": row["snapshot_revision"],
+                "source": row["source"],
+                "batch_start_transition": start,
+                "declared_size": row["declared_size"],
+                "executed_count": row["executed_count"],
+                "reason": row["reason"],
+            }
+            if type(row["integrity_hash"]) is not str or row["integrity_hash"] != _sha256(_json_bytes(payload)):
+                raise ValueError("batch finalization integrity failed")
+
     def _validate_integrity_roots(self, initial_hash: str, revision: int) -> None:
         roots = iter(self._connection.execute("SELECT * FROM integrity_roots ORDER BY snapshot_revision"))
         try:
@@ -665,6 +763,8 @@ class EvidenceStore:
             """SELECT snapshot_revision,'transition' AS kind,integrity_hash AS object_hash FROM transitions
                UNION ALL
                SELECT snapshot_revision,'role_binding' AS kind,integrity_hash AS object_hash FROM role_bindings
+               UNION ALL
+               SELECT snapshot_revision,'batch_finalization' AS kind,integrity_hash AS object_hash FROM batch_finalizations
                ORDER BY snapshot_revision"""
         )
         for expected, mutation in enumerate(mutations, start=1):
@@ -708,7 +808,8 @@ class EvidenceStore:
         if frames != transitions + 1:
             raise ValueError("writer coordinates are inconsistent")
         roles = self._connection.execute("SELECT COUNT(*) FROM role_bindings").fetchone()[0]
-        self._frame_count, self._transition_count, self._revision, self._initialized = frames, transitions, transitions + roles, frames > 0
+        finalizations = self._connection.execute("SELECT COUNT(*) FROM batch_finalizations").fetchone()[0]
+        self._frame_count, self._transition_count, self._revision, self._initialized = frames, transitions, transitions + roles + finalizations, frames > 0
         root_count = self._connection.execute("SELECT COUNT(*) FROM integrity_roots").fetchone()[0]
         if root_count != self._revision + 1:
             raise ValueError("writer integrity root count failed")
@@ -717,8 +818,9 @@ class EvidenceStore:
             previous_root = self._connection.execute("SELECT chain_hash FROM integrity_roots WHERE snapshot_revision=?", (self._revision - 1,)).fetchone()[0]
             mutation = self._connection.execute(
                 """SELECT 'transition' AS kind,integrity_hash FROM transitions WHERE snapshot_revision=?
-                   UNION ALL SELECT 'role_binding' AS kind,integrity_hash FROM role_bindings WHERE snapshot_revision=?""",
-                (self._revision, self._revision),
+                   UNION ALL SELECT 'role_binding' AS kind,integrity_hash FROM role_bindings WHERE snapshot_revision=?
+                   UNION ALL SELECT 'batch_finalization' AS kind,integrity_hash FROM batch_finalizations WHERE snapshot_revision=?""",
+                (self._revision, self._revision, self._revision),
             ).fetchone()
             if mutation is None or root["kind"] != mutation["kind"] or root["object_hash"] != mutation["integrity_hash"] or root["chain_hash"] != _root_integrity(previous_root, self._revision, mutation["kind"], mutation["integrity_hash"]):
                 raise ValueError("writer integrity root tail failed")
@@ -742,6 +844,11 @@ class EvidenceStore:
         if self._refresh_sealed():
             raise ValueError("store is sealed")
         return self._session_id
+
+    @staticmethod
+    def validate_batch_size(value: object) -> bool:
+        """Validate the host's pre-execution analyzer batch-size contract."""
+        return _is_int(value, minimum=1, maximum=MAX_BATCH_SIZE)
 
     def close(self) -> None:
         self._connection.close()
@@ -838,7 +945,125 @@ class EvidenceStore:
             and not (row["done"] or row["game_over"] or row["run_complete"] or row["level_completed"])
             else None
         )
+        if pending_next is not None:
+            batch_start = row["transition_index"] - row["batch_index"] + 1
+            finalized = self._connection.execute(
+                "SELECT 1 FROM batch_finalizations WHERE batch_start_transition=?",
+                (batch_start,),
+            ).fetchone()
+            if finalized is not None:
+                pending_next = None
         return json.loads(row["valid_actions_json"]), bool(row["done"] or row["game_over"] or row["run_complete"]), bool(row["game_over"]), row["batch_size"] if pending_next else None, pending_next, row["integrity_hash"]
+
+    def _active_pending_batch(self) -> tuple[int, int, int] | None:
+        if not self._transition_count:
+            return None
+        row = self._connection.execute(
+            "SELECT * FROM transitions WHERE transition_index=?", (self._transition_count - 1,)
+        ).fetchone()
+        if (
+            row["batch_index"] >= row["batch_size"]
+            or any(row[key] for key in ("done", "game_over", "run_complete", "level_completed"))
+        ):
+            return None
+        start = row["transition_index"] - row["batch_index"] + 1
+        finalized = self._connection.execute(
+            "SELECT 1 FROM batch_finalizations WHERE batch_start_transition=?", (start,)
+        ).fetchone()
+        if finalized is not None:
+            return None
+        return start, row["batch_size"], row["batch_index"]
+
+    def finalize_batch(self, request: object) -> MutationResult:
+        """Record why the trusted host stopped an otherwise incomplete batch."""
+        if self._refresh_sealed():
+            return self._mutation_failure("store is sealed")
+        lock_descriptor = None
+        try:
+            root = _exact_object(request, _BATCH_FINALIZATION_KEYS, "batch finalization")
+            if type(root["schema_version"]) is not int or root["schema_version"] != SCHEMA_VERSION:
+                raise ValueError("batch finalization schema is unsupported")
+            if not _is_int(root["snapshot_revision"]):
+                raise ValueError("batch finalization snapshot is invalid")
+            if root["source"] != "host_solver" or type(root["source"]) is not str:
+                raise ValueError("batch finalization source is not authoritative")
+            if type(root["reason"]) is not str or root["reason"] not in _BATCH_FINALIZATION_REASONS:
+                raise ValueError("batch finalization reason is unsupported")
+            if not _is_int(root["batch_start_transition"]):
+                raise ValueError("batch finalization start is invalid")
+            if not _is_int(root["declared_size"], minimum=2, maximum=MAX_BATCH_SIZE):
+                raise ValueError("batch finalization declared size is invalid")
+            if not _is_int(root["executed_count"], minimum=1, maximum=root["declared_size"] - 1):
+                raise ValueError("batch finalization executed count is invalid")
+            lock_descriptor = self._acquire_writer_lock()
+            self._connection.execute("BEGIN IMMEDIATE")
+            self._audit_database()
+            if self._refresh_sealed():
+                raise ValueError("store is sealed")
+            if root["snapshot_revision"] != self._revision:
+                raise ValueError("batch finalization snapshot is stale")
+            pending = self._active_pending_batch()
+            expected = (
+                root["batch_start_transition"],
+                root["declared_size"],
+                root["executed_count"],
+            )
+            if pending is None or pending != expected:
+                raise ValueError("batch finalization does not match the active batch")
+            finalization_index = self._connection.execute(
+                "SELECT COUNT(*) FROM batch_finalizations"
+            ).fetchone()[0]
+            finalization_revision = self._revision + 1
+            payload = {
+                "session_id": self._session_id,
+                "index": finalization_index,
+                "revision": finalization_revision,
+                "source": root["source"],
+                "batch_start_transition": root["batch_start_transition"],
+                "declared_size": root["declared_size"],
+                "executed_count": root["executed_count"],
+                "reason": root["reason"],
+            }
+            integrity = _sha256(_json_bytes(payload))
+            self._connection.execute(
+                "INSERT INTO batch_finalizations VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    finalization_index,
+                    finalization_revision,
+                    root["batch_start_transition"],
+                    root["declared_size"],
+                    root["executed_count"],
+                    root["reason"],
+                    root["source"],
+                    integrity,
+                ),
+            )
+            previous_root = self._connection.execute(
+                "SELECT chain_hash FROM integrity_roots WHERE snapshot_revision=?", (self._revision,)
+            ).fetchone()[0]
+            self._connection.execute(
+                "INSERT INTO integrity_roots VALUES(?,?,?,?)",
+                (
+                    finalization_revision,
+                    "batch_finalization",
+                    integrity,
+                    _root_integrity(
+                        previous_root,
+                        finalization_revision,
+                        "batch_finalization",
+                        integrity,
+                    ),
+                ),
+            )
+            self._connection.execute("COMMIT")
+            self._revision = finalization_revision
+            return MutationResult(True, self._revision)
+        except Exception as error:
+            if self._connection.in_transaction:
+                self._connection.execute("ROLLBACK")
+            return self._mutation_failure(str(error) or "invalid batch finalization")
+        finally:
+            self._release_writer_lock(lock_descriptor)
 
     def append_transition(self, metadata: object, grid: object) -> MutationResult:
         if self._refresh_sealed():
@@ -1451,9 +1676,7 @@ class EvidenceStore:
             self._audit_database()
             if [row[0] for row in self._connection.execute("PRAGMA integrity_check")] != ["ok"]:
                 raise ValueError("SQLite integrity check failed")
-            if any(row["batch_index"] < row["batch_size"] and not (row["done"] or row["game_over"] or row["run_complete"] or row["level_completed"]) for row in self._connection.execute(
-                "SELECT batch_index,batch_size,done,game_over,run_complete,level_completed FROM transitions ORDER BY transition_index DESC LIMIT 1"
-            )):
+            if self._active_pending_batch() is not None:
                 raise ValueError("cannot seal an incomplete batch")
             self._connection.execute("COMMIT")
             checkpoint = self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()

@@ -570,6 +570,20 @@ def test_action_prefix_requires_exact_normalized_actions(prefix: object) -> None
     assert ledger.revision == 0
 
 
+def test_pinned_generic_action7_is_an_exact_empty_data_action() -> None:
+    """Pinned transcripts expose ACTION7 verbatim; it has no payload fields."""
+    ledger = TypedStateLedger("session-a")
+    update = _update()
+    update["planned_action_prefix"] = [{"action": "ACTION7"}]
+    assert _apply(ledger, update).accepted is True
+
+    for malformed in ({"action": "ACTION7", "data": {}}, {"action": "ACTION7", "x": 1}, {"action": "ACTION8"}):
+        other = TypedStateLedger("session-b")
+        candidate = _update()
+        candidate["planned_action_prefix"] = [malformed]
+        assert _apply(other, candidate).accepted is False
+
+
 def test_retracted_item_id_is_permanently_tombstoned() -> None:
     ledger = TypedStateLedger("session-a")
     assert _apply(ledger, _update()).accepted

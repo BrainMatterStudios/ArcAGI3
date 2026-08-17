@@ -41,7 +41,7 @@ ITEM_KINDS: Final = frozenset(
 )
 SCOPES: Final = frozenset({"game", "level"})
 ACTION_IDS: Final = frozenset(
-    {"UP", "DOWN", "LEFT", "RIGHT", "SPACE", "MOUSE", "RESET"}
+    {"UP", "DOWN", "LEFT", "RIGHT", "SPACE", "MOUSE", "RESET", "ACTION7"}
 )
 GROUNDED_ITEM_KINDS: Final = frozenset(
     {"confirmed_rule", "recent_effect", "contradiction", "failed_plan", "level_geometry"}
