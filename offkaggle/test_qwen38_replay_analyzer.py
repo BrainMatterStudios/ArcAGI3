@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -56,7 +57,8 @@ def _request(manifest: dict[str, object], order_index: int) -> dict[str, object]
 
 
 def _response(
-    *, sequence: int, completion_tokens: int, outcome: str
+    *, sequence: int, completion_tokens: int, outcome: str, phase: str,
+    reasoning_characters: int,
 ) -> dict[str, object]:
     response = trace_fixtures._response()
     response["id"] = f"chatcmpl-{sequence:016x}"
@@ -68,15 +70,23 @@ def _response(
         "total_tokens": completion_tokens + 3,
     }
     if outcome == "tool":
+        tool_call = trace_fixtures._response_tool_call()
+        tool_call["function"]["arguments"] = json.dumps(
+            {"code": "action([])" if phase == "act" else "print(1)"},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
         choice["message"] = {
             "role": "assistant",
+            "reasoning": "r" * reasoning_characters,
             "content": None,
-            "tool_calls": [trace_fixtures._response_tool_call()],
+            "tool_calls": [tool_call],
         }
         choice["finish_reason"] = "tool_calls"
     elif outcome == "parse":
         choice["message"] = {
             "role": "assistant",
+            "reasoning": "r" * reasoning_characters,
             "content": None,
             "tool_calls": [{
                 "id": "call_00001",
@@ -105,6 +115,11 @@ def completed_trace(tmp_path_factory: pytest.TempPathFactory):
         arm = str(order["arm_id"])
         completion_tokens = {"A": 100, "B": 100, "C": 70, "D": 100}[arm]
         latency = {"A": 10.0, "B": 10.0, "C": 10.0, "D": 7.0}[arm]
+        prompt = next(
+            item for item in manifest["corpus"]["ordered_prompts"]
+            if item["prompt_id"] == order["prompt_id"]
+        )
+        phase = str(prompt["strata"]["phase"])
         outcome = "parse" if arm == "B" and pair_number < 2 else "tool"
         trace_fixtures._append_direct(
             log=log,
@@ -115,6 +130,8 @@ def completed_trace(tmp_path_factory: pytest.TempPathFactory):
                 sequence=order_index,
                 completion_tokens=completion_tokens,
                 outcome=outcome,
+                phase=phase,
+                reasoning_characters={"A": 11, "B": 9, "C": 7, "D": 5}[arm],
             ),
             latency_monotonic_seconds=latency,
         )
@@ -153,15 +170,41 @@ def test_analyzer_validates_and_aggregates_exact_paired_safe_fields(
         "count": 30,
         "rate": 1.0,
     }
+    assert report["arms"]["A"]["envelope_success_tool_call"]["count"] == 30
+    assert report["arms"]["B"]["native_python_tool_call"]["count"] == 28
     assert report["arms"]["B"]["parse_error"]["count"] == 2
     assert report["arms"]["B"]["http_error"] == {
-        "available": False,
-        "reason": "signed trace does not retain HTTP attempts or status codes",
+        "available": True,
+        "count": 0,
+        "rate": 0.0,
+        "basis": "signed_final_attempt_summary_v2",
     }
-    assert report["arms"]["B"]["http_parse_empty"]["available"] is False
+    assert report["http_attempt_summary"] == {
+        "available": True,
+        "attempts": 120,
+        "successes": 120,
+        "errors": 0,
+        "next_sequence": 120,
+        "policy": "exactly_one_no_retry_abort_on_non_2xx",
+        "basis": "validated_signed_final_attempt_summary_v2",
+    }
+    assert report["arms"]["B"]["http_parse_empty"]["count"] == 2
     assert report["arms"]["C"]["completion_tokens"]["median"] == 70.0
     assert report["arms"]["D"]["latency_seconds"]["p95"] == 7.0
-    assert report["arms"]["A"]["phase_appropriate_action"]["available"] is False
+    assert report["arms"]["A"]["phase_appropriate_action"] == {
+        "available": True,
+        "count": 30,
+        "rate": 1.0,
+    }
+    assert report["arms"]["B"]["phase_appropriate_action"]["count"] == 28
+    assert report["arms"]["A"]["reasoning_characters"] == {
+        "available": True,
+        "total": 330,
+        "median": 11.0,
+        "p95": 11.0,
+        "basis": "signed_response_diagnostics_v1",
+    }
+    assert report["arms"]["A"]["content_characters"]["total"] == 0
     assert report["arms"]["A"]["markup_recovery"]["available"] is False
 
     encoded = json.dumps(report, sort_keys=True)
@@ -171,6 +214,8 @@ def test_analyzer_validates_and_aggregates_exact_paired_safe_fields(
         "messages",
         "synthetic-0",
         "print(1)",
+        "action([])",
+        "rrrrrrrrrrr",
         "response_id",
     ):
         assert forbidden not in encoded
@@ -198,8 +243,12 @@ def test_bootstrap_is_deterministic_paired_and_decisions_fail_closed(
         "seed": 38120260817,
         "confidence": 0.95,
     }
-    assert b["criteria"]["http_parse_empty_regression"]["status"] == "unavailable"
+    assert b["criteria"]["http_parse_empty_regression"]["status"] == "kill"
     assert b["criteria"]["native_python_tool_call_regression"]["status"] == "kill"
+    assert b["phase_appropriate_action_regression_pp"]["estimate"] == pytest.approx(
+        2 / 30
+    )
+    assert b["criteria"]["phase_appropriate_action_regression"]["status"] == "kill"
     assert b["decision"] == "kill"
 
     c = first["comparisons"]["C_vs_A"]
@@ -216,11 +265,9 @@ def test_bootstrap_is_deterministic_paired_and_decisions_fail_closed(
         },
         "unit": "relative_change",
     }
-    assert c["decision"] == "inconclusive_schema_gap"
-    assert c["unavailable_required_metrics"] == [
-        "http_error",
-        "phase_appropriate_action",
-    ]
+    assert c["phase_appropriate_action_regression_pp"]["estimate"] == 0.0
+    assert c["decision"] == "eligible_for_r2"
+    assert c["unavailable_required_metrics"] == []
 
     d = first["comparisons"]["D_vs_A"]
     assert d["latency_median_improvement"] == pytest.approx(0.30)
@@ -232,8 +279,37 @@ def test_bootstrap_is_deterministic_paired_and_decisions_fail_closed(
         "lower": pytest.approx(-0.30),
         "upper": pytest.approx(-0.30),
     }
-    assert d["decision"] == "inconclusive_schema_gap"
-    assert first["r2_survivors"] == []
+    assert d["decision"] == "eligible_for_r2"
+    assert first["r2_survivors"] == ["C", "D"]
+    assert first["diagnostic_limitations"]["markup_recovery"]["available"] is False
+
+
+@pytest.mark.parametrize(
+    ("phase", "call_count", "ast_valid", "direct_action", "expected"),
+    [
+        ("act", 1, True, True, True),
+        ("act", 1, True, False, False),
+        ("inspect", 1, True, False, True),
+        ("inspect", 1, True, True, False),
+        ("act", 1, False, False, False),
+        ("inspect", 1, False, False, False),
+        ("act", 0, False, False, False),
+    ],
+)
+def test_signed_phase_action_truth_table_and_native_ast_requirement(
+    phase: str, call_count: int, ast_valid: bool, direct_action: bool,
+    expected: bool,
+) -> None:
+    diagnostics = {
+        "native_python_call_count": call_count,
+        "native_python_ast_valid": ast_valid,
+        "direct_action_syntax_present": direct_action,
+    }
+
+    assert analyzer._phase_appropriate_action(phase, diagnostics) is expected
+    assert analyzer._native_python_tool_call(diagnostics) is (
+        call_count > 0 and ast_valid
+    )
 
 
 def test_analyzer_rejects_an_unanchored_or_wrong_final_commitment(
@@ -246,6 +322,45 @@ def test_analyzer_rejects_an_unanchored_or_wrong_final_commitment(
             manifest_path=manifest_path,
             trace_dir=trace_dir,
             expected_final_commitment_sha256="f" * 64,
+        )
+
+
+@pytest.mark.parametrize("attack", ["diagnostics", "attempt_summary"])
+def test_analyzer_rejects_tampered_diagnostics_and_attempt_summary(
+    completed_trace, tmp_path: Path, attack: str,
+) -> None:
+    manifest_path, trace_dir, final_sha256 = completed_trace
+    copied = tmp_path / "trace"
+    shutil.copytree(trace_dir, copied)
+    expected = final_sha256
+    if attack == "diagnostics":
+        path = copied / "000000000000.json"
+        envelope = json.loads(path.read_text(encoding="utf-8"))
+        diagnostics = envelope["record"]["response_diagnostics_v1"]
+        diagnostics["direct_action_syntax_present"] = not diagnostics[
+            "direct_action_syntax_present"
+        ]
+        path.write_text(json.dumps(envelope), encoding="utf-8")
+    else:
+        path = copied / "trace-final.json"
+        final = json.loads(path.read_text(encoding="utf-8"))
+        final["final_attempt_summary_v2"]["payload"]["errors"] = 1
+        final["final_attempt_summary_sha256"] = replay.canonical_json_sha256(
+            final["final_attempt_summary_v2"]
+        )
+        unsigned = {
+            key: value for key, value in final.items()
+            if key != "final_commitment_sha256"
+        }
+        expected = replay.canonical_json_sha256(unsigned)
+        final["final_commitment_sha256"] = expected
+        path.write_text(json.dumps(final), encoding="utf-8")
+
+    with pytest.raises(replay.ReplayContractError):
+        analyzer.analyze_complete_trace(
+            manifest_path=manifest_path,
+            trace_dir=copied,
+            expected_final_commitment_sha256=expected,
         )
 
 

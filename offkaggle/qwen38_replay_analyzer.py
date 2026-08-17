@@ -149,36 +149,114 @@ def _paired_summary_change_bootstrap(
     }
 
 
-def _row_projection(record: dict[str, object]) -> dict[str, object]:
+def _native_python_tool_call(diagnostics: dict[str, object]) -> bool:
+    return (
+        int(diagnostics["native_python_call_count"]) > 0
+        and diagnostics["native_python_ast_valid"] is True
+    )
+
+
+def _phase_appropriate_action(
+    phase: str, diagnostics: dict[str, object],
+) -> bool:
+    if not _native_python_tool_call(diagnostics):
+        return False
+    direct_action = diagnostics["direct_action_syntax_present"] is True
+    if phase == "act":
+        return direct_action
+    if phase == "inspect":
+        return not direct_action
+    raise ReplayContractError("replay analysis is invalid")
+
+
+def _row_projection(
+    record: dict[str, object], *, phase: str,
+) -> dict[str, object]:
     outcome = record["outcome_class"]
+    diagnostics = record["response_diagnostics_v1"]
     return {
         "bad_response": outcome in {"parse_error", "empty_response"},
         "parse_error": outcome == "parse_error",
         "empty_response": outcome == "empty_response",
-        "native_python_tool_call": outcome == "success_tool_call",
+        "envelope_success_tool_call": outcome == "success_tool_call",
+        "native_python_tool_call": _native_python_tool_call(diagnostics),
+        "native_python_call_count": int(
+            diagnostics["native_python_call_count"]),
+        "native_python_ast_valid": diagnostics[
+            "native_python_ast_valid"] is True,
+        "direct_action_syntax_present": diagnostics[
+            "direct_action_syntax_present"] is True,
+        "phase_appropriate_action": _phase_appropriate_action(
+            phase, diagnostics),
+        "text_fields_valid": diagnostics["text_fields_valid"] is True,
+        "reasoning_characters": int(diagnostics["reasoning_characters"]),
+        "content_characters": int(diagnostics["content_characters"]),
         "truncated": record["finish_reason"] == "length",
         "completion_tokens": int(record["usage"]["completion_tokens"]),
         "latency_seconds": float(record["latency_monotonic_seconds"]),
     }
 
 
+def _signed_character_summary(
+    rows: Sequence[dict[str, object]], key: str,
+) -> dict[str, object]:
+    invalid = sum(not bool(row["text_fields_valid"]) for row in rows)
+    if invalid:
+        return {
+            "available": False,
+            "reason": "one or more signed response text shapes are invalid",
+            "invalid_text_shape_count": invalid,
+            "basis": "signed_response_diagnostics_v1",
+        }
+    values = [float(row[key]) for row in rows]
+    return {
+        "available": True,
+        "total": int(sum(values)),
+        **_summary(values),
+        "basis": "signed_response_diagnostics_v1",
+    }
+
+
 def _arm_summary(rows: Sequence[dict[str, object]]) -> dict[str, object]:
     return {
         "response_count": len(rows),
-        "http_error": _unavailable(
-            "signed trace does not retain HTTP attempts or status codes"
-        ),
+        "http_error": {
+            "available": True,
+            "count": 0,
+            "rate": 0.0,
+            "basis": "signed_final_attempt_summary_v2",
+        },
         "parse_error": _rate([bool(row["parse_error"]) for row in rows]),
         "empty_response": _rate([bool(row["empty_response"]) for row in rows]),
-        "http_parse_empty": _unavailable(
-            "HTTP component is unsigned; parse-or-empty remains diagnostic only"
-        ),
+        "http_parse_empty": _rate([
+            bool(row["bad_response"]) for row in rows
+        ]),
+        "envelope_success_tool_call": _rate([
+            bool(row["envelope_success_tool_call"]) for row in rows
+        ]),
         "native_python_tool_call": _rate([
             bool(row["native_python_tool_call"]) for row in rows
         ]),
-        "phase_appropriate_action": _unavailable(
-            "signed trace does not classify Python calls as inspect or game action"
-        ),
+        "native_python_call_count": {
+            "available": True,
+            "total": sum(int(row["native_python_call_count"]) for row in rows),
+            **_summary([
+                float(row["native_python_call_count"]) for row in rows
+            ]),
+            "basis": "signed_response_diagnostics_v1",
+        },
+        "native_python_ast_valid": _rate([
+            bool(row["native_python_ast_valid"]) for row in rows
+        ]),
+        "direct_action_syntax_present": _rate([
+            bool(row["direct_action_syntax_present"]) for row in rows
+        ]),
+        "phase_appropriate_action": _rate([
+            bool(row["phase_appropriate_action"]) for row in rows
+        ]),
+        "text_fields_valid": _rate([
+            bool(row["text_fields_valid"]) for row in rows
+        ]),
         "markup_recovery": _unavailable(
             "signed trace contains no markup-recovery outcome class"
         ),
@@ -191,12 +269,10 @@ def _arm_summary(rows: Sequence[dict[str, object]]) -> dict[str, object]:
             "available": True,
             **_summary([float(row["latency_seconds"]) for row in rows]),
         },
-        "reasoning_characters": _unavailable(
-            "content-minimized trace does not retain reasoning text or character count"
-        ),
-        "content_characters": _unavailable(
-            "content-minimized trace does not retain content text or character count"
-        ),
+        "reasoning_characters": _signed_character_summary(
+            rows, "reasoning_characters"),
+        "content_characters": _signed_character_summary(
+            rows, "content_characters"),
     }
 
 
@@ -226,6 +302,34 @@ def _stratification_counts(
     }
 
 
+def _non_dominated_survivors(
+    comparisons: dict[str, dict[str, object]],
+    summaries: dict[str, dict[str, object]],
+) -> list[str]:
+    eligible = [
+        arm for arm in ARMS if arm != CONTROL_ARM
+        and comparisons[f"{arm}_vs_A"]["decision"] == "eligible_for_r2"
+    ]
+    survivors: list[str] = []
+    for arm in eligible:
+        tokens = float(summaries[arm]["completion_tokens"]["median"])
+        latency = float(summaries[arm]["latency_seconds"]["median"])
+        dominated = False
+        for other in eligible:
+            if other == arm:
+                continue
+            other_tokens = float(
+                summaries[other]["completion_tokens"]["median"])
+            other_latency = float(summaries[other]["latency_seconds"]["median"])
+            if (other_tokens <= tokens and other_latency <= latency
+                    and (other_tokens < tokens or other_latency < latency)):
+                dominated = True
+                break
+        if not dominated:
+            survivors.append(arm)
+    return survivors
+
+
 def _criterion_from_ucb(
     result: dict[str, object], *, threshold: float,
 ) -> dict[str, object]:
@@ -252,6 +356,13 @@ def _compare_arm(
         (
             float(row[CONTROL_ARM]["native_python_tool_call"]),
             float(row[arm]["native_python_tool_call"]),
+        )
+        for row in ordered
+    ], _mean_control_minus_candidate)
+    phase_action = _paired_bootstrap([
+        (
+            float(row[CONTROL_ARM]["phase_appropriate_action"]),
+            float(row[arm]["phase_appropriate_action"]),
         )
         for row in ordered
     ], _mean_control_minus_candidate)
@@ -295,21 +406,13 @@ def _compare_arm(
     )
 
     criteria: dict[str, dict[str, object]] = {
-        "http_parse_empty_regression": {
-            "status": "unavailable",
-            "threshold": 0.02,
-            "reason": "signed trace does not retain HTTP attempts or status codes",
-        },
+        "http_parse_empty_regression": _criterion_from_ucb(
+            bad, threshold=0.02),
         "native_python_tool_call_regression": _criterion_from_ucb(
             native, threshold=0.03
         ),
-        "phase_appropriate_action_regression": {
-            "status": "unavailable",
-            "threshold": 0.05,
-            "reason": (
-                "signed trace does not distinguish inspect calls from game actions"
-            ),
-        },
+        "phase_appropriate_action_regression": _criterion_from_ucb(
+            phase_action, threshold=0.05),
         "truncation": {
             "status": (
                 "kill" if float(arm_summary["truncation"]["rate"]) > 0.02
@@ -339,15 +442,7 @@ def _compare_arm(
             "observed_relative_change": p95_latency_change,
         },
     }
-    unavailable = [
-        name
-        for name, criterion in (
-            ("http_error", criteria["http_parse_empty_regression"]),
-            ("phase_appropriate_action",
-             criteria["phase_appropriate_action_regression"]),
-        )
-        if criterion["status"] == "unavailable"
-    ]
+    unavailable: list[str] = []
     kill = any(item["status"] == "kill" for item in criteria.values())
     efficiency_failed = any(
         criteria[name]["status"] != "pass"
@@ -358,8 +453,6 @@ def _compare_arm(
     )
     if kill:
         decision = "kill"
-    elif unavailable:
-        decision = "inconclusive_schema_gap"
     elif efficiency_failed:
         decision = "does_not_survive_efficiency_bar"
     else:
@@ -371,9 +464,7 @@ def _compare_arm(
         "paired_units": len(ordered),
         "parse_or_empty_regression_pp": bad,
         "native_python_tool_call_regression_pp": native,
-        "phase_appropriate_action_regression_pp": _unavailable(
-            "signed trace does not classify Python call semantics"
-        ),
+        "phase_appropriate_action_regression_pp": phase_action,
         "completion_token_median_improvement": token_improvement,
         "completion_token_median_improvement_ci95": completion_improvement_ci,
         "latency_median_improvement": latency_improvement,
@@ -411,7 +502,13 @@ def analyze_complete_trace(
         if arm not in ARMS:
             raise ReplayContractError("replay analysis is invalid")
         key = (str(order["prompt_id"]), int(order["seed"]))
-        projection = _row_projection(envelope["record"])
+        prompt = next(
+            item for item in manifest["corpus"]["ordered_prompts"]
+            if item["prompt_id"] == order["prompt_id"]
+        )
+        projection = _row_projection(
+            envelope["record"], phase=str(prompt["strata"]["phase"]),
+        )
         block = paired.setdefault(key, {})
         if arm in block:
             raise ReplayContractError("replay analysis is invalid")
@@ -427,13 +524,10 @@ def analyze_complete_trace(
         f"{arm}_vs_A": _compare_arm(arm, paired, summaries)
         for arm in ARMS if arm != CONTROL_ARM
     }
-    survivors = [
-        arm for arm in ARMS if arm != CONTROL_ARM
-        and comparisons[f"{arm}_vs_A"]["decision"] == "eligible_for_r2"
-    ]
+    survivors = _non_dominated_survivors(comparisons, summaries)
     return {
         "schema_version": ANALYSIS_SCHEMA_VERSION,
-        "analysis_protocol": "qwen38_r1_preregistered_v1",
+        "analysis_protocol": "qwen38_r1_preregistered_signed_diagnostics_v2",
         "validation": {
             "status": "complete_signed_trace_valid",
             "record_count": len(envelopes),
@@ -446,9 +540,24 @@ def analyze_complete_trace(
             "model_id": manifest["model_identity"]["model_id"],
         },
         "stratification": _stratification_counts(manifest, tuple(paired)),
+        "http_attempt_summary": {
+            "available": True,
+            "attempts": 120,
+            "successes": 120,
+            "errors": 0,
+            "next_sequence": 120,
+            "policy": "exactly_one_no_retry_abort_on_non_2xx",
+            "basis": "validated_signed_final_attempt_summary_v2",
+        },
         "arms": summaries,
         "comparisons": comparisons,
         "r2_survivors": survivors,
+        "diagnostic_limitations": {
+            "markup_recovery": _unavailable(
+                "signed diagnostics v1 intentionally omit markup recovery; "
+                "it is diagnostic and not a preregistered kill threshold"
+            ),
+        },
         "interpretation_limit": (
             "off-policy replay may eliminate broken arms but cannot select a "
             "behavioral winner"
