@@ -2,17 +2,22 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import http.server
+import importlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 
 import pytest
 
 from offkaggle import run_wave
 from offkaggle import test_qwen38_result_contract as result_fixtures
 import offkaggle.qwen38_replay_trace as replay
+import offkaggle.modal_vllm_serve_qwen38 as replay_serve
+from offkaggle import qwen38_replay_receipt as receipt_crypto
 from offkaggle.qwen38_replay_trace import (
     AtomicTraceLog,
     ReplayContractError,
@@ -34,6 +39,14 @@ TOKENIZER_SHA256 = "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229
 TEMPLATE_SHA256 = "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"
 RUN_CHALLENGE = "c" * 64
 CAPTURE_URL = "https://capture.example/v1"
+RECEIPT_PRIVATE_KEY_HEX = (
+    "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+)
+VALID_PNG_DATA_URL = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+    "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
 
 
 def _base_request(index: int = 0) -> dict[str, object]:
@@ -80,8 +93,9 @@ def _protected_corpus(count: int = 10) -> dict[str, object]:
     }
 
 
-def _manifest() -> dict[str, object]:
-    corpus = _protected_corpus()
+def _manifest_for_corpus(
+    corpus: dict[str, object], *, capture_url: str = CAPTURE_URL,
+) -> dict[str, object]:
     return build_replay_manifest(
         corpus,
         model_identity={
@@ -98,10 +112,15 @@ def _manifest() -> dict[str, object]:
             "corpus_sha256": canonical_json_sha256(corpus),
         },
         run_challenge_sha256=hashlib.sha256(bytes.fromhex(RUN_CHALLENGE)).hexdigest(),
-        endpoint_fingerprint_sha256=canonical_json_sha256({
-            "scheme": "https", "host": "capture.example", "port": 443, "path": "/v1",
-        }),
+        endpoint_fingerprint_sha256=canonical_json_sha256(
+            replay._endpoint_fingerprint(capture_url)),
+        receipt_public_key_v1=receipt_crypto.public_key_v1_from_private_hex(
+            RECEIPT_PRIVATE_KEY_HEX),
     )
+
+
+def _manifest() -> dict[str, object]:
+    return _manifest_for_corpus(_protected_corpus())
 
 
 def _request(arm_id: str = "A", *, prompt_index: int = 0, seed: int = 17) -> dict[str, object]:
@@ -142,19 +161,94 @@ def _response() -> dict[str, object]:
     }
 
 
+def _response_body(response: dict[str, object] | None = None) -> bytes:
+    return json.dumps(
+        _response() if response is None else response,
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode("ascii")
+
+
+def _session_authority(manifest: dict[str, object], session_id: str = "1" * 64):
+    return receipt_crypto.sign_document_v1(RECEIPT_PRIVATE_KEY_HEX, {
+        "schema_version": 1,
+        "domain": "arc3-qwen38-replay-session-v1",
+        "manifest_sha256": manifest["manifest_sha256"],
+        "run_challenge_sha256": manifest["run_challenge_sha256"],
+        "session_id": session_id,
+        "server_identity_sha256": manifest["server_identity_sha256"],
+        "receipt_public_key_sha256": canonical_json_sha256(
+            manifest["receipt_public_key_v1"]),
+        "expected_record_count": 120,
+    })
+
+
+def _expected_correlation(
+    manifest: dict[str, object], session_id: str, order_index: int,
+    request_sha256: str,
+) -> str:
+    return canonical_json_sha256({
+        "domain": "arc3-qwen38-request-correlation-v2",
+        "manifest_sha256": manifest["manifest_sha256"],
+        "run_challenge_sha256": manifest["run_challenge_sha256"],
+        "session_id": session_id,
+        "sequence": order_index,
+        "request_sha256": request_sha256,
+    })
+
+
+def _response_receipt(
+    manifest: dict[str, object], session_id: str, order_index: int,
+    request: dict[str, object], response_body: bytes,
+    append_capability: str = "e" * 64,
+):
+    response = json.loads(response_body)
+    request_sha256 = canonical_json_sha256(request)
+    choice = response["choices"][0]
+    trace_claims_sha256 = canonical_json_sha256({
+        "response_id": response["id"],
+        "choice_index": 0,
+        "raw_prompt_token_ids": response["prompt_token_ids"],
+        "raw_generated_token_ids": choice["token_ids"],
+        "finish_reason": choice["finish_reason"],
+        "usage": response["usage"],
+        "outcome_class": (
+            "success_tool_call" if choice["finish_reason"] == "tool_calls"
+            else "success_content"
+        ),
+    })
+    return receipt_crypto.sign_document_v1(RECEIPT_PRIVATE_KEY_HEX, {
+        "schema_version": 1,
+        "domain": "arc3-qwen38-response-receipt-v1",
+        "manifest_sha256": manifest["manifest_sha256"],
+        "run_challenge_sha256": manifest["run_challenge_sha256"],
+        "session_id": session_id,
+        "sequence": order_index,
+        "request_sha256": request_sha256,
+        "request_correlation_id": _expected_correlation(
+            manifest, session_id, order_index, request_sha256),
+        "response_id": response["id"],
+        "response_body_sha256": hashlib.sha256(response_body).hexdigest(),
+        "trace_claims_sha256": trace_claims_sha256,
+        "append_capability_sha256": hashlib.sha256(
+            bytes.fromhex(append_capability)).hexdigest(),
+        "server_identity_sha256": manifest["server_identity_sha256"],
+    })
+
+
 def _append_direct(
     *, log, manifest, order_index, request, response,
     latency_monotonic_seconds,
 ):
-    correlation = replay._correlation_id(
-        manifest["manifest_sha256"], manifest["run_challenge_sha256"],
-        order_index, canonical_json_sha256(request))
+    body = _response_body(response)
+    authority = _session_authority(manifest)
+    receipt = _response_receipt(
+        manifest, authority["payload"]["session_id"], order_index, request, body)
     return append_exact_trace_response(
         log=log, manifest=manifest, order_index=order_index,
-        request=request, response=response,
+        request=request, response_body=body,
         latency_monotonic_seconds=latency_monotonic_seconds,
-        run_challenge_sha256=manifest["run_challenge_sha256"],
-        request_correlation_id=correlation,
+        session_authority_v1=authority, response_receipt_v1=receipt,
+        append_capability="e" * 64,
         realized_server_identity_v1=_identity(),
     )
 
@@ -454,6 +548,8 @@ def test_manifest_binds_exact_corpus_identity_arms_seeds_order_and_server() -> N
         f"p-{index:02d}" for index in range(10)
     ]
     assert manifest["server_identity_sha256"] == canonical_json_sha256(_identity())
+    assert manifest["receipt_public_key_v1"] == receipt_crypto.public_key_v1_from_private_hex(
+        RECEIPT_PRIVATE_KEY_HEX)
     assert manifest["token_id_capture_authority"] == {
         "schema_version": 1,
         "authority_type": "audited_replay_token_ids_v1",
@@ -561,6 +657,7 @@ def test_external_parent_anchor_rejects_self_consistent_manifest_replacement(
         token_id_capture_authority=original["token_id_capture_authority"],
         run_challenge_sha256=original["run_challenge_sha256"],
         endpoint_fingerprint_sha256=original["endpoint_fingerprint_sha256"],
+        receipt_public_key_v1=original["receipt_public_key_v1"],
     )
     path = tmp_path / "manifest.json"
     path.write_text(json.dumps(replacement), encoding="utf-8")
@@ -695,10 +792,15 @@ def test_atomic_hash_chained_trace_round_trip_contains_only_allowlisted_evidence
         "raw_generated_token_ids", "finish_reason", "usage",
         "latency_monotonic_seconds", "seed", "realized_controls",
         "outcome_class", "authorized_request_sha256", "run_challenge_sha256",
-        "request_correlation_id",
+        "request_correlation_id", "session_id", "session_authority_v1",
+        "session_authority_sha256", "response_body_sha256",
+        "trace_claims_sha256", "response_receipt_v1", "response_receipt_sha256",
+        "append_capability_sha256",
     }
     encoded = json.dumps(records, sort_keys=True)
-    for forbidden in ("Authorization", "Bearer", "https://", "messages", "backend_exception"):
+    for forbidden in (
+        "Authorization", "Bearer", "https://", "messages", "backend_exception", "e" * 64,
+    ):
         assert forbidden not in encoded
 
 
@@ -804,51 +906,109 @@ def test_preflight_only_cli_validates_manifest_and_corpus_offline(tmp_path: Path
     }
 
 
-def test_capture_cli_accepts_protected_request_only_over_bounded_fd(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+def test_real_process_capture_all_uses_one_signed_session_for_all_120_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manifest = _manifest()
+    monkeypatch.setenv(
+        "ARC3_REPLAY_CHALLENGE_LEDGER", str(tmp_path / "server-ledger"))
+    response_count = 0
+    response_lock = threading.Lock()
+
+    class Upstream:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def __init__(self, body: bytes):
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self):
+            return self._body
+
+    def fake_upstream(*_args, **_kwargs):
+        nonlocal response_count
+        with response_lock:
+            response_count += 1
+            response = _response()
+            response["id"] = f"chatcmpl-process-{response_count:03d}"
+        return Upstream(_response_body(response))
+
+    monkeypatch.setattr(replay_serve.urllib.request, "urlopen", fake_upstream)
+    persistence_count = 0
+
+    def persist():
+        nonlocal persistence_count
+        persistence_count += 1
+
+    handler = replay_serve._auth_proxy_handler(
+        "process-token", _identity(),
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=persist,
+    )
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+    corpus = _protected_corpus()
+    manifest = _manifest_for_corpus(corpus, capture_url=endpoint)
     manifest_path = tmp_path / "manifest.json"
     corpus_path = tmp_path / "corpus.json"
+    trace_dir = tmp_path / "trace"
     create_replay_manifest(manifest_path, manifest)
-    corpus_path.write_text(json.dumps(_protected_corpus()), encoding="utf-8")
+    corpus_path.write_text(json.dumps(corpus), encoding="utf-8")
+    requests_document = {
+        "schema_version": 1,
+        "requests": [
+            {"prompt_id": f"p-{index:02d}", "request": _base_request(index)}
+            for index in range(10)
+        ],
+    }
+
     challenge_read, challenge_write = os.pipe()
     bearer_read, bearer_write = os.pipe()
-    request_read, request_write = os.pipe()
-    os.write(challenge_write, RUN_CHALLENGE.encode("ascii"))
-    os.write(bearer_write, b"memory-only-token")
-    os.write(request_write, json.dumps(_request_for_order(manifest, 0)).encode("utf-8"))
-    os.close(challenge_write)
-    os.close(bearer_write)
-    os.close(request_write)
-    observed = {}
+    requests_read, requests_write = os.pipe()
+    try:
+        os.write(challenge_write, RUN_CHALLENGE.encode("ascii"))
+        os.write(bearer_write, b"process-token")
+        os.write(requests_write, json.dumps(requests_document).encode("utf-8"))
+        os.close(challenge_write)
+        os.close(bearer_write)
+        os.close(requests_write)
+        completed = subprocess.run(
+            [
+                sys.executable, str(REPO / "offkaggle/qwen38_replay_trace.py"),
+                "--capture-all", "--manifest", str(manifest_path),
+                "--expected-manifest-sha256", manifest["manifest_sha256"],
+                "--corpus", str(corpus_path), "--trace-dir", str(trace_dir),
+                "--endpoint", endpoint,
+                "--run-challenge-fd", str(challenge_read),
+                "--bearer-token-fd", str(bearer_read),
+                "--requests-fd", str(requests_read),
+            ],
+            cwd=REPO, text=True, capture_output=True, check=False,
+            pass_fds=(challenge_read, bearer_read, requests_read),
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=5)
 
-    class FakeSession:
-        @classmethod
-        def from_paths(cls, **kwargs):
-            observed.update(kwargs)
-            return cls()
-
-        def capture(self, order_index, request):
-            observed["capture"] = (order_index, request)
-            return {"record_sha256": "a" * 64, "sequence": order_index}
-
-    monkeypatch.setattr(replay, "ReplayCaptureSession", FakeSession)
-    assert replay.main([
-        "--capture-order-index", "0",
-        "--manifest", str(manifest_path),
-        "--expected-manifest-sha256", manifest["manifest_sha256"],
-        "--corpus", str(corpus_path),
-        "--trace-dir", str(tmp_path / "trace"),
-        "--endpoint", CAPTURE_URL,
-        "--run-challenge-fd", str(challenge_read),
-        "--bearer-token-fd", str(bearer_read),
-        "--request-fd", str(request_read),
-    ]) == 0
-    assert observed["run_challenge"] == RUN_CHALLENGE
-    assert observed["bearer_token"] == "memory-only-token"
-    assert observed["capture"] == (0, _request_for_order(manifest, 0))
-    assert "synthetic-0" not in capsys.readouterr().out
+    assert completed.returncode == 0, completed.stderr
+    output = json.loads(completed.stdout)
+    assert output["status"] == "complete_externally_anchor_this_digest"
+    records = replay.validate_complete_trace(
+        trace_dir, manifest,
+        expected_final_commitment_sha256=output["final_commitment_sha256"],
+    )
+    assert [records[index]["sequence"] for index in (0, 1, 119)] == [0, 1, 119]
+    assert len({row["record"]["session_id"] for row in records}) == 1
+    assert response_count == 120
+    assert persistence_count == 121
 
 
 def _request_for_order(manifest: dict[str, object], order_index: int) -> dict[str, object]:
@@ -869,16 +1029,25 @@ def _capture_session(
     corpus_path.write_text(json.dumps(_protected_corpus()), encoding="utf-8")
     calls: list[tuple[str, str]] = []
 
-    def identity_transport(endpoint, bearer, correlation):
-        calls.append(("identity", correlation))
+    def identity_transport(endpoint, bearer, raw_challenge, manifest_sha256,
+                           server_identity_sha256):
+        calls.append(("identity", hashlib.sha256(
+            bytes.fromhex(raw_challenge)).hexdigest()))
         return {"identity": _identity() if identity is None else identity,
-                "correlation_id": correlation}
+                "session_authority_v1": _session_authority(manifest)}
 
-    def chat_transport(endpoint, bearer, correlation, request):
+    def chat_transport(endpoint, bearer, authority, sequence, correlation, request_body):
         calls.append(("chat", correlation))
         response = (_response() if response_factory is None
                     else response_factory(len([item for item in calls if item[0] == "chat"])))
-        return {"response": response, "correlation_id": correlation}
+        body = _response_body(response)
+        return {
+            "response_body": body,
+            "response_receipt_v1": _response_receipt(
+                manifest, authority["payload"]["session_id"], sequence,
+                json.loads(request_body), body),
+            "append_capability": "e" * 64,
+        }
 
     session = replay.ReplayCaptureSession.from_paths(
         manifest_path=manifest_path,
@@ -938,13 +1107,20 @@ def test_direct_append_rejects_correlation_not_derived_from_scheduled_request(
     manifest = _manifest()
     log = AtomicTraceLog(tmp_path / "trace", manifest["manifest_sha256"])
 
+    request = _request_for_order(manifest, 0)
+    body = _response_body()
+    authority = _session_authority(manifest)
+    receipt = _response_receipt(manifest, "1" * 64, 0, request, body)
+    receipt["payload"]["request_correlation_id"] = "f" * 64
+    receipt = receipt_crypto.sign_document_v1(
+        RECEIPT_PRIVATE_KEY_HEX, receipt["payload"])
     with pytest.raises(ReplayContractError):
         append_exact_trace_response(
             log=log, manifest=manifest, order_index=0,
-            request=_request_for_order(manifest, 0), response=_response(),
+            request=request, response_body=body,
             latency_monotonic_seconds=1.0,
-            run_challenge_sha256=manifest["run_challenge_sha256"],
-            request_correlation_id="f" * 64,
+            session_authority_v1=authority, response_receipt_v1=receipt,
+            append_capability="e" * 64,
             realized_server_identity_v1=_identity(),
         )
 
@@ -1038,6 +1214,35 @@ def test_complete_trace_rejects_coordinated_control_rewrite_even_with_new_anchor
         )
 
 
+def test_finalize_semantically_revalidates_all_120_rows_before_emitting_anchor(
+    tmp_path: Path,
+) -> None:
+    def unique(count: int):
+        response = _response()
+        response["id"] = f"chatcmpl-{count:03d}"
+        return response
+
+    manifest, session, _calls = _capture_session(tmp_path, response_factory=unique)
+    for index in range(120):
+        session.capture(index, _request_for_order(manifest, index))
+    last_path = tmp_path / "trace" / "000000000119.json"
+    envelope = json.loads(last_path.read_text())
+    envelope["record"]["seed"] += 1
+    envelope["record"]["record_id"] = canonical_json_sha256({
+        key: value for key, value in envelope["record"].items() if key != "record_id"
+    })
+    envelope["record_sha256"] = canonical_json_sha256(envelope["record"])
+    last_path.write_text(json.dumps(envelope), encoding="utf-8")
+    head_path = tmp_path / "trace" / "trace-head.json"
+    head = json.loads(head_path.read_text())
+    head["last_envelope_sha256"] = canonical_json_sha256(envelope)
+    head_path.write_text(json.dumps(head), encoding="utf-8")
+
+    with pytest.raises(ReplayContractError):
+        session.finalize()
+    assert not (tmp_path / "trace" / "trace-final.json").exists()
+
+
 @pytest.mark.parametrize("finish_reason", ["server says secret", "https://leak.invalid", "stop\nsecret"])
 def test_server_strings_and_strata_are_closed_leakage_channels(finish_reason: str) -> None:
     response = _response()
@@ -1057,7 +1262,7 @@ def test_public_synthetic_exact_schema_accepts_data_image_and_rejects_unknown_fi
         "messages": [{"role": "user", "content": [
             {"type": "text", "text": "public synthetic"},
             {"type": "image_url", "image_url": {
-                "url": "data:image/png;base64,iVBORw0KGgo=", "detail": "low",
+                "url": VALID_PNG_DATA_URL, "detail": "low",
             }},
         ]}],
     }
@@ -1124,6 +1329,7 @@ def test_safe_preflight_rejects_symlink_hardlink_and_sidecar_files(
 def test_outcome_is_derived_from_response_and_cannot_be_caller_overridden(tmp_path: Path) -> None:
     def tool_response(_count: int):
         response = _response()
+        response["choices"][0]["finish_reason"] = "tool_calls"
         response["choices"][0]["message"] = {
             "role": "assistant", "content": None,
             "tool_calls": [{"id": "call-1", "type": "function",
@@ -1153,16 +1359,30 @@ def test_capture_requires_matching_authenticated_identity_and_response_correlati
     corpus_path = tmp_path / "correlation-corpus.json"
     create_replay_manifest(manifest_path, manifest2)
     corpus_path.write_text(json.dumps(_protected_corpus()))
+    def identity_transport(endpoint, bearer, raw_challenge, manifest_sha, identity_sha):
+        return {"identity": _identity(),
+                "session_authority_v1": _session_authority(manifest2)}
+
+    def wrong_receipt_transport(
+        endpoint, bearer, authority, sequence, correlation, request_body,
+    ):
+        body = _response_body()
+        request = json.loads(request_body)
+        receipt = _response_receipt(
+            manifest2, authority["payload"]["session_id"], sequence, request, body)
+        receipt["payload"]["request_correlation_id"] = "f" * 64
+        return {"response_body": body, "response_receipt_v1":
+                receipt_crypto.sign_document_v1(
+                    RECEIPT_PRIVATE_KEY_HEX, receipt["payload"])}
+
     session2 = replay.ReplayCaptureSession.from_paths(
         manifest_path=manifest_path,
         expected_manifest_sha256=manifest2["manifest_sha256"],
         corpus_path=corpus_path, trace_dir=tmp_path / "correlation-trace",
         run_challenge=RUN_CHALLENGE, endpoint=CAPTURE_URL,
         bearer_token="in-memory-only",
-        identity_transport=lambda endpoint, bearer, correlation: {
-            "identity": _identity(), "correlation_id": correlation},
-        chat_transport=lambda endpoint, bearer, correlation, request: {
-            "response": _response(), "correlation_id": "f" * 64},
+        identity_transport=identity_transport,
+        chat_transport=wrong_receipt_transport,
     )
     with pytest.raises(ReplayContractError):
         session2.capture(0, _request_for_order(manifest2, 0))
@@ -1176,3 +1396,209 @@ def test_schedule_is_balanced_by_position() -> None:
     for arm in "ABCD":
         values = [counts[(arm, position)] for position in range(4)]
         assert max(values) - min(values) <= 1
+
+
+def _scored_tool() -> dict[str, object]:
+    return {
+        "type": "function",
+        "function": {
+            "name": "python",
+            "description": "Run bounded synthetic code.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "Synthetic code."},
+                },
+                "required": ["code"],
+            },
+        },
+    }
+
+
+def test_request_projection_accepts_real_scored_first_and_tool_continuation_shapes() -> None:
+    first = {
+        "model": "Qwen/Qwen3.8-27B-FP8",
+        "messages": [
+            {"role": "system", "content": "Synthetic system."},
+            {"role": "user", "content": [
+                {"type": "text", "text": "Inspect synthetic frame."},
+                {"type": "image_url", "image_url": {"url": (
+                    VALID_PNG_DATA_URL
+                )}},
+            ]},
+        ],
+        "tools": [_scored_tool()],
+        "tool_choice": "auto",
+    }
+    continuation = copy.deepcopy(first)
+    continuation["messages"].extend([
+        {
+            "role": "assistant",
+            "reasoning": "Synthetic reasoning.",
+            "content": None,
+            "tool_calls": [{
+                "id": "call-0001", "type": "function",
+                "function": {"name": "python", "arguments": "{\"code\":\"print(1)\"}"},
+            }],
+        },
+        {"role": "tool", "tool_call_id": "call-0001", "content": "synthetic result"},
+    ])
+
+    assert replay._validate_base_request(first) == first
+    assert replay._validate_base_request(continuation) == continuation
+
+
+def test_manifest_requires_exactly_ten_prompts_and_120_rows() -> None:
+    with pytest.raises(ReplayContractError):
+        _manifest_for_corpus(_protected_corpus(11))
+    assert len(_manifest()["request_order"]) == 120
+
+
+def test_png_validation_requires_complete_crc_checked_positive_bounded_image() -> None:
+    replay._validate_data_image(
+        VALID_PNG_DATA_URL
+    )
+    with pytest.raises(ReplayContractError):
+        replay._validate_data_image("data:image/png;base64,iVBORw0KGgo=")
+
+
+@pytest.mark.parametrize("secret_text", [
+    "Authorization: Bearer synthetic-credential",
+    "api_key=sk-synthetic-secret",
+    "password: synthetic-password",
+])
+def test_public_synthetic_message_policy_rejects_secret_bearing_strings(
+    secret_text: str,
+) -> None:
+    request = {"model": "Qwen/Qwen3.8-27B-FP8",
+               "messages": [{"role": "user", "content": secret_text}]}
+    with pytest.raises(ReplayContractError):
+        replay._validate_base_request(request, public_synthetic=True)
+
+
+def test_outcome_derivation_parses_tool_arguments_and_finish_reason_consistency() -> None:
+    malformed = _response()
+    malformed["choices"][0]["finish_reason"] = "tool_calls"
+    malformed["choices"][0]["message"] = {
+        "role": "assistant", "content": None,
+        "tool_calls": [{"id": "call-1", "type": "function",
+                        "function": {"name": "python", "arguments": "{"}}],
+    }
+    assert replay._derive_outcome_class(malformed) == "parse_error"
+
+    inconsistent = copy.deepcopy(malformed)
+    inconsistent["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = "{}"
+    inconsistent["choices"][0]["finish_reason"] = "stop"
+    assert replay._derive_outcome_class(inconsistent) == "parse_error"
+
+    truncated_empty = _response()
+    truncated_empty["choices"][0]["finish_reason"] = "length"
+    truncated_empty["choices"][0]["message"]["content"] = ""
+    assert replay._derive_outcome_class(truncated_empty) == "parse_error"
+
+    filtered_content = _response()
+    filtered_content["choices"][0]["finish_reason"] = "content_filter"
+    assert replay._derive_outcome_class(filtered_content) == "parse_error"
+
+
+def test_safe_read_rejects_symlinked_ancestor(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "document.json").write_text("{}", encoding="utf-8")
+    alias = tmp_path / "alias"
+    alias.symlink_to(real, target_is_directory=True)
+
+    with pytest.raises(ReplayContractError):
+        replay._strict_json_file(alias / "document.json")
+
+
+def test_safe_read_rejects_same_name_swap_after_fd_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "document.json"
+    path.write_text('{"a":1}', encoding="utf-8")
+    original_inode = path.stat().st_ino
+    real_read = os.read
+    swapped = False
+
+    def swapping_read(fd: int, count: int) -> bytes:
+        nonlocal swapped
+        data = real_read(fd, count)
+        if not swapped and os.fstat(fd).st_ino == original_inode:
+            swapped = True
+            path.rename(tmp_path / "old.json")
+            path.write_text('{"b":2}', encoding="utf-8")
+        return data
+
+    monkeypatch.setattr(os, "read", swapping_read)
+    with pytest.raises(ReplayContractError):
+        replay._strict_json_file(path)
+
+
+def test_ed25519_receipts_are_publicly_verifiable_and_mutation_fails() -> None:
+    receipts = importlib.import_module("offkaggle.qwen38_replay_receipt")
+    public_key = receipts.public_key_v1_from_private_hex(RECEIPT_PRIVATE_KEY_HEX)
+    payload = {
+        "schema_version": 1,
+        "domain": "arc3-qwen38-response-receipt-v1",
+        "sequence": 0,
+        "response_body_sha256": "a" * 64,
+    }
+    signed = receipts.sign_document_v1(RECEIPT_PRIVATE_KEY_HEX, payload)
+
+    assert receipts.verify_document_v1(public_key, signed) == payload
+    encoded = receipts.encode_header_document(signed)
+    assert receipts.decode_header_document(encoded) == signed
+    forged = copy.deepcopy(signed)
+    forged["payload"]["sequence"] = 1
+    with pytest.raises(ValueError):
+        receipts.verify_document_v1(public_key, forged)
+
+
+@pytest.mark.parametrize(
+    "attack", ["body", "signature", "sequence", "capability", "replay"])
+def test_direct_writer_rejects_unsigned_fabricated_or_replayed_response(
+    tmp_path: Path, attack: str,
+) -> None:
+    manifest = _manifest()
+    request = _request_for_order(manifest, 0)
+    body = _response_body()
+    authority = _session_authority(manifest)
+    receipt = _response_receipt(manifest, "1" * 64, 0, request, body)
+    if attack == "body":
+        changed = _response()
+        changed["prompt_token_ids"] = [99, 11, 12]
+        body = _response_body(changed)
+    elif attack == "signature":
+        receipt["signature_base64"] = "A" * 88
+    elif attack == "sequence":
+        receipt = _response_receipt(manifest, "1" * 64, 1, request, body)
+    append_capability = "d" * 64 if attack == "capability" else "e" * 64
+
+    log = AtomicTraceLog(tmp_path / "trace", manifest["manifest_sha256"])
+    if attack == "replay":
+        append_exact_trace_response(
+            log=log, manifest=manifest, order_index=0, request=request,
+            response_body=body, latency_monotonic_seconds=1.0,
+            session_authority_v1=authority, response_receipt_v1=receipt,
+            append_capability=append_capability,
+            realized_server_identity_v1=_identity(),
+        )
+        with pytest.raises(ReplayContractError):
+            append_exact_trace_response(
+                log=log, manifest=manifest, order_index=1,
+                request=_request_for_order(manifest, 1),
+                response_body=body, latency_monotonic_seconds=1.0,
+                session_authority_v1=authority, response_receipt_v1=receipt,
+                append_capability=append_capability,
+                realized_server_identity_v1=_identity(),
+            )
+    else:
+        with pytest.raises(ReplayContractError):
+            append_exact_trace_response(
+                log=log, manifest=manifest, order_index=0, request=request,
+                response_body=body, latency_monotonic_seconds=1.0,
+                session_authority_v1=authority, response_receipt_v1=receipt,
+                append_capability=append_capability,
+                realized_server_identity_v1=_identity(),
+            )

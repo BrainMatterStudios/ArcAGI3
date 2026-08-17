@@ -171,3 +171,164 @@ All checks passed!
   during an audited replay campaign.
 - No live endpoint comparison was performed; Task 7 remains responsible for
   the actual approved identity artifact and live gate.
+
+---
+
+# Task 6 report — round 2 authenticated persistent replay
+
+## Status and scope
+
+All round-2 critical and important findings are closed locally. The supported
+capture workflow is now a single persistent process that authenticates one
+server session, captures the exact 120-row schedule, semantically validates
+every row, and only then creates and prints the final commitment.
+
+This round changed only:
+
+- `offkaggle/qwen38_replay_receipt.py`
+- `offkaggle/qwen38_replay_trace.py`
+- `offkaggle/modal_vllm_serve_qwen38.py`
+- `offkaggle/test_qwen38_replay_trace.py`
+- `offkaggle/test_qwen38_server_identity.py`
+- this report
+
+No external network, GPU, Modal, Kaggle, deployment, secret rotation, or live
+volume operation was performed. The pre-existing dirty submission ledger,
+result directory, and harness artifacts were not modified or staged.
+
+## Round-2 closure
+
+### Persistent exact-120 capture
+
+- The per-row/finalize CLI was replaced with one `--capture-all` workflow.
+  Protected/default capture accepts one bounded inherited `--requests-fd`
+  document containing the exact ten prompt requests; it does not read them by
+  path or print their contents. The same authenticated session captures all
+  120 scheduled rows. A real subprocess test completes the production capture
+  coordination and finalization path.
+- R1 construction requires exactly ten prompt projections. The deterministic
+  schedule is exactly 10 prompts × 3 seeds × 4 arms = 120 rows. Finalization
+  runs the complete schedule, control, identity, correlation, signed-receipt,
+  uniqueness, and sequence validator before creating `trace-final.json`.
+  An off-schedule 120th row cannot produce an anchor.
+
+### Server-authenticated, artifact-verifiable receipts
+
+- A new Ed25519 receipt module uses canonical bounded JSON and strict signed
+  documents. The manifest carries the public verification key only; the
+  server private key is supplied at runtime through
+  `ARC3_REPLAY_RECEIPT_PRIVATE_KEY` and is never written into replay records.
+- The signed session authority binds a domain, manifest, one-shot challenge,
+  random session ID, server identity, receipt public key, and exact row count.
+  The signed per-response receipt binds a separate domain, session/challenge,
+  sequence, exact request digest/correlation, response ID, raw response-body
+  digest, trace/token claims digest, server identity, and a one-use append
+  capability digest.
+- The raw 256-bit append capability is returned only with the live response,
+  verified by the writer, and omitted from the trace. Consequently a copied
+  signed artifact alone cannot invoke the exported writer. Wrong signatures,
+  bodies, requests, correlations, identities, sequences, capabilities,
+  duplicate response receipts, in-run receipt replay, and second-session
+  challenge reuse all fail closed.
+
+### Scored request and outcome fidelity
+
+- Exact bounded request projection now supports the scored OpenAI shape:
+  system/user/assistant/tool roles, multimodal PNG user content, assistant
+  reasoning and tool calls, tool result linkage by `tool_call_id`, the exact
+  Python tool definition, and `tool_choice`. First-turn and continuation/tool
+  history fixtures are covered without protected content.
+- Text is bounded for size, control characters, JSON depth/node count, and
+  secret-bearing patterns. PNG data URLs are bounded and fully parsed through
+  chunk framing, CRC checks, a unique valid IHDR with positive bounded
+  dimensions, IDAT presence, and terminal IEND.
+- Tool-call arguments must parse as exact bounded JSON. Outcome derivation also
+  enforces finish-reason consistency for content, tool calls, empty output,
+  length, and content filtering. Malformed or inconsistent responses become
+  `parse_error`.
+
+### Filesystem and durability hardening
+
+- Every authorized path ancestor is checked as a real non-symlink directory.
+  File reads compare `lstat`, the opened descriptor, and a post-read `lstat`
+  for device, inode, type, link count, and size, while directory identity and
+  entries are rechecked. Symlinked ancestors, hardlinks, aliases, sidecars,
+  and same-name swaps are rejected.
+- The challenge/session ledger is safely opened, serialized with a lock, and
+  advanced by exact sequence. State and parent directory are fsynced before a
+  response is released. Production wiring explicitly calls
+  `hf_cache_vol.commit`; the local server test verifies 121 persistence-hook
+  calls (one session plus 120 responses), failure-closed behavior, row replay
+  rejection, and raw-challenge reuse rejection.
+- The final commitment binds ordered unique receipt hashes and the one signed
+  session authority in addition to the existing chain commitments.
+
+## Fresh RED evidence
+
+The new adversarial tests were first run against the round-1 implementation or
+the relevant partially hardened implementation:
+
+```text
+request-schema/PNG/secret-policy selection:
+8 failed, 1 passed, 71 deselected
+
+receipt module before implementation:
+1 failed
+
+direct writer fabrication/replay/capability attacks:
+5 failed
+
+signed server session before protocol support:
+1 failed
+
+semantic finalization before full validation:
+1 failed
+
+real production-process --capture-all workflow before CLI redesign:
+1 failed
+
+symlinked ledger ancestor before ancestor validation:
+1 failed
+
+inconsistent empty length outcome before derivation hardening:
+1 failed
+```
+
+Each selection was rerun green after its implementation. The real-process
+test alone completed in 5.84 seconds, and the combined replay/server suites
+completed with 127 passing tests.
+
+## Final GREEN and verification evidence
+
+The fresh complete regression command was:
+
+```text
+.venv/bin/python -m pytest -q \
+  offkaggle/test_qwen38_replay_trace.py \
+  offkaggle/test_qwen38_request_controls.py \
+  offkaggle/test_qwen38_result_contract.py \
+  offkaggle/test_qwen38_server_identity.py \
+  offkaggle/test_offkaggle.py
+407 passed in 30.48s
+```
+
+Fresh syntax, lint, and whitespace checks also passed:
+
+```text
+.venv/bin/python -m py_compile <five changed Python files>
+ruff check <five changed Python files>
+git diff --check
+All checks passed!
+```
+
+## Remaining operational facts
+
+- A real campaign must provision a server private key whose public key exactly
+  matches the approved manifest. No private key was generated for production,
+  persisted in this repository, rotated, or deployed by this task.
+- Restart durability is implemented through explicit Modal volume commit and
+  locally verified through the persistence-hook contract. A live Modal restart
+  was not exercised, so this report does not claim live infrastructure proof.
+- Existing artifacts remain replay-ineligible. A newly approved exact ten-
+  prompt corpus, fresh never-reused parent challenge, live authenticated
+  identity, and 120 fresh endpoint responses remain required for R1.

@@ -16,6 +16,8 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
+import sys
 import tempfile
 import threading
 import time
@@ -23,11 +25,20 @@ from typing import Callable, Mapping
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 try:
+    from qwen38_replay_receipt import (
+        decode_header_document, encode_header_document,
+        validate_public_key_v1, verify_document_v1,
+    )
     from qwen38_request_controls import RequestControls, request_controls_to_dict
     from run_wave import validated_server_identity_v1
 except ModuleNotFoundError:
+    from offkaggle.qwen38_replay_receipt import (
+        decode_header_document, encode_header_document,
+        validate_public_key_v1, verify_document_v1,
+    )
     from offkaggle.qwen38_request_controls import RequestControls, request_controls_to_dict
     from offkaggle.run_wave import validated_server_identity_v1
 
@@ -35,8 +46,8 @@ except ModuleNotFoundError:
 MANIFEST_SCHEMA_VERSION = 1
 TRACE_SCHEMA_VERSION = 1
 CAPTURE_PROTOCOL = "exact_vllm_token_ids_v1"
+REPLAY_PROMPT_COUNT = 10
 MAX_CORPUS_PROMPTS = 256
-MIN_REPLAY_PROMPTS = 10
 MAX_RAW_CORPUS_BYTES = 1_048_576
 MAX_IMAGES_PER_PROMPT = 4
 MAX_TOKEN_IDS_PER_ARRAY = 65_536
@@ -45,7 +56,7 @@ ZERO_SHA256 = "0" * 64
 _DIGEST_CHARS = frozenset("0123456789abcdef")
 _CORPUS_ROLES = frozenset({"protected", "default", "public_synthetic"})
 _OUTCOME_CLASSES = frozenset({
-    "success_content", "success_tool_call", "empty_response", "malformed_tool_call",
+    "success_content", "success_tool_call", "empty_response", "parse_error",
 })
 _FINISH_REASONS = frozenset({"stop", "length", "tool_calls", "content_filter"})
 _STRATA_KEYS = frozenset({"game", "turn", "prompt_length_quartile", "phase"})
@@ -55,6 +66,14 @@ _FORBIDDEN_RAW_KEYS = frozenset({
     "backend_exception", "exception", "traceback",
 })
 _SAFE_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
+_PUBLIC_SECRET_RE = re.compile(
+    r"(?i)(?:authorization\s*:|bearer\s+[A-Za-z0-9._~+/=-]+|"
+    r"api[_-]?key\s*[:=]|password\s*[:=]|sk-[A-Za-z0-9_-]{8,}|"
+    r"access[_-]?token\s*[:=])")
+_MAX_TEXT_CHARS = 131_072
+_MAX_JSON_DEPTH = 16
+_MAX_JSON_NODES = 2_048
+_MAX_PNG_DIMENSION = 8_192
 
 
 class ReplayContractError(ValueError):
@@ -160,10 +179,119 @@ def _validate_data_image(value: object) -> None:
         _fail()
     if not decoded.startswith(b"\x89PNG\r\n\x1a\n"):
         _fail()
+    offset = 8
+    chunk_index = 0
+    saw_idat = False
+    saw_iend = False
+    while offset < len(decoded):
+        if len(decoded) - offset < 12:
+            _fail()
+        length = struct.unpack(">I", decoded[offset:offset + 4])[0]
+        chunk_type = decoded[offset + 4:offset + 8]
+        end = offset + 12 + length
+        if (length > MAX_RAW_CORPUS_BYTES or end > len(decoded)
+                or len(chunk_type) != 4
+                or any(not (65 <= byte <= 90 or 97 <= byte <= 122)
+                       for byte in chunk_type)):
+            _fail()
+        data = decoded[offset + 8:offset + 8 + length]
+        supplied_crc = struct.unpack(">I", decoded[offset + 8 + length:end])[0]
+        if zlib.crc32(chunk_type + data) & 0xFFFFFFFF != supplied_crc:
+            _fail()
+        if chunk_index == 0:
+            if chunk_type != b"IHDR" or length != 13:
+                _fail()
+            width, height = struct.unpack(">II", data[:8])
+            bit_depth, color_type, compression, filtering, interlace = data[8:]
+            valid_depths = {
+                0: {1, 2, 4, 8, 16}, 2: {8, 16}, 3: {1, 2, 4, 8},
+                4: {8, 16}, 6: {8, 16},
+            }
+            if (not 1 <= width <= _MAX_PNG_DIMENSION
+                    or not 1 <= height <= _MAX_PNG_DIMENSION
+                    or color_type not in valid_depths
+                    or bit_depth not in valid_depths[color_type]
+                    or compression != 0 or filtering != 0
+                    or interlace not in {0, 1}):
+                _fail()
+        elif chunk_type == b"IHDR":
+            _fail()
+        if chunk_type == b"IDAT":
+            saw_idat = True
+        if chunk_type == b"IEND":
+            if length != 0 or end != len(decoded):
+                _fail()
+            saw_iend = True
+        elif saw_iend:
+            _fail()
+        offset = end
+        chunk_index += 1
+    if not saw_idat or not saw_iend or offset != len(decoded):
+        _fail()
 
 
-def _validate_message_content(value: object, *, role: str) -> int:
+def _validate_text(value: object, *, public_synthetic: bool, allow_empty: bool = True) -> str:
+    if (type(value) is not str or len(value) > _MAX_TEXT_CHARS
+            or (not allow_empty and not value)
+            or any(ord(char) < 32 and char not in "\t\n\r" for char in value)
+            or (public_synthetic and _PUBLIC_SECRET_RE.search(value))):
+        _fail()
+    return value
+
+
+def _validate_bounded_json(value: object, *, depth: int = 0, budget: list[int] | None = None) -> None:
+    if budget is None:
+        budget = [_MAX_JSON_NODES]
+    budget[0] -= 1
+    if budget[0] < 0 or depth > _MAX_JSON_DEPTH:
+        _fail()
+    if value is None or type(value) in {bool, int, str}:
+        if type(value) is str and len(value) > _MAX_TEXT_CHARS:
+            _fail()
+        return
+    if type(value) is float:
+        if not math.isfinite(value):
+            _fail()
+        return
+    if type(value) is list:
+        for item in value:
+            _validate_bounded_json(item, depth=depth + 1, budget=budget)
+        return
+    if type(value) is dict:
+        for key, item in value.items():
+            if type(key) is not str or len(key) > 256:
+                _fail()
+            _validate_bounded_json(item, depth=depth + 1, budget=budget)
+        return
+    _fail()
+
+
+def _validate_tool_call(value: object, *, public_synthetic: bool) -> str:
+    if (type(value) is not dict or set(value) != {"id", "type", "function"}
+            or not _is_safe_identifier(value.get("id"))
+            or value.get("type") != "function"
+            or type(value.get("function")) is not dict
+            or set(value["function"]) != {"name", "arguments"}
+            or value["function"].get("name") != "python"):
+        _fail()
+    arguments = _validate_text(
+        value["function"].get("arguments"), public_synthetic=public_synthetic,
+        allow_empty=False)
+    if len(arguments.encode("utf-8")) > 65_536:
+        _fail()
+    try:
+        parsed = json.loads(arguments, parse_constant=lambda _: _fail())
+    except (TypeError, ValueError, json.JSONDecodeError):
+        _fail()
+    _validate_bounded_json(parsed)
+    return value["id"]
+
+
+def _validate_message_content(
+    value: object, *, role: str, public_synthetic: bool,
+) -> int:
     if type(value) is str:
+        _validate_text(value, public_synthetic=public_synthetic)
         return 0
     if role != "user" or type(value) is not list or not value:
         _fail()
@@ -174,6 +302,7 @@ def _validate_message_content(value: object, *, role: str) -> int:
         if part["type"] == "text":
             if set(part) != {"type", "text"} or type(part.get("text")) is not str:
                 _fail()
+            _validate_text(part["text"], public_synthetic=public_synthetic)
         elif part["type"] == "image_url":
             if set(part) != {"type", "image_url"} or type(part.get("image_url")) is not dict:
                 _fail()
@@ -191,29 +320,96 @@ def _validate_message_content(value: object, *, role: str) -> int:
     return images
 
 
-def _validate_messages(value: object) -> int:
+def _validate_messages(value: object, *, public_synthetic: bool) -> int:
     if type(value) is not list or not value:
         _fail()
     images = 0
-    for message in value:
-        if (type(message) is not dict or set(message) != {"role", "content"}
-                or type(message.get("role")) is not str
-                or message["role"] not in {"system", "user"}):
+    pending_tool_calls: set[str] = set()
+    for index, message in enumerate(value):
+        if type(message) is not dict or type(message.get("role")) is not str:
             _fail()
-        images += _validate_message_content(message.get("content"), role=message["role"])
+        role = message["role"]
+        if role in {"system", "user"}:
+            if set(message) != {"role", "content"} or (role == "system" and index != 0):
+                _fail()
+            images += _validate_message_content(
+                message.get("content"), role=role, public_synthetic=public_synthetic)
+        elif role == "assistant":
+            allowed = {"role", "content", "reasoning", "tool_calls"}
+            if (not set(message).issubset(allowed) or set(message) == {"role"}
+                    or ("content" in message and message["content"] is not None
+                        and type(message["content"]) is not str)
+                    or ("reasoning" in message and type(message["reasoning"]) is not str)
+                    or ("tool_calls" in message and (
+                        type(message["tool_calls"]) is not list
+                        or not message["tool_calls"] or len(message["tool_calls"]) > 8))):
+                _fail()
+            for key in ("content", "reasoning"):
+                if type(message.get(key)) is str:
+                    _validate_text(message[key], public_synthetic=public_synthetic)
+            for call in message.get("tool_calls", []):
+                call_id = _validate_tool_call(call, public_synthetic=public_synthetic)
+                if call_id in pending_tool_calls:
+                    _fail()
+                pending_tool_calls.add(call_id)
+        elif role == "tool":
+            if (set(message) != {"role", "tool_call_id", "content"}
+                    or not _is_safe_identifier(message.get("tool_call_id"))
+                    or message["tool_call_id"] not in pending_tool_calls):
+                _fail()
+            _validate_text(message.get("content"), public_synthetic=public_synthetic)
+            pending_tool_calls.remove(message["tool_call_id"])
+        else:
+            _fail()
     if images > MAX_IMAGES_PER_PROMPT:
         _fail()
     return images
 
 
-def _validate_base_request(value: object) -> dict[str, object]:
+def _validate_tools(value: object, *, public_synthetic: bool) -> None:
+    if type(value) is not list or len(value) != 1:
+        _fail()
+    tool = value[0]
+    if (type(tool) is not dict or set(tool) != {"type", "function"}
+            or tool.get("type") != "function" or type(tool.get("function")) is not dict):
+        _fail()
+    function = tool["function"]
+    if (set(function) != {"name", "description", "parameters"}
+            or function.get("name") != "python"):
+        _fail()
+    _validate_text(function.get("description"), public_synthetic=public_synthetic)
+    parameters = function.get("parameters")
+    if (type(parameters) is not dict
+            or set(parameters) != {"type", "properties", "required"}
+            or parameters.get("type") != "object"
+            or type(parameters.get("properties")) is not dict
+            or set(parameters["properties"]) != {"code"}
+            or type(parameters["properties"].get("code")) is not dict
+            or set(parameters["properties"]["code"]) != {"type", "description"}
+            or parameters["properties"]["code"].get("type") != "string"
+            or parameters.get("required") != ["code"]):
+        _fail()
+    _validate_text(
+        parameters["properties"]["code"].get("description"),
+        public_synthetic=public_synthetic)
+
+
+def _validate_base_request(
+    value: object, *, public_synthetic: bool = False,
+) -> dict[str, object]:
     """Closed content-bearing request projection retained only in authorized input."""
-    if (type(value) is not dict or set(value) != {"model", "messages"}
+    if (type(value) is not dict
+            or set(value) not in ({"model", "messages"},
+                                  {"model", "messages", "tools", "tool_choice"})
             or any(type(key) is not str for key in value)
             or type(value.get("model")) is not str
             or value.get("model") != "Qwen/Qwen3.8-27B-FP8"):
         _fail()
-    _validate_messages(value.get("messages"))
+    _validate_messages(value.get("messages"), public_synthetic=public_synthetic)
+    if "tools" in value:
+        _validate_tools(value["tools"], public_synthetic=public_synthetic)
+        if value.get("tool_choice") != "auto":
+            _fail()
     return json.loads(_canonical_json_bytes(value))
 
 
@@ -222,11 +418,13 @@ def _request_projection(value: object) -> dict[str, object]:
         _fail()
     allowed = {
         "model", "messages", "stream", "return_token_ids", "chat_template_kwargs",
-        "temperature", "top_p", "top_k", "seed", "max_tokens",
+        "temperature", "top_p", "top_k", "seed", "max_tokens", "tools", "tool_choice",
     }
     if any(type(key) is not str or key not in allowed for key in value):
         _fail()
-    return _validate_base_request({"model": value.get("model"), "messages": value.get("messages")})
+    projection = {key: value[key] for key in ("model", "messages", "tools", "tool_choice")
+                  if key in value}
+    return _validate_base_request(projection)
 
 
 def validate_corpus_document(
@@ -261,7 +459,7 @@ def validate_corpus_document(
         _validate_strata(prompt.get("strata"))
         if role == "public_synthetic":
             request = prompt.get("request")
-            exact_request = _validate_base_request(request)
+            exact_request = _validate_base_request(request, public_synthetic=True)
             if canonical_json_sha256(exact_request) != prompt["request_sha256"]:
                 _fail()
     corpus_bytes = _canonical_json_bytes(value)
@@ -366,10 +564,11 @@ def build_replay_manifest(
     token_id_capture_authority: object | None = None,
     run_challenge_sha256: object = None,
     endpoint_fingerprint_sha256: object = None,
+    receipt_public_key_v1: object = None,
 ) -> dict[str, object]:
     corpus = validate_corpus_document(
         corpus_document, public_synthetic_authority=public_synthetic_authority)
-    if len(corpus["prompts"]) < MIN_REPLAY_PROMPTS:  # type: ignore[arg-type]
+    if len(corpus["prompts"]) != REPLAY_PROMPT_COUNT:  # type: ignore[arg-type]
         _fail()
     model = _validate_model_identity(model_identity)
     try:
@@ -386,6 +585,10 @@ def build_replay_manifest(
             or run_challenge_sha256 == ZERO_SHA256
             or not _is_digest(endpoint_fingerprint_sha256)
             or endpoint_fingerprint_sha256 == ZERO_SHA256):
+        _fail()
+    try:
+        receipt_public_key = validate_public_key_v1(receipt_public_key_v1)
+    except ValueError:
         _fail()
     if (type(token_id_capture_authority) is not dict
             or set(token_id_capture_authority) != {
@@ -413,6 +616,7 @@ def build_replay_manifest(
         "token_id_capture_authority": dict(token_id_capture_authority),
         "run_challenge_sha256": run_challenge_sha256,
         "endpoint_fingerprint_sha256": endpoint_fingerprint_sha256,
+        "receipt_public_key_v1": receipt_public_key,
         "seeds": exact_seeds,
         "request_order": _balanced_request_order(projected["ordered_prompts"], exact_seeds),
         "capture_contract": {
@@ -420,7 +624,7 @@ def build_replay_manifest(
             "server_token_source": "native_vllm_return_token_ids",
             "local_retokenization": "forbidden",
             "raw_content_policy": "public_synthetic_separate_authority_only",
-            "max_prompts": MAX_CORPUS_PROMPTS,
+            "exact_prompts": REPLAY_PROMPT_COUNT,
             "max_token_ids_per_array": MAX_TOKEN_IDS_PER_ARRAY,
         },
         "server_identity_v1": server,
@@ -440,7 +644,7 @@ def _validate_projected_corpus(value: object) -> dict[str, object]:
             or type(value.get("corpus_role")) is not str
             or value.get("corpus_role") not in _CORPUS_ROLES
             or type(value.get("ordered_prompts")) is not list
-            or not MIN_REPLAY_PROMPTS <= len(value["ordered_prompts"]) <= MAX_CORPUS_PROMPTS
+            or len(value["ordered_prompts"]) != REPLAY_PROMPT_COUNT
             or not _is_digest(value.get("corpus_sha256"))):
         _fail()
     ids: set[str] = set()
@@ -471,7 +675,7 @@ def _validate_manifest(value: object) -> dict[str, object]:
         "sampling_controls", "token_id_capture_authority", "seeds", "request_order",
         "capture_contract", "server_identity_v1",
         "server_identity_sha256", "run_challenge_sha256",
-        "endpoint_fingerprint_sha256", "manifest_sha256",
+        "endpoint_fingerprint_sha256", "receipt_public_key_v1", "manifest_sha256",
     }
     if (type(value) is not dict or set(value) != keys
             or any(type(key) is not str for key in value)
@@ -489,6 +693,10 @@ def _validate_manifest(value: object) -> dict[str, object]:
     if not _is_digest(supplied_digest) or canonical_json_sha256(unsigned) != supplied_digest:
         _fail()
     corpus = _validate_projected_corpus(value.get("corpus"))
+    try:
+        validate_public_key_v1(value.get("receipt_public_key_v1"))
+    except ValueError:
+        _fail()
     model = _validate_model_identity(value.get("model_identity"))
     seeds = _validate_seeds(value.get("seeds"))
     if not _exact_value(value.get("arms"), _traced_arms()):
@@ -521,7 +729,7 @@ def _validate_manifest(value: object) -> dict[str, object]:
         "server_token_source": "native_vllm_return_token_ids",
         "local_retokenization": "forbidden",
         "raw_content_policy": "public_synthetic_separate_authority_only",
-        "max_prompts": MAX_CORPUS_PROMPTS,
+        "exact_prompts": REPLAY_PROMPT_COUNT,
         "max_token_ids_per_array": MAX_TOKEN_IDS_PER_ARRAY,
     }
     if not _exact_value(value.get("capture_contract"), expected_capture):
@@ -532,8 +740,27 @@ def _validate_manifest(value: object) -> dict[str, object]:
     return json.loads(_canonical_json_bytes(value))
 
 
+def _validate_path_ancestors(path: Path) -> None:
+    absolute = Path(os.path.abspath(path))
+    for ancestor in reversed(absolute.parents):
+        try:
+            ancestor_stat = ancestor.lstat()
+        except OSError:
+            _fail()
+        if not stat.S_ISDIR(ancestor_stat.st_mode):
+            _fail()
+
+
+def _file_identity(value: os.stat_result) -> tuple[int, ...]:
+    return (
+        value.st_dev, value.st_ino, stat.S_IFMT(value.st_mode), value.st_size,
+        value.st_mtime_ns, value.st_ctime_ns, value.st_nlink,
+    )
+
+
 def _read_regular_file(path: Path, *, max_bytes: int = 8_388_608) -> bytes:
     try:
+        _validate_path_ancestors(path)
         before = path.lstat()
         if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
                 or before.st_size < 0 or before.st_size > max_bytes):
@@ -542,10 +769,8 @@ def _read_regular_file(path: Path, *, max_bytes: int = 8_388_608) -> bytes:
         fd = os.open(path, flags)
         try:
             opened = os.fstat(fd)
-            identity = (opened.st_dev, opened.st_ino, opened.st_size,
-                        opened.st_mtime_ns, opened.st_ctime_ns, opened.st_nlink)
-            expected = (before.st_dev, before.st_ino, before.st_size,
-                        before.st_mtime_ns, before.st_ctime_ns, before.st_nlink)
+            identity = _file_identity(opened)
+            expected = _file_identity(before)
             if identity != expected or not stat.S_ISREG(opened.st_mode):
                 _fail()
             chunks: list[bytes] = []
@@ -559,8 +784,12 @@ def _read_regular_file(path: Path, *, max_bytes: int = 8_388_608) -> bytes:
                 if total > max_bytes:
                     _fail()
             after = os.fstat(fd)
-            if ((after.st_dev, after.st_ino, after.st_size,
-                 after.st_mtime_ns, after.st_ctime_ns, after.st_nlink) != identity):
+            after_path = path.lstat()
+            _validate_path_ancestors(path)
+            if (_file_identity(after) != identity
+                    or _file_identity(after_path) != identity
+                    or not stat.S_ISREG(after_path.st_mode)
+                    or after_path.st_nlink != 1):
                 _fail()
             return b"".join(chunks)
         finally:
@@ -604,6 +833,7 @@ def _write_all(fd: int, data: bytes) -> None:
 
 def _atomic_create(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    _validate_path_ancestors(path)
     fd, raw_temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".partial", dir=path.parent)
     temp_path = Path(raw_temp)
     try:
@@ -612,7 +842,9 @@ def _atomic_create(path: Path, data: bytes) -> None:
         os.close(fd)
         fd = -1
         os.link(temp_path, path)
-        directory_fd = os.open(path.parent, os.O_RDONLY)
+        directory_fd = os.open(
+            path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0))
         try:
             os.fsync(directory_fd)
         finally:
@@ -628,6 +860,7 @@ def _atomic_create(path: Path, data: bytes) -> None:
 
 def _atomic_replace(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    _validate_path_ancestors(path)
     fd, raw_temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".partial", dir=path.parent)
     temp_path = Path(raw_temp)
     try:
@@ -636,7 +869,9 @@ def _atomic_replace(path: Path, data: bytes) -> None:
         os.close(fd)
         fd = -1
         os.replace(temp_path, path)
-        directory_fd = os.open(path.parent, os.O_RDONLY)
+        directory_fd = os.open(
+            path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0))
         try:
             os.fsync(directory_fd)
         finally:
@@ -721,25 +956,110 @@ def _derive_outcome_class(response_payload: object) -> str:
     choices = response_payload.get("choices")
     if type(choices) is not list or len(choices) != 1 or type(choices[0]) is not dict:
         _fail()
-    message = choices[0].get("message")
+    choice = choices[0]
+    finish_reason = choice.get("finish_reason")
+    if finish_reason not in _FINISH_REASONS:
+        _fail()
+    message = choice.get("message")
     if type(message) is not dict:
-        return "empty_response"
+        return "parse_error" if finish_reason == "tool_calls" else "empty_response"
     tool_calls = message.get("tool_calls")
     if tool_calls is not None:
-        if type(tool_calls) is not list or not tool_calls:
-            return "malformed_tool_call"
+        if type(tool_calls) is not list or not tool_calls or finish_reason != "tool_calls":
+            return "parse_error"
         for call in tool_calls:
-            if (type(call) is not dict or set(call) != {"id", "type", "function"}
-                    or not _is_safe_identifier(call.get("id"))
-                    or call.get("type") != "function"
-                    or type(call.get("function")) is not dict
-                    or set(call["function"]) != {"name", "arguments"}
-                    or call["function"].get("name") != "python"
-                    or type(call["function"].get("arguments")) is not str):
-                return "malformed_tool_call"
+            try:
+                _validate_tool_call(call, public_synthetic=False)
+            except ReplayContractError:
+                return "parse_error"
         return "success_tool_call"
+    if finish_reason == "tool_calls":
+        return "parse_error"
     content = message.get("content")
-    return "success_content" if type(content) is str and bool(content) else "empty_response"
+    has_content = type(content) is str and bool(content)
+    if finish_reason == "length":
+        return "success_content" if has_content else "parse_error"
+    if finish_reason == "content_filter":
+        return "parse_error" if has_content else "empty_response"
+    return "success_content" if has_content else "empty_response"
+
+
+def _trace_claims_sha256(token_evidence: Mapping[str, object], outcome_class: str) -> str:
+    return canonical_json_sha256({
+        "response_id": token_evidence["response_id"],
+        "choice_index": token_evidence["choice_index"],
+        "raw_prompt_token_ids": token_evidence["raw_prompt_token_ids"],
+        "raw_generated_token_ids": token_evidence["raw_generated_token_ids"],
+        "finish_reason": token_evidence["finish_reason"],
+        "usage": token_evidence["usage"],
+        "outcome_class": outcome_class,
+    })
+
+
+def response_trace_claims_sha256(response_payload: object) -> str:
+    """Server/client shared digest of the exact content-minimized response claims."""
+    synthetic_request = {"stream": False, "return_token_ids": True}
+    evidence = extract_exact_vllm_token_ids(synthetic_request, response_payload)
+    return _trace_claims_sha256(evidence, _derive_outcome_class(response_payload))
+
+
+def _verified_session_payload(
+    manifest: dict[str, object], authority: object,
+) -> dict[str, object]:
+    try:
+        payload = verify_document_v1(manifest["receipt_public_key_v1"], authority)
+    except ValueError:
+        _fail()
+    keys = {
+        "schema_version", "domain", "manifest_sha256", "run_challenge_sha256",
+        "session_id", "server_identity_sha256", "receipt_public_key_sha256",
+        "expected_record_count",
+    }
+    if (set(payload) != keys or payload.get("schema_version") != 1
+            or payload.get("domain") != "arc3-qwen38-replay-session-v1"
+            or payload.get("manifest_sha256") != manifest["manifest_sha256"]
+            or payload.get("run_challenge_sha256") != manifest["run_challenge_sha256"]
+            or not _is_digest(payload.get("session_id"))
+            or payload.get("server_identity_sha256") != manifest["server_identity_sha256"]
+            or payload.get("receipt_public_key_sha256")
+            != canonical_json_sha256(manifest["receipt_public_key_v1"])
+            or type(payload.get("expected_record_count")) is not int
+            or payload.get("expected_record_count") != REPLAY_PROMPT_COUNT * 3 * 4):
+        _fail()
+    return payload
+
+
+def _verified_response_receipt_payload(
+    manifest: dict[str, object], authority_payload: dict[str, object],
+    receipt: object, *, sequence: int, request_sha256: str,
+    request_correlation_id: str, response_id: str, response_body_sha256: str,
+    trace_claims_sha256: str, append_capability_sha256: str,
+) -> dict[str, object]:
+    try:
+        payload = verify_document_v1(manifest["receipt_public_key_v1"], receipt)
+    except ValueError:
+        _fail()
+    keys = {
+        "schema_version", "domain", "manifest_sha256", "run_challenge_sha256",
+        "session_id", "sequence", "request_sha256", "request_correlation_id",
+        "response_id", "response_body_sha256", "trace_claims_sha256",
+        "append_capability_sha256", "server_identity_sha256",
+    }
+    if (set(payload) != keys or payload.get("schema_version") != 1
+            or payload.get("domain") != "arc3-qwen38-response-receipt-v1"
+            or payload.get("manifest_sha256") != manifest["manifest_sha256"]
+            or payload.get("run_challenge_sha256") != manifest["run_challenge_sha256"]
+            or payload.get("session_id") != authority_payload["session_id"]
+            or type(payload.get("sequence")) is not int or payload.get("sequence") != sequence
+            or payload.get("request_sha256") != request_sha256
+            or payload.get("request_correlation_id") != request_correlation_id
+            or payload.get("response_id") != response_id
+            or payload.get("response_body_sha256") != response_body_sha256
+            or payload.get("trace_claims_sha256") != trace_claims_sha256
+            or payload.get("append_capability_sha256") != append_capability_sha256
+            or payload.get("server_identity_sha256") != manifest["server_identity_sha256"]):
+        _fail()
+    return payload
 
 
 def _validate_realized_controls(value: object) -> dict[str, object]:
@@ -771,7 +1091,10 @@ def _validate_trace_record(value: object) -> dict[str, object]:
         "server_identity_sha256", "raw_prompt_token_ids", "raw_generated_token_ids",
         "finish_reason", "usage", "latency_monotonic_seconds", "seed",
         "realized_controls", "outcome_class", "run_challenge_sha256",
-        "request_correlation_id",
+        "request_correlation_id", "session_id", "session_authority_v1",
+        "session_authority_sha256", "response_body_sha256",
+        "trace_claims_sha256", "response_receipt_v1", "response_receipt_sha256",
+        "append_capability_sha256",
     }
     if (type(value) is not dict or set(value) != keys
             or any(type(key) is not str for key in value)
@@ -787,6 +1110,12 @@ def _validate_trace_record(value: object) -> dict[str, object]:
             or not _is_digest(value.get("server_identity_sha256"))
             or not _is_digest(value.get("run_challenge_sha256"))
             or not _is_digest(value.get("request_correlation_id"))
+            or not _is_digest(value.get("session_id"))
+            or not _is_digest(value.get("session_authority_sha256"))
+            or not _is_digest(value.get("response_body_sha256"))
+            or not _is_digest(value.get("trace_claims_sha256"))
+            or not _is_digest(value.get("response_receipt_sha256"))
+            or not _is_digest(value.get("append_capability_sha256"))
             or type(value.get("finish_reason")) is not str
             or value.get("finish_reason") not in _FINISH_REASONS
             or type(value.get("latency_monotonic_seconds")) is not float
@@ -795,6 +1124,13 @@ def _validate_trace_record(value: object) -> dict[str, object]:
             or type(value.get("seed")) is not int or value["seed"] < 0
             or type(value.get("outcome_class")) is not str
             or value.get("outcome_class") not in _OUTCOME_CLASSES):
+        _fail()
+    if (type(value.get("session_authority_v1")) is not dict
+            or canonical_json_sha256(value["session_authority_v1"])
+            != value["session_authority_sha256"]
+            or type(value.get("response_receipt_v1")) is not dict
+            or canonical_json_sha256(value["response_receipt_v1"])
+            != value["response_receipt_sha256"]):
         _fail()
     _exact_token_array(value.get("raw_prompt_token_ids"))
     _exact_token_array(value.get("raw_generated_token_ids"))
@@ -808,6 +1144,15 @@ def _validate_trace_record(value: object) -> dict[str, object]:
     total = _exact_nonnegative_int(usage.get("total_tokens"))
     if (p != len(value["raw_prompt_token_ids"])
             or c != len(value["raw_generated_token_ids"]) or total != p + c):
+        _fail()
+    if _trace_claims_sha256({
+        "response_id": value["response_id"],
+        "choice_index": value["choice_index"],
+        "raw_prompt_token_ids": value["raw_prompt_token_ids"],
+        "raw_generated_token_ids": value["raw_generated_token_ids"],
+        "finish_reason": value["finish_reason"],
+        "usage": value["usage"],
+    }, value["outcome_class"]) != value["trace_claims_sha256"]:
         _fail()
     _validate_realized_controls(value.get("realized_controls"))
     unsigned = {key: item for key, item in value.items() if key != "record_id"}
@@ -845,6 +1190,7 @@ def _validate_head(value: object, manifest_sha256: str) -> dict[str, object]:
 def _read_trace(
     trace_dir: Path, manifest_sha256: str, *, allow_final: bool = False,
 ) -> list[dict[str, object]]:
+    _validate_path_ancestors(trace_dir / "trace-head.json")
     try:
         directory_stat = trace_dir.lstat()
     except OSError:
@@ -915,6 +1261,7 @@ class AtomicTraceLog:
         self.trace_dir = Path(trace_dir)
         self.manifest_sha256 = manifest_sha256
         self._lock = threading.Lock()
+        _validate_path_ancestors(self.trace_dir)
         self.trace_dir.mkdir(parents=True, exist_ok=True)
         if not stat.S_ISDIR(self.trace_dir.lstat().st_mode):
             _fail()
@@ -954,23 +1301,35 @@ class AtomicTraceLog:
             _atomic_replace(_head_path(self.trace_dir), _canonical_json_bytes(head) + b"\n")
             return json.loads(_canonical_json_bytes(envelope))
 
-    def finalize(self, *, expected_record_count: int, run_challenge_sha256: str) -> dict[str, object]:
+    def finalize(self, *, manifest: object) -> dict[str, object]:
+        exact_manifest = _validate_manifest(manifest)
+        if exact_manifest["manifest_sha256"] != self.manifest_sha256:
+            _fail()
         with self._lock:
             envelopes = _read_trace(self.trace_dir, self.manifest_sha256)
-            if len(envelopes) != expected_record_count:
+            expected_record_count = REPLAY_PROMPT_COUNT * 3 * 4
+            if (len(envelopes) != expected_record_count
+                    or len(exact_manifest["request_order"]) != expected_record_count):
                 _fail()
+            _validate_schedule_envelopes(envelopes, exact_manifest)
             response_ids = [envelope["record"]["response_id"] for envelope in envelopes]
             if len(response_ids) != len(set(response_ids)):
                 _fail()
             unsigned: dict[str, object] = {
                 "schema_version": 1,
                 "manifest_sha256": self.manifest_sha256,
-                "run_challenge_sha256": run_challenge_sha256,
+                "run_challenge_sha256": exact_manifest["run_challenge_sha256"],
                 "record_count": expected_record_count,
                 "last_envelope_sha256": (
                     canonical_json_sha256(envelopes[-1]) if envelopes
                     else self.manifest_sha256),
                 "response_ids_sha256": canonical_json_sha256(response_ids),
+                "response_receipts_sha256": canonical_json_sha256([
+                    envelope["record"]["response_receipt_sha256"]
+                    for envelope in envelopes
+                ]),
+                "session_authority_sha256": envelopes[0]["record"][
+                    "session_authority_sha256"],
             }
             commitment = dict(unsigned)
             commitment["final_commitment_sha256"] = canonical_json_sha256(unsigned)
@@ -983,9 +1342,9 @@ class AtomicTraceLog:
 
 def append_exact_trace_response(
     *, log: AtomicTraceLog, manifest: object, order_index: object,
-    request: object, response: object, latency_monotonic_seconds: object,
-    run_challenge_sha256: object, request_correlation_id: object,
-    realized_server_identity_v1: object,
+    request: object, response_body: object, latency_monotonic_seconds: object,
+    session_authority_v1: object, response_receipt_v1: object,
+    append_capability: object, realized_server_identity_v1: object,
 ) -> dict[str, object]:
     exact_manifest = _validate_manifest(manifest)
     if (log.manifest_sha256 != exact_manifest["manifest_sha256"]
@@ -995,8 +1354,11 @@ def append_exact_trace_response(
             or type(latency_monotonic_seconds) is bool
             or not math.isfinite(float(latency_monotonic_seconds))
             or float(latency_monotonic_seconds) < 0
-            or run_challenge_sha256 != exact_manifest["run_challenge_sha256"]
-            or not _is_digest(request_correlation_id)):
+            or type(response_body) is not bytes
+            or not 0 < len(response_body) <= 8_388_608
+            or type(append_capability) is not str
+            or len(append_capability) != 64
+            or not set(append_capability).issubset(_DIGEST_CHARS)):
         _fail()
     try:
         realized_identity = validated_server_identity_v1(realized_server_identity_v1)
@@ -1006,6 +1368,7 @@ def append_exact_trace_response(
             or canonical_json_sha256(realized_identity)
             != exact_manifest["server_identity_sha256"]):
         _fail()
+    authority_payload = _verified_session_payload(exact_manifest, session_authority_v1)
     order = exact_manifest["request_order"][order_index]
     arm = next(item for item in exact_manifest["arms"] if item["arm_id"] == order["arm_id"])
     control = arm["request_controls_v1"]
@@ -1024,7 +1387,7 @@ def append_exact_trace_response(
     request_sha256 = canonical_json_sha256(request)
     expected_correlation = _correlation_id(
         exact_manifest["manifest_sha256"], exact_manifest["run_challenge_sha256"],
-        order_index, request_sha256)
+        authority_payload["session_id"], order_index, request_sha256)
     if (not _exact_value(nested, expected_nested)
             or "reasoning_effort" in request
             or ("max_tokens" in request) is not (cap is not None)
@@ -1038,15 +1401,36 @@ def append_exact_trace_response(
             or request.get("top_p") != expected_sampling["top_p"]
             or type(request.get("top_k")) is not int
             or request.get("top_k") != expected_sampling["top_k"]
-            or canonical_json_sha256(projection) != prompt["request_sha256"]
-            or request_correlation_id != expected_correlation):
+            or canonical_json_sha256(projection) != prompt["request_sha256"]):
+        _fail()
+    try:
+        response = json.loads(
+            response_body.decode("utf-8"), parse_constant=lambda _: _fail())
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
         _fail()
     token_evidence = extract_exact_vllm_token_ids(request, response)
-    existing = _read_trace(log.trace_dir, log.manifest_sha256)
-    if any(envelope["record"]["response_id"] == token_evidence["response_id"]
-           for envelope in existing):
-        _fail()
     outcome_class = _derive_outcome_class(response)
+    trace_claims_sha256 = _trace_claims_sha256(token_evidence, outcome_class)
+    response_body_sha256 = hashlib.sha256(response_body).hexdigest()
+    append_capability_sha256 = hashlib.sha256(
+        bytes.fromhex(append_capability)).hexdigest()
+    _verified_response_receipt_payload(
+        exact_manifest, authority_payload, response_receipt_v1,
+        sequence=order_index, request_sha256=request_sha256,
+        request_correlation_id=expected_correlation,
+        response_id=token_evidence["response_id"],
+        response_body_sha256=response_body_sha256,
+        trace_claims_sha256=trace_claims_sha256,
+        append_capability_sha256=append_capability_sha256,
+    )
+    existing = _read_trace(log.trace_dir, log.manifest_sha256)
+    receipt_sha256 = canonical_json_sha256(response_receipt_v1)
+    if any(
+        envelope["record"]["response_id"] == token_evidence["response_id"]
+        or envelope["record"]["response_receipt_sha256"] == receipt_sha256
+        for envelope in existing
+    ):
+        _fail()
     record: dict[str, object] = {
         "trace_schema_version": TRACE_SCHEMA_VERSION,
         "record_id": ZERO_SHA256,
@@ -1057,8 +1441,16 @@ def append_exact_trace_response(
         "authorized_request_sha256": prompt["request_sha256"],
         "request_controls_sha256": canonical_json_sha256(control),
         "server_identity_sha256": exact_manifest["server_identity_sha256"],
-        "run_challenge_sha256": run_challenge_sha256,
-        "request_correlation_id": request_correlation_id,
+        "run_challenge_sha256": exact_manifest["run_challenge_sha256"],
+        "request_correlation_id": expected_correlation,
+        "session_id": authority_payload["session_id"],
+        "session_authority_v1": session_authority_v1,
+        "session_authority_sha256": canonical_json_sha256(session_authority_v1),
+        "response_body_sha256": response_body_sha256,
+        "trace_claims_sha256": trace_claims_sha256,
+        "append_capability_sha256": append_capability_sha256,
+        "response_receipt_v1": response_receipt_v1,
+        "response_receipt_sha256": receipt_sha256,
         "raw_prompt_token_ids": token_evidence["raw_prompt_token_ids"],
         "raw_generated_token_ids": token_evidence["raw_generated_token_ids"],
         "finish_reason": token_evidence["finish_reason"],
@@ -1082,12 +1474,14 @@ def append_exact_trace_response(
 
 def _correlation_id(
     manifest_sha256: str, run_challenge_sha256: str,
-    order_index: int | str, request_sha256: str,
+    session_id: str, order_index: int, request_sha256: str,
 ) -> str:
     return canonical_json_sha256({
+        "domain": "arc3-qwen38-request-correlation-v2",
         "manifest_sha256": manifest_sha256,
         "run_challenge_sha256": run_challenge_sha256,
-        "order_index": order_index,
+        "session_id": session_id,
+        "sequence": order_index,
         "request_sha256": request_sha256,
     })
 
@@ -1130,37 +1524,54 @@ def _validate_request_before_network(
     return canonical_json_sha256(request)
 
 
-def _http_identity_transport(endpoint: str, bearer: str, correlation: str) -> dict[str, object]:
+def _http_identity_transport(
+    endpoint: str, bearer: str, raw_challenge: str,
+    manifest_sha256: str, server_identity_sha256: str,
+) -> dict[str, object]:
     request = urllib.request.Request(
         endpoint.rstrip("/") + "/identity", method="GET",
-        headers={"Authorization": f"Bearer {bearer}",
-                 "X-ARC3-Replay-Challenge": correlation},
+        headers={
+            "Authorization": f"Bearer {bearer}",
+            "X-ARC3-Run-Challenge": raw_challenge,
+            "X-ARC3-Manifest-SHA256": manifest_sha256,
+            "X-ARC3-Server-Identity-SHA256": server_identity_sha256,
+        },
     )
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             payload = json.loads(response.read())
-            echoed = response.headers.get("X-ARC3-Replay-Challenge")
+            authority = decode_header_document(
+                response.headers.get("X-ARC3-Replay-Session"))
     except Exception:  # noqa: BLE001 - generic boundary must not leak backend details
         _fail()
-    return {"identity": payload, "correlation_id": echoed}
+    return {"identity": payload, "session_authority_v1": authority}
 
 
 def _http_chat_transport(
-    endpoint: str, bearer: str, correlation: str, request_payload: dict[str, object],
+    endpoint: str, bearer: str, session_authority_v1: dict[str, object],
+    sequence: int, correlation: str, request_body: bytes,
 ) -> dict[str, object]:
     request = urllib.request.Request(
         endpoint.rstrip("/") + "/chat/completions", method="POST",
-        data=_canonical_json_bytes(request_payload),
+        data=request_body,
         headers={"Authorization": f"Bearer {bearer}", "Content-Type": "application/json",
-                 "X-ARC3-Replay-Challenge": correlation},
+                 "X-ARC3-Replay-Session": encode_header_document(session_authority_v1),
+                 "X-ARC3-Sequence": str(sequence),
+                 "X-ARC3-Request-SHA256": hashlib.sha256(request_body).hexdigest(),
+                 "X-ARC3-Request-Correlation": correlation},
     )
     try:
         with urllib.request.urlopen(request, timeout=900) as response:
-            payload = json.loads(response.read())
-            echoed = response.headers.get("X-ARC3-Replay-Challenge")
+            response_body = response.read()
+            receipt = decode_header_document(
+                response.headers.get("X-ARC3-Response-Receipt"))
+            append_capability = response.headers.get("X-ARC3-Append-Capability")
     except Exception:  # noqa: BLE001 - generic boundary must not leak backend details
         _fail()
-    return {"response": payload, "correlation_id": echoed}
+    return {
+        "response_body": response_body, "response_receipt_v1": receipt,
+        "append_capability": append_capability,
+    }
 
 
 class ReplayCaptureSession:
@@ -1205,7 +1616,7 @@ class ReplayCaptureSession:
         return cls(
             manifest=manifest, corpus=corpus, log=log,
             endpoint=endpoint, bearer_token=bearer_token,
-            challenge_digest=challenge_digest,
+            run_challenge=run_challenge, challenge_digest=challenge_digest,
             identity_transport=identity_transport or _http_identity_transport,
             chat_transport=chat_transport or _http_chat_transport,
         )
@@ -1213,7 +1624,8 @@ class ReplayCaptureSession:
     def __init__(
         self, *, manifest: dict[str, object], corpus: dict[str, object],
         log: AtomicTraceLog, endpoint: str, bearer_token: str,
-        challenge_digest: str, identity_transport: Callable[..., object],
+        run_challenge: str, challenge_digest: str,
+        identity_transport: Callable[..., object],
         chat_transport: Callable[..., object],
     ) -> None:
         self.manifest = manifest
@@ -1221,21 +1633,24 @@ class ReplayCaptureSession:
         self.log = log
         self._endpoint = endpoint
         self._bearer_token = bearer_token
+        self._run_challenge: str | None = run_challenge
         self._challenge_digest = challenge_digest
         self._identity_transport = identity_transport
         self._chat_transport = chat_transport
         self._realized_identity: dict[str, object] | None = None
+        self._session_authority: dict[str, object] | None = None
 
     def _identity(self) -> dict[str, object]:
         if self._realized_identity is not None:
             return self._realized_identity
-        correlation = _correlation_id(
-            self.manifest["manifest_sha256"], self._challenge_digest,
-            "identity", self.manifest["server_identity_sha256"])
+        if self._run_challenge is None:
+            _fail()
         result = self._identity_transport(
-            self._endpoint, self._bearer_token, correlation)
-        if (type(result) is not dict or set(result) != {"identity", "correlation_id"}
-                or result.get("correlation_id") != correlation):
+            self._endpoint, self._bearer_token, self._run_challenge,
+            self.manifest["manifest_sha256"], self.manifest["server_identity_sha256"])
+        self._run_challenge = None
+        if (type(result) is not dict
+                or set(result) != {"identity", "session_authority_v1"}):
             _fail()
         try:
             identity = validated_server_identity_v1(result.get("identity"))
@@ -1245,7 +1660,9 @@ class ReplayCaptureSession:
                 or canonical_json_sha256(identity)
                 != self.manifest["server_identity_sha256"]):
             _fail()
+        _verified_session_payload(self.manifest, result["session_authority_v1"])
         self._realized_identity = identity
+        self._session_authority = result["session_authority_v1"]
         return identity
 
     def capture(self, order_index: int, request: dict[str, object]) -> dict[str, object]:
@@ -1253,23 +1670,31 @@ class ReplayCaptureSession:
             self.manifest, order_index, request)
         if len(_read_trace(self.log.trace_dir, self.log.manifest_sha256)) != order_index:
             _fail()
+        identity = self._identity()
+        if self._session_authority is None:
+            _fail()
+        session_payload = _verified_session_payload(
+            self.manifest, self._session_authority)
         correlation = _correlation_id(
             self.manifest["manifest_sha256"], self._challenge_digest,
-            order_index, request_sha256)
-        identity = self._identity()
+            session_payload["session_id"], order_index, request_sha256)
+        request_body = _canonical_json_bytes(request)
         started = time.monotonic()
         result = self._chat_transport(
-            self._endpoint, self._bearer_token, correlation, request)
+            self._endpoint, self._bearer_token, self._session_authority,
+            order_index, correlation, request_body)
         latency = time.monotonic() - started
-        if (type(result) is not dict or set(result) != {"response", "correlation_id"}
-                or result.get("correlation_id") != correlation):
+        if (type(result) is not dict
+                or set(result) != {
+                    "response_body", "response_receipt_v1", "append_capability"}):
             _fail()
         return append_exact_trace_response(
             log=self.log, manifest=self.manifest, order_index=order_index,
-            request=request, response=result["response"],
+            request=request, response_body=result["response_body"],
             latency_monotonic_seconds=latency,
-            run_challenge_sha256=self._challenge_digest,
-            request_correlation_id=correlation,
+            session_authority_v1=self._session_authority,
+            response_receipt_v1=result["response_receipt_v1"],
+            append_capability=result["append_capability"],
             realized_server_identity_v1=identity,
         )
 
@@ -1279,9 +1704,15 @@ class ReplayCaptureSession:
         order = self.manifest["request_order"][order_index]
         prompt = next(item for item in self.corpus["prompts"]
                       if item["prompt_id"] == order["prompt_id"])
+        return self.controlled_request(order_index, prompt["request"])
+
+    def controlled_request(
+        self, order_index: int, base_request: object,
+    ) -> dict[str, object]:
+        request = _validate_base_request(base_request)
+        order = self.manifest["request_order"][order_index]
         arm = next(item for item in self.manifest["arms"]
                    if item["arm_id"] == order["arm_id"])
-        request = json.loads(_canonical_json_bytes(prompt["request"]))
         control = arm["request_controls_v1"]
         request.update({
             "stream": False, "return_token_ids": True,
@@ -1299,10 +1730,7 @@ class ReplayCaptureSession:
         return request
 
     def finalize(self) -> dict[str, object]:
-        return self.log.finalize(
-            expected_record_count=len(self.manifest["request_order"]),
-            run_challenge_sha256=self._challenge_digest,
-        )
+        return self.log.finalize(manifest=self.manifest)
 
 
 def _validate_schedule_envelopes(
@@ -1327,10 +1755,22 @@ def _validate_schedule_envelopes(
             "prompt_reply_reserve_tokens": arm["request_controls_v1"][
                 "prompt_reply_reserve_tokens"],
         }
+        authority_payload = _verified_session_payload(
+            exact_manifest, record["session_authority_v1"])
         expected_correlation = _correlation_id(
             exact_manifest["manifest_sha256"],
-            exact_manifest["run_challenge_sha256"], sequence,
+            exact_manifest["run_challenge_sha256"], authority_payload["session_id"],
+            sequence,
             record["request_sha256"],
+        )
+        _verified_response_receipt_payload(
+            exact_manifest, authority_payload, record["response_receipt_v1"],
+            sequence=sequence, request_sha256=record["request_sha256"],
+            request_correlation_id=record["request_correlation_id"],
+            response_id=record["response_id"],
+            response_body_sha256=record["response_body_sha256"],
+            trace_claims_sha256=record["trace_claims_sha256"],
+            append_capability_sha256=record["append_capability_sha256"],
         )
         if (record["prompt_id"] != order["prompt_id"]
                 or record["seed"] != order["seed"]
@@ -1341,11 +1781,17 @@ def _validate_schedule_envelopes(
                 or record["run_challenge_sha256"]
                 != exact_manifest["run_challenge_sha256"]
                 or record["request_correlation_id"] != expected_correlation
+                or record["session_id"] != authority_payload["session_id"]
                 or record["authorized_request_sha256"] != prompt["request_sha256"]
                 or record["realized_controls"] != expected_controls):
             _fail()
     response_ids = [envelope["record"]["response_id"] for envelope in envelopes]
-    if len(response_ids) != len(set(response_ids)):
+    receipt_ids = [envelope["record"]["response_receipt_sha256"] for envelope in envelopes]
+    session_authorities = {
+        envelope["record"]["session_authority_sha256"] for envelope in envelopes}
+    if (len(response_ids) != len(set(response_ids))
+            or len(receipt_ids) != len(set(receipt_ids))
+            or len(session_authorities) > 1):
         _fail()
 
 
@@ -1376,6 +1822,7 @@ def validate_complete_trace(
     keys = {
         "schema_version", "manifest_sha256", "run_challenge_sha256",
         "record_count", "last_envelope_sha256", "response_ids_sha256",
+        "response_receipts_sha256", "session_authority_sha256",
         "final_commitment_sha256",
     }
     response_ids = [envelope["record"]["response_id"] for envelope in envelopes]
@@ -1390,6 +1837,12 @@ def validate_complete_trace(
             or commitment.get("last_envelope_sha256")
             != canonical_json_sha256(envelopes[-1])
             or commitment.get("response_ids_sha256") != canonical_json_sha256(response_ids)
+            or commitment.get("response_receipts_sha256") != canonical_json_sha256([
+                envelope["record"]["response_receipt_sha256"]
+                for envelope in envelopes
+            ])
+            or commitment.get("session_authority_sha256")
+            != envelopes[0]["record"]["session_authority_sha256"]
             or commitment.get("final_commitment_sha256")
             != canonical_json_sha256(unsigned)
             or commitment.get("final_commitment_sha256")
@@ -1450,12 +1903,38 @@ def _read_request_fd(fd: object) -> dict[str, object]:
     return value
 
 
+def _read_capture_requests_fd(
+    fd: object, manifest: dict[str, object],
+) -> dict[str, dict[str, object]]:
+    try:
+        value = json.loads(_read_bounded_fd(
+            fd, max_bytes=8_388_608).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        _fail()
+    if (type(value) is not dict or set(value) != {"schema_version", "requests"}
+            or value.get("schema_version") != 1
+            or type(value.get("requests")) is not list
+            or len(value["requests"]) != REPLAY_PROMPT_COUNT):
+        _fail()
+    expected_prompts = manifest["corpus"]["ordered_prompts"]
+    result: dict[str, dict[str, object]] = {}
+    for index, row in enumerate(value["requests"]):
+        if (type(row) is not dict or set(row) != {"prompt_id", "request"}
+                or row.get("prompt_id") != expected_prompts[index]["prompt_id"]
+                or row["prompt_id"] in result):
+            _fail()
+        request = _validate_base_request(row.get("request"))
+        if canonical_json_sha256(request) != expected_prompts[index]["request_sha256"]:
+            _fail()
+        result[row["prompt_id"]] = request
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Manifest-gated Qwen3.8 replay capture")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--preflight-only", action="store_true")
-    mode.add_argument("--capture-order-index", type=int)
-    mode.add_argument("--finalize", action="store_true")
+    mode.add_argument("--capture-all", action="store_true")
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--expected-manifest-sha256", required=True)
     parser.add_argument("--corpus", type=Path, required=True)
@@ -1464,10 +1943,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--endpoint")
     parser.add_argument("--run-challenge-fd", type=int)
     parser.add_argument("--bearer-token-fd", type=int)
-    parser.add_argument(
-        "--request-fd", type=int,
-        help="bounded JSON request FD; required for protected/default capture",
-    )
+    parser.add_argument("--requests-fd", type=int)
     args = parser.parse_args(argv)
     try:
         manifest = load_replay_manifest(
@@ -1488,13 +1964,13 @@ def main(argv: list[str] | None = None) -> int:
             _fail()
         if args.preflight_only and args.trace_dir is not None:
             validate_trace_log(args.trace_dir, manifest)
-        if not args.preflight_only:
+        if args.capture_all:
             if (args.trace_dir is None or args.endpoint is None
-                    or args.run_challenge_fd is None):
+                    or args.run_challenge_fd is None
+                    or args.bearer_token_fd is None):
                 _fail()
             challenge = _read_secret_fd(args.run_challenge_fd, max_bytes=64)
-            bearer = ("offline-finalization" if args.finalize else
-                      _read_secret_fd(args.bearer_token_fd, max_bytes=4096))
+            bearer = _read_secret_fd(args.bearer_token_fd, max_bytes=4096)
             session = ReplayCaptureSession.from_paths(
                 manifest_path=args.manifest,
                 expected_manifest_sha256=args.expected_manifest_sha256,
@@ -1503,27 +1979,33 @@ def main(argv: list[str] | None = None) -> int:
                 bearer_token=bearer,
                 public_synthetic_authority_path=args.public_synthetic_authority,
             )
-            if args.finalize:
-                if args.request_fd is not None:
+            if args.requests_fd is None:
+                if corpus["corpus_role"] != "public_synthetic":
                     _fail()
-                final = session.finalize()
-                print(json.dumps({
-                    "final_commitment_sha256": final["final_commitment_sha256"],
-                    "status": "complete_externally_anchor_this_digest",
-                }, sort_keys=True, separators=(",", ":")))
-                return 0
-            request = (_read_request_fd(args.request_fd)
-                       if args.request_fd is not None
-                       else session.public_request(args.capture_order_index))
-            envelope = session.capture(args.capture_order_index, request)
+                requests_by_prompt = None
+            else:
+                requests_by_prompt = _read_capture_requests_fd(args.requests_fd, manifest)
+            for order_index, order in enumerate(manifest["request_order"]):
+                request = (
+                    session.public_request(order_index)
+                    if requests_by_prompt is None
+                    else session.controlled_request(
+                        order_index, requests_by_prompt[order["prompt_id"]])
+                )
+                session.capture(order_index, request)
+                if (order_index + 1) % 10 == 0:
+                    print(json.dumps({
+                        "captured": order_index + 1, "expected": 120,
+                    }, sort_keys=True, separators=(",", ":")), file=sys.stderr)
+            final = session.finalize()
             print(json.dumps({
-                "record_sha256": envelope["record_sha256"],
-                "sequence": envelope["sequence"],
-                "status": "captured",
+                "final_commitment_sha256": final["final_commitment_sha256"],
+                "records": 120,
+                "status": "complete_externally_anchor_this_digest",
             }, sort_keys=True, separators=(",", ":")))
             return 0
     except ReplayContractError:
-        parser.error("offline replay preflight failed")
+        parser.error("replay capture failed")
     print(json.dumps({
         "manifest_sha256": manifest["manifest_sha256"],
         "preflight": "valid_offline",

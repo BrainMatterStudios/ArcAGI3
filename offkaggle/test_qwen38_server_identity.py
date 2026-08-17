@@ -10,6 +10,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from offkaggle import qwen38_replay_receipt as receipt_crypto
+from offkaggle.qwen38_replay_trace import canonical_json_sha256
+
+
+RECEIPT_PRIVATE_KEY_HEX = (
+    "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+)
+
 
 def _load(name: str, filename: str):
     path = Path(__file__).parent / filename
@@ -119,20 +127,29 @@ def test_realized_identity_rejects_revision_drift_before_serving(tmp_path: Path)
 
 
 def _handler(serve, token: str, identity: dict, *, authorization: str = "",
-             path: str = "/v1/identity", method: str = "GET"):
-    cls = serve._auth_proxy_handler(token, identity)
+             path: str = "/v1/identity", method: str = "GET", body: bytes = b"",
+             receipt_private_key: str | None = None, persistence_hook=None):
+    cls = serve._auth_proxy_handler(
+        token, identity, receipt_private_key=receipt_private_key,
+        persistence_hook=persistence_hook)
     handler = cls.__new__(cls)
     handler.command = method
     handler.path = path
     handler.headers = {
         "Authorization": authorization,
-        "Content-Length": "0",
+        "Content-Length": str(len(body)),
     }
-    handler.rfile = io.BytesIO()
+    handler.rfile = io.BytesIO(body)
     replies = []
-    handler._reply = lambda code, body, ctype="application/json", replay_challenge=None: replies.append(
-        ((code, body, ctype) if replay_challenge is None
-         else (code, body, ctype, replay_challenge))
+    handler._reply = lambda code, body, ctype="application/json", replay_challenge=None, replay_session=None, response_receipt=None, append_capability=None: replies.append(
+        ((code, body, ctype) if all(
+            item is None for item in (
+                replay_challenge, replay_session, response_receipt, append_capability))
+         else (code, body, ctype, replay_challenge)
+         if (replay_challenge is not None and replay_session is None
+             and response_receipt is None and append_capability is None)
+         else (code, body, ctype, replay_challenge, replay_session,
+               response_receipt, append_capability))
     )
     return handler, replies
 
@@ -178,6 +195,138 @@ def test_authenticated_identity_echoes_and_consumes_exact_replay_challenge_once(
     reused.headers["X-ARC3-Replay-Challenge"] = "a" * 64
     reused._handle()
     assert denied == [(409, b'{"error":"replay rejected"}', "application/json")]
+
+
+def test_server_issues_durable_session_and_signed_sequence_consuming_response_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve = _load("qwen38_signed_replay_receipt", "modal_vllm_serve_qwen38.py")
+    monkeypatch.setenv("ARC3_REPLAY_CHALLENGE_LEDGER", str(tmp_path / "ledger"))
+    persisted: list[str] = []
+    identity = _identity()
+    manifest_sha256 = "b" * 64
+    raw_challenge = "c" * 64
+    challenge_sha256 = hashlib.sha256(bytes.fromhex(raw_challenge)).hexdigest()
+    identity_sha256 = canonical_json_sha256(identity)
+
+    identity_handler, identity_replies = _handler(
+        serve, "top-secret", identity, authorization="Bearer top-secret",
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=lambda: persisted.append("persisted"),
+    )
+    identity_handler.headers.update({
+        "X-ARC3-Run-Challenge": raw_challenge,
+        "X-ARC3-Manifest-SHA256": manifest_sha256,
+        "X-ARC3-Server-Identity-SHA256": identity_sha256,
+    })
+    identity_handler._handle()
+    assert identity_replies[0][:3] == (
+        200, json.dumps(identity, sort_keys=True, separators=(",", ":"),
+                        ensure_ascii=True).encode("ascii"), "application/json")
+    session_encoded = identity_replies[0][4]
+    authority = receipt_crypto.decode_header_document(session_encoded)
+    public_key = receipt_crypto.public_key_v1_from_private_hex(RECEIPT_PRIVATE_KEY_HEX)
+    session = receipt_crypto.verify_document_v1(public_key, authority)
+    assert session["run_challenge_sha256"] == challenge_sha256
+    assert session["expected_record_count"] == 120
+    reused_identity, reuse_denied = _handler(
+        serve, "top-secret", identity, authorization="Bearer top-secret",
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=lambda: persisted.append("unexpected"),
+    )
+    reused_identity.headers.update(identity_handler.headers)
+    reused_identity._handle()
+    assert reuse_denied == [
+        (409, b'{"error":"replay rejected"}', "application/json")]
+
+    response_body = json.dumps({
+        "id": "chatcmpl-signed-1", "object": "chat.completion",
+        "prompt_token_ids": [10, 11],
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                     "finish_reason": "stop", "token_ids": [20]}],
+        "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+    }, sort_keys=True, separators=(",", ":")).encode("ascii")
+    request_body = b'{"model":"synthetic"}'
+    request_sha256 = hashlib.sha256(request_body).hexdigest()
+    correlation = canonical_json_sha256({
+        "domain": "arc3-qwen38-request-correlation-v2",
+        "manifest_sha256": manifest_sha256,
+        "run_challenge_sha256": challenge_sha256,
+        "session_id": session["session_id"],
+        "sequence": 0,
+        "request_sha256": request_sha256,
+    })
+
+    class Upstream:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self):
+            return response_body
+
+    monkeypatch.setattr(serve.urllib.request, "urlopen", lambda *args, **kwargs: Upstream())
+    chat, replies = _handler(
+        serve, "top-secret", identity, authorization="Bearer top-secret",
+        path="/v1/chat/completions", method="POST", body=request_body,
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=lambda: persisted.append("persisted"),
+    )
+    chat.headers.update({
+        "X-ARC3-Replay-Session": session_encoded,
+        "X-ARC3-Sequence": "0",
+        "X-ARC3-Request-SHA256": request_sha256,
+        "X-ARC3-Request-Correlation": correlation,
+    })
+    chat._handle()
+    assert replies[0][:3] == (200, response_body, "application/json")
+    receipt = receipt_crypto.decode_header_document(replies[0][5])
+    receipt_payload = receipt_crypto.verify_document_v1(public_key, receipt)
+    assert receipt_payload["request_correlation_id"] == correlation
+    assert receipt_payload["response_body_sha256"] == hashlib.sha256(response_body).hexdigest()
+    assert receipt_payload["sequence"] == 0
+    assert receipt_payload["append_capability_sha256"] == hashlib.sha256(
+        bytes.fromhex(replies[0][6])).hexdigest()
+    assert persisted == ["persisted", "persisted"]
+
+    replayed, denied = _handler(
+        serve, "top-secret", identity, authorization="Bearer top-secret",
+        path="/v1/chat/completions", method="POST", body=request_body,
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=lambda: persisted.append("unexpected"),
+    )
+    replayed.headers.update(chat.headers)
+    replayed._handle()
+    assert denied == [(409, b'{"error":"replay rejected"}', "application/json")]
+
+
+def test_replay_ledger_rejects_symlinked_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real, target_is_directory=True)
+    monkeypatch.setenv(
+        "ARC3_REPLAY_CHALLENGE_LEDGER", str(alias / "ledger"))
+    serve = _load("qwen38_replay_ledger_symlink", "modal_vllm_serve_qwen38.py")
+    handler, replies = _handler(
+        serve, "top-secret", _identity(), authorization="Bearer top-secret",
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=lambda: None,
+    )
+    handler.headers.update({
+        "X-ARC3-Run-Challenge": "d" * 64,
+        "X-ARC3-Manifest-SHA256": "b" * 64,
+        "X-ARC3-Server-Identity-SHA256": canonical_json_sha256(_identity()),
+    })
+    handler._handle()
+    assert replies == [(503, b'{"error":"service unavailable"}', "application/json")]
 
 
 @pytest.mark.parametrize("authorization", [

@@ -53,11 +53,13 @@
 # =============================================================================
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import hmac
 import importlib.metadata
 import json
 import os
+import secrets
 import stat
 import subprocess
 import sys
@@ -65,6 +67,25 @@ import threading
 import time
 import urllib.error
 import urllib.request
+
+try:
+    from qwen38_replay_receipt import (
+        canonical_bytes as _receipt_canonical_bytes,
+        decode_header_document as _decode_receipt_header,
+        encode_header_document as _encode_receipt_header,
+        public_key_v1_from_private_hex as _receipt_public_key,
+        sign_document_v1 as _sign_receipt_document,
+        verify_document_v1 as _verify_receipt_document,
+    )
+except ModuleNotFoundError:
+    from offkaggle.qwen38_replay_receipt import (
+        canonical_bytes as _receipt_canonical_bytes,
+        decode_header_document as _decode_receipt_header,
+        encode_header_document as _encode_receipt_header,
+        public_key_v1_from_private_hex as _receipt_public_key,
+        sign_document_v1 as _sign_receipt_document,
+        verify_document_v1 as _verify_receipt_document,
+    )
 
 try:  # modal is only needed to deploy/run; test_offkaggle.py imports this
     import modal  # noqa: F401  # module on a host without the modal client.
@@ -255,7 +276,11 @@ def _start_lifetime_watchdog() -> None:
     threading.Thread(target=_reaper, daemon=True).start()
 
 
-def _auth_proxy_handler(token: str, server_identity: dict[str, object]):
+def _auth_proxy_handler(
+    token: str, server_identity: dict[str, object], *,
+    receipt_private_key: str | None = None,
+    persistence_hook=None,
+):
     """Create the proxy handler while retaining secrets only in its closure."""
     import http.server
 
@@ -265,6 +290,119 @@ def _auth_proxy_handler(token: str, server_identity: dict[str, object]):
     ).encode("ascii")
     replay_ledger_dir = os.environ.get(
         "ARC3_REPLAY_CHALLENGE_LEDGER", "/cache/arc3-replay-challenges")
+    persistence_lock = threading.Lock()
+    try:
+        replay_public_key = (
+            None if receipt_private_key is None
+            else _receipt_public_key(receipt_private_key))
+    except ValueError:
+        replay_public_key = None
+
+    def validate_ledger_ancestors() -> None:
+        current = os.path.dirname(os.path.abspath(replay_ledger_dir))
+        ancestors = []
+        while True:
+            ancestors.append(current)
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+        for ancestor in reversed(ancestors):
+            if not stat.S_ISDIR(os.lstat(ancestor).st_mode):
+                raise OSError("invalid replay ledger")
+
+    def open_ledger_directory() -> int:
+        validate_ledger_ancestors()
+        os.makedirs(replay_ledger_dir, mode=0o700, exist_ok=True)
+        before = os.lstat(replay_ledger_dir)
+        if not stat.S_ISDIR(before.st_mode):
+            raise OSError("invalid replay ledger")
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        directory_fd = os.open(replay_ledger_dir, flags)
+        opened = os.fstat(directory_fd)
+        if ((opened.st_dev, opened.st_ino, stat.S_IFMT(opened.st_mode))
+                != (before.st_dev, before.st_ino, stat.S_IFMT(before.st_mode))):
+            os.close(directory_fd)
+            raise OSError("invalid replay ledger")
+        return directory_fd
+
+    def persist_replay_state() -> None:
+        if persistence_hook is None:
+            raise OSError("replay persistence unavailable")
+        with persistence_lock:
+            persistence_hook()
+
+    def create_replay_state(challenge_sha256: str, state: dict[str, object]) -> str:
+        directory_fd = -1
+        fd = -1
+        try:
+            directory_fd = open_ledger_directory()
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(
+                f"challenge-{challenge_sha256}.json", flags, 0o600,
+                dir_fd=directory_fd)
+            payload = _receipt_canonical_bytes(state)
+            offset = 0
+            while offset < len(payload):
+                written = os.write(fd, payload[offset:])
+                if written <= 0:
+                    raise OSError("short replay state write")
+                offset += written
+            os.fsync(fd)
+            os.fsync(directory_fd)
+            persist_replay_state()
+            return "created"
+        except FileExistsError:
+            return "duplicate"
+        except (OSError, ValueError):
+            return "unavailable"
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if directory_fd >= 0:
+                os.close(directory_fd)
+
+    def with_locked_replay_state(challenge_sha256: str):
+        directory_fd = open_ledger_directory()
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(
+                f"challenge-{challenge_sha256}.json", flags,
+                dir_fd=directory_fd)
+        except Exception:
+            os.close(directory_fd)
+            raise
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+            os.close(fd)
+            os.close(directory_fd)
+            raise OSError("invalid replay state")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return directory_fd, fd
+
+    def read_locked_replay_state(fd: int) -> dict[str, object]:
+        os.lseek(fd, 0, os.SEEK_SET)
+        raw = os.read(fd, 65_537)
+        if not raw or len(raw) > 65_536:
+            raise OSError("invalid replay state")
+        value = json.loads(raw)
+        if type(value) is not dict or _receipt_canonical_bytes(value) != raw:
+            raise OSError("invalid replay state")
+        return value
+
+    def write_locked_replay_state(directory_fd: int, fd: int, state: dict[str, object]) -> None:
+        payload = _receipt_canonical_bytes(state)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        offset = 0
+        while offset < len(payload):
+            written = os.write(fd, payload[offset:])
+            if written <= 0:
+                raise OSError("short replay state write")
+            offset += written
+        os.fsync(fd)
+        os.fsync(directory_fd)
+        persist_replay_state()
 
     def consume_replay_challenge(challenge: str) -> str:
         """Persistently consume one identity challenge, failing closed."""
@@ -299,12 +437,21 @@ def _auth_proxy_handler(token: str, server_identity: dict[str, object]):
 
         def _reply(self, code: int, body: bytes,
                    ctype: str = "application/json",
-                   replay_challenge: str | None = None) -> None:
+                   replay_challenge: str | None = None,
+                   replay_session: str | None = None,
+                   response_receipt: str | None = None,
+                   append_capability: str | None = None) -> None:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             if replay_challenge is not None:
                 self.send_header("X-ARC3-Replay-Challenge", replay_challenge)
+            if replay_session is not None:
+                self.send_header("X-ARC3-Replay-Session", replay_session)
+            if response_receipt is not None:
+                self.send_header("X-ARC3-Response-Receipt", response_receipt)
+            if append_capability is not None:
+                self.send_header("X-ARC3-Append-Capability", append_capability)
             self.end_headers()
             self.wfile.write(body)
 
@@ -340,6 +487,55 @@ def _auth_proxy_handler(token: str, server_identity: dict[str, object]):
                 if self.command != "GET":
                     self._reply(405, b'{"error":"method not allowed"}')
                     return
+                raw_challenge = self.headers.get("X-ARC3-Run-Challenge")
+                if raw_challenge is not None:
+                    manifest_sha256 = self.headers.get("X-ARC3-Manifest-SHA256")
+                    claimed_identity_sha256 = self.headers.get(
+                        "X-ARC3-Server-Identity-SHA256")
+                    if (replay_public_key is None or persistence_hook is None
+                            or type(raw_challenge) is not str
+                            or len(raw_challenge) != 64
+                            or any(char not in "0123456789abcdef" for char in raw_challenge)
+                            or type(manifest_sha256) is not str
+                            or len(manifest_sha256) != 64
+                            or any(char not in "0123456789abcdef" for char in manifest_sha256)
+                            or claimed_identity_sha256 != hashlib.sha256(identity_body).hexdigest()):
+                        self._reply(503, b'{"error":"service unavailable"}')
+                        return
+                    challenge_sha256 = hashlib.sha256(
+                        bytes.fromhex(raw_challenge)).hexdigest()
+                    session_payload = {
+                        "schema_version": 1,
+                        "domain": "arc3-qwen38-replay-session-v1",
+                        "manifest_sha256": manifest_sha256,
+                        "run_challenge_sha256": challenge_sha256,
+                        "session_id": secrets.token_hex(32),
+                        "server_identity_sha256": claimed_identity_sha256,
+                        "receipt_public_key_sha256": hashlib.sha256(
+                            _receipt_canonical_bytes(replay_public_key)).hexdigest(),
+                        "expected_record_count": 120,
+                    }
+                    try:
+                        authority = _sign_receipt_document(
+                            receipt_private_key, session_payload)
+                        authority_header = _encode_receipt_header(authority)
+                    except ValueError:
+                        self._reply(503, b'{"error":"service unavailable"}')
+                        return
+                    state = {
+                        "schema_version": 1,
+                        "session_authority_v1": authority,
+                        "next_sequence": 0,
+                    }
+                    status = create_replay_state(challenge_sha256, state)
+                    if status == "duplicate":
+                        self._reply(409, b'{"error":"replay rejected"}')
+                        return
+                    if status != "created":
+                        self._reply(503, b'{"error":"service unavailable"}')
+                        return
+                    self._reply(200, identity_body, replay_session=authority_header)
+                    return
                 if replay_challenge is not None:
                     challenge_status = consume_replay_challenge(replay_challenge)
                     if challenge_status == "duplicate":
@@ -356,6 +552,130 @@ def _auth_proxy_handler(token: str, server_identity: dict[str, object]):
                 self._reply(400, b'{"error":"invalid request"}')
                 return
             body = self.rfile.read(length) if length else None
+            session_header = self.headers.get("X-ARC3-Replay-Session")
+            if session_header is not None:
+                if (path_only != "/v1/chat/completions" or self.command != "POST"
+                        or replay_public_key is None or persistence_hook is None
+                        or type(body) is not bytes or not body):
+                    self._reply(400, b'{"error":"invalid request"}')
+                    return
+                try:
+                    authority = _decode_receipt_header(session_header)
+                    session_payload = _verify_receipt_document(replay_public_key, authority)
+                except ValueError:
+                    self._reply(400, b'{"error":"invalid request"}')
+                    return
+                authority_keys = {
+                    "schema_version", "domain", "manifest_sha256",
+                    "run_challenge_sha256", "session_id", "server_identity_sha256",
+                    "receipt_public_key_sha256", "expected_record_count",
+                }
+                try:
+                    sequence = int(self.headers.get("X-ARC3-Sequence", ""))
+                except ValueError:
+                    sequence = -1
+                request_sha256 = self.headers.get("X-ARC3-Request-SHA256")
+                request_correlation = self.headers.get("X-ARC3-Request-Correlation")
+                expected_correlation = hashlib.sha256(_receipt_canonical_bytes({
+                    "domain": "arc3-qwen38-request-correlation-v2",
+                    "manifest_sha256": session_payload.get("manifest_sha256"),
+                    "run_challenge_sha256": session_payload.get("run_challenge_sha256"),
+                    "session_id": session_payload.get("session_id"),
+                    "sequence": sequence,
+                    "request_sha256": request_sha256,
+                })).hexdigest()
+                if (set(session_payload) != authority_keys
+                        or session_payload.get("schema_version") != 1
+                        or session_payload.get("domain") != "arc3-qwen38-replay-session-v1"
+                        or session_payload.get("server_identity_sha256")
+                        != hashlib.sha256(identity_body).hexdigest()
+                        or session_payload.get("receipt_public_key_sha256")
+                        != hashlib.sha256(_receipt_canonical_bytes(replay_public_key)).hexdigest()
+                        or session_payload.get("expected_record_count") != 120
+                        or type(sequence) is not int or not 0 <= sequence < 120
+                        or request_sha256 != hashlib.sha256(body).hexdigest()
+                        or request_correlation != expected_correlation):
+                    self._reply(400, b'{"error":"invalid request"}')
+                    return
+                directory_fd = -1
+                state_fd = -1
+                try:
+                    directory_fd, state_fd = with_locked_replay_state(
+                        session_payload["run_challenge_sha256"])
+                    state = read_locked_replay_state(state_fd)
+                    if (set(state) != {
+                            "schema_version", "session_authority_v1", "next_sequence"}
+                            or state.get("schema_version") != 1
+                            or _receipt_canonical_bytes(state.get("session_authority_v1"))
+                            != _receipt_canonical_bytes(authority)
+                            or state.get("next_sequence") != sequence):
+                        self._reply(409, b'{"error":"replay rejected"}')
+                        return
+                    req = urllib.request.Request(
+                        f"http://{VLLM_HOST}:{VLLM_PORT}{self.path}",
+                        data=body, method=self.command)
+                    for header in ("Content-Type", "Accept"):
+                        if self.headers.get(header):
+                            req.add_header(header, self.headers[header])
+                    try:
+                        with urllib.request.urlopen(
+                                req, timeout=PROXY_UPSTREAM_TIMEOUT_S) as upstream:
+                            data = upstream.read()
+                            parsed = json.loads(data)
+                            response_id = parsed.get("id") if type(parsed) is dict else None
+                            if (type(response_id) is not str or not 1 <= len(response_id) <= 128
+                                    or any(char not in (
+                                        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                        "0123456789._-") for char in response_id)):
+                                raise ValueError("invalid response")
+                            try:
+                                from qwen38_replay_trace import response_trace_claims_sha256
+                            except ModuleNotFoundError:
+                                from offkaggle.qwen38_replay_trace import (
+                                    response_trace_claims_sha256,
+                                )
+                            receipt_payload = {
+                                "schema_version": 1,
+                                "domain": "arc3-qwen38-response-receipt-v1",
+                                "manifest_sha256": session_payload["manifest_sha256"],
+                                "run_challenge_sha256": session_payload[
+                                    "run_challenge_sha256"],
+                                "session_id": session_payload["session_id"],
+                                "sequence": sequence,
+                                "request_sha256": request_sha256,
+                                "request_correlation_id": request_correlation,
+                                "response_id": response_id,
+                                "response_body_sha256": hashlib.sha256(data).hexdigest(),
+                                "trace_claims_sha256": response_trace_claims_sha256(parsed),
+                                "append_capability_sha256": "",
+                                "server_identity_sha256": session_payload[
+                                    "server_identity_sha256"],
+                            }
+                            append_capability = secrets.token_hex(32)
+                            receipt_payload["append_capability_sha256"] = hashlib.sha256(
+                                bytes.fromhex(append_capability)).hexdigest()
+                            receipt = _sign_receipt_document(
+                                receipt_private_key, receipt_payload)
+                            receipt_header = _encode_receipt_header(receipt)
+                            state["next_sequence"] = sequence + 1
+                            write_locked_replay_state(directory_fd, state_fd, state)
+                            self._reply(
+                                upstream.status, data,
+                                upstream.headers.get("Content-Type", "application/json"),
+                                response_receipt=receipt_header,
+                                append_capability=append_capability)
+                            return
+                    except urllib.error.HTTPError as error:
+                        self._reply(error.code, error.read() or b"{}")
+                        return
+                except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                    self._reply(502, b'{"error":"upstream unavailable"}')
+                    return
+                finally:
+                    if state_fd >= 0:
+                        os.close(state_fd)
+                    if directory_fd >= 0:
+                        os.close(directory_fd)
             req = urllib.request.Request(
                 f"http://{VLLM_HOST}:{VLLM_PORT}{self.path}",
                 data=body, method=self.command)
@@ -383,7 +703,7 @@ def _auth_proxy_handler(token: str, server_identity: dict[str, object]):
     return Handler
 
 
-def _run_auth_proxy(server_identity: dict[str, object]) -> None:
+def _run_auth_proxy(server_identity: dict[str, object], *, persistence_hook=None) -> None:
     """Bearer-token reverse proxy in front of vLLM, stdlib only.
 
     The harness never streams (build_chat_payload pins "stream": False), so a
@@ -393,8 +713,12 @@ def _run_auth_proxy(server_identity: dict[str, object]) -> None:
     import http.server
 
     token = os.environ.get("TOKEN", "").strip()
+    receipt_private_key = os.environ.get(
+        "ARC3_REPLAY_RECEIPT_PRIVATE_KEY", "").strip() or None
 
-    Handler = _auth_proxy_handler(token, server_identity)
+    Handler = _auth_proxy_handler(
+        token, server_identity, receipt_private_key=receipt_private_key,
+        persistence_hook=persistence_hook)
     srv = http.server.ThreadingHTTPServer(("0.0.0.0", PROXY_PORT), Handler)
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -435,6 +759,7 @@ if modal is not None:
             f"vllm=={VLLM_VERSION}",
             f"torch=={TORCH_VERSION}",
             f"flashinfer-python=={FLASHINFER_VERSION}",
+            "cryptography==48.0.1",
             "huggingface_hub[hf_transfer]",
         )
         .env(_CONTAINER_ENV)
@@ -469,7 +794,9 @@ if modal is not None:
         process = subprocess.Popen(cmd)   # logs inherit -> Modal log stream
         _wait_for_vllm(VLLM_READY_TIMEOUT_S, process)
         _start_lifetime_watchdog()
-        _run_auth_proxy(server_identity)  # port opens only once vLLM is ready
+        _run_auth_proxy(
+            server_identity, persistence_hook=hf_cache_vol.commit,
+        )  # port opens only once vLLM is ready
 
     @app.local_entrypoint()
     def smoke(url: str = "", token: str = "") -> None:
