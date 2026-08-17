@@ -91,17 +91,17 @@ Local mechanism gate:
 - Create `submission/_qwen38_stage1/typed_state.py`
 - Create `submission/_qwen38_stage1/test_typed_state.py`
 
-- [ ] Write RED tests for exact schema bounds, bool-as-int, NaN/infinity,
+- [x] Write RED tests for exact schema bounds, bool-as-int, NaN/infinity,
   unknown keys, excessive strings/items/depth, a fourth hypothesis, and
   non-object arguments.
-- [ ] Write RED tests for add/amend/retract, canonical duplicate detection,
+- [x] Write RED tests for add/amend/retract, canonical duplicate detection,
   stale revisions, foreign/future evidence, supersession, and atomic rollback.
-- [ ] Write RED tests for session isolation and level-local clearing while
+- [x] Write RED tests for session isolation and level-local clearing while
   reusable rules survive.
-- [ ] Implement immutable records, total validation, canonicalization, and the
+- [x] Implement immutable records, total validation, canonicalization, and the
   revisioned ledger.
-- [ ] Run the focused tests and an adversarial recursive mutation pass.
-- [ ] Commit only Task 1 files.
+- [x] Run the focused tests and an adversarial recursive mutation pass.
+- [x] Commit only Task 1 files.
 
 ## Task 2: Usefulness and reliability evaluator
 
