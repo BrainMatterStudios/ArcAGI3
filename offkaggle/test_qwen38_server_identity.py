@@ -240,7 +240,7 @@ def test_server_issues_durable_session_and_signed_sequence_consuming_response_re
         (409, b'{"error":"replay rejected"}', "application/json")]
 
     response_body = json.dumps({
-        "id": "chatcmpl-2123456789abcdef0123456789abcdef", "object": "chat.completion",
+        "id": "chatcmpl-2123456789abcdef", "object": "chat.completion",
         "prompt_token_ids": [10, 11],
         "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
                      "finish_reason": "stop", "token_ids": [20]}],

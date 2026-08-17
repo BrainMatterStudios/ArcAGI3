@@ -784,3 +784,74 @@ The transport gate also passed independently:
 
 Changed-file `py_compile`, Ruff, and repository whitespace checks passed. No
 network, GPU, Modal, Kaggle, deployment, shared-state write, or push occurred.
+
+---
+
+# Task 6 report — round 7 corrected the pinned vLLM response-ID shape
+
+## Status and scope
+
+Corrected the round-6 response-ID grammar to the exact pinned vLLM v0.19
+protocol. That release's `random_uuid()` produces 16 lowercase hex characters,
+so native IDs are `chatcmpl-{16hex}`, not the 32-hex form assumed in round 6.
+This round changed only:
+
+- `offkaggle/qwen38_replay_trace.py`
+- `offkaggle/test_qwen38_replay_trace.py`
+- `offkaggle/test_qwen38_server_identity.py`, fixture shape only
+- `offkaggle/test_qwen38_transport_gate.py`, fixture shape only
+- this report
+
+No other identifier namespace or transport behavior changed. Existing dirty
+ledger, result, and harness-artifact paths remain untouched.
+
+## TDD evidence
+
+Before the production grammar changed, a real 16-hex native ID failed while
+all independently specified malformed/credential cases already rejected:
+
+```text
+1 failed, 6 passed, 213 deselected
+```
+
+After changing only the response-ID length boundary:
+
+```text
+7 passed, 213 deselected
+```
+
+The focused cases prove exact acceptance of `chatcmpl-0123456789abcdef` and
+rejection of 15-hex, 17-hex, nonhex, ASIA, fine-grained GitHub PAT, and
+hyphen-separated password variants.
+
+## Final GREEN and verification evidence
+
+Complete Task 6 replay suite:
+
+```text
+.venv/bin/python -m pytest -q offkaggle/test_qwen38_replay_trace.py
+220 passed in 21.10s
+```
+
+Transport-gate suite:
+
+```text
+.venv/bin/python -m pytest -q offkaggle/test_qwen38_transport_gate.py
+21 passed in 3.19s
+```
+
+Fresh six-suite regression:
+
+```text
+.venv/bin/python -m pytest -q \
+  offkaggle/test_qwen38_transport_gate.py \
+  offkaggle/test_qwen38_replay_trace.py \
+  offkaggle/test_qwen38_request_controls.py \
+  offkaggle/test_qwen38_result_contract.py \
+  offkaggle/test_qwen38_server_identity.py \
+  offkaggle/test_offkaggle.py
+561 passed in 29.89s
+```
+
+Changed-file `py_compile`, Ruff, and repository whitespace checks passed. No
+network, GPU, Modal, Kaggle, deployment, shared-state write, or push occurred.

@@ -202,7 +202,7 @@ def _request(arm_id: str = "A", *, prompt_index: int = 0, seed: int = 17) -> dic
 
 def _response() -> dict[str, object]:
     return {
-        "id": "chatcmpl-0123456789abcdef0123456789abcdef",
+        "id": "chatcmpl-0123456789abcdef",
         "object": "chat.completion",
         "prompt_token_ids": [10, 11, 12],
         "choices": [{
@@ -534,7 +534,7 @@ def test_exact_response_accepts_only_one_nonstreaming_choice_zero() -> None:
     observed = extract_exact_vllm_token_ids(_request(), _response())
 
     assert observed == {
-        "response_id": "chatcmpl-0123456789abcdef0123456789abcdef",
+        "response_id": "chatcmpl-0123456789abcdef",
         "choice_index": 0,
         "raw_prompt_token_ids": [10, 11, 12],
         "raw_generated_token_ids": [20, 21],
@@ -700,11 +700,28 @@ def test_response_ids_reject_credential_bearing_identifiers(
         extract_exact_vllm_token_ids(_request(), response)
 
 
-def test_response_identifier_policy_preserves_vllm_uuid_shape() -> None:
+def test_response_identifier_policy_accepts_vllm_v019_random_uuid_shape() -> None:
     response = _response()
-    response["id"] = "chatcmpl-0123456789abcdef0123456789abcdef"
+    response["id"] = "chatcmpl-0123456789abcdef"
     evidence = extract_exact_vllm_token_ids(_request(), response)
     assert evidence["response_id"] == response["id"]
+
+
+@pytest.mark.parametrize("bad_response_id", [
+    "chatcmpl-0123456789abcde",
+    "chatcmpl-0123456789abcdef0",
+    "chatcmpl-0123456789abcdeg",
+    "ASIAIOSFODNN7EXAMPLE",
+    "github_pat_11AA0_example_token_value",
+    "passwd-hunter2",
+])
+def test_response_identifier_policy_rejects_wrong_shape_and_credentials(
+    bad_response_id: str,
+) -> None:
+    response = _response()
+    response["id"] = bad_response_id
+    with pytest.raises(ReplayContractError):
+        extract_exact_vllm_token_ids(_request(), response)
 
 
 @pytest.mark.parametrize("mutation", ["prompt", "copy", "reorder", "seed", "arm", "server"])
@@ -891,7 +908,7 @@ def test_atomic_hash_chained_trace_round_trip_contains_only_allowlisted_evidence
         latency_monotonic_seconds=1.25,
     )
     second_response = _response()
-    second_response["id"] = "chatcmpl-1123456789abcdef0123456789abcdef"
+    second_response["id"] = "chatcmpl-1123456789abcdef"
     second = _append_direct(
         log=log, manifest=manifest, order_index=1, request=_request("B"),
         response=second_response, latency_monotonic_seconds=0.75,
@@ -932,7 +949,7 @@ def test_trace_validation_rejects_tampering_missing_records_and_partial_writes(
         latency_monotonic_seconds=1.0,
     )
     second_response = _response()
-    second_response["id"] = "chatcmpl-1123456789abcdef0123456789abcdef"
+    second_response["id"] = "chatcmpl-1123456789abcdef"
     _append_direct(
         log=log, manifest=manifest, order_index=1, request=_request("B"), response=second_response,
         latency_monotonic_seconds=1.0,
@@ -1052,7 +1069,7 @@ def test_real_process_capture_all_uses_one_signed_session_for_all_120_rows(
         with response_lock:
             response_count += 1
             response = _response()
-            response["id"] = f"chatcmpl-{response_count:032x}"
+            response["id"] = f"chatcmpl-{response_count:016x}"
             response["choices"][0]["finish_reason"] = "tool_calls"
             response["choices"][0]["message"] = {
                 "role": "assistant", "content": None,
@@ -1251,7 +1268,7 @@ def test_direct_append_rejects_correlation_not_derived_from_scheduled_request(
 def test_complete_trace_requires_all_rows_and_external_final_anchor(tmp_path: Path) -> None:
     def unique(count: int):
         response = _response()
-        response["id"] = f"chatcmpl-{count:032x}"
+        response["id"] = f"chatcmpl-{count:016x}"
         return response
 
     manifest, session, _calls = _capture_session(tmp_path, response_factory=unique)
@@ -1289,7 +1306,7 @@ def test_complete_trace_rejects_coordinated_control_rewrite_even_with_new_anchor
 ) -> None:
     def unique(count: int):
         response = _response()
-        response["id"] = f"chatcmpl-{count:032x}"
+        response["id"] = f"chatcmpl-{count:016x}"
         return response
 
     manifest, session, _calls = _capture_session(tmp_path, response_factory=unique)
@@ -1342,7 +1359,7 @@ def test_finalize_semantically_revalidates_all_120_rows_before_emitting_anchor(
 ) -> None:
     def unique(count: int):
         response = _response()
-        response["id"] = f"chatcmpl-{count:032x}"
+        response["id"] = f"chatcmpl-{count:016x}"
         return response
 
     manifest, session, _calls = _capture_session(tmp_path, response_factory=unique)

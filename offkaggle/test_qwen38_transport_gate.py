@@ -32,7 +32,7 @@ SCORED_TOOL_SCHEMA_SHA256 = "259b74e297c3ac5bf018d43c8f14dc217807a3e4423468ea4d3
 
 def _native_response(prompt_ids: list[int]) -> dict[str, object]:
     return {
-        "id": "chatcmpl-3123456789abcdef0123456789abcdef",
+        "id": "chatcmpl-3123456789abcdef",
         "prompt_token_ids": prompt_ids,
         "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
                      "finish_reason": "stop", "token_ids": [97]}],
