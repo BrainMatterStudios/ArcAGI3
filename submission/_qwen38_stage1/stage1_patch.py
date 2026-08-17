@@ -1302,7 +1302,10 @@ def _maybe_issue_causal_receipt(
     if type(used) is not list or type(planned) is not list or not planned:
         return None
     first_action = planned[0]
-    if type(first_action) is not dict:
+    if type(first_action) is not dict or first_action.get("action") == "RESET":
+        # RESET is lifecycle control, never causal behavioral evidence.  This
+        # exclusion is categorical even for model-origin, visually unchanged
+        # reset transitions and model-authored `blocks/reset` items.
         return None
     transition = data[0]
     if type(transition) is not dict:

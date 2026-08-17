@@ -1958,6 +1958,38 @@ def test_live_pinned_adapter_seals_reachable_action_role_receipt_and_scores_it(
         "planned_action_prefix": [{"action": "UP"}],
         "predicted_effect": "up remains blocked",
     }
+    create_reset_update = {
+        "schema_version": 1,
+        "base_revision": 3,
+        "observed_through_transition": 3,
+        "operations": [
+            {
+                "operation": "add",
+                "item": {
+                    "item_id": "blocked-reset",
+                    "item_kind": "failed_plan",
+                    "scope": "game",
+                    "statement": "the recorded reset action made no progress",
+                    "evidence_indices": [3],
+                    "subject_role": "action",
+                    "relation": "blocks",
+                    "condition": "reset",
+                },
+            }
+        ],
+        "used_item_ids": [],
+        "planned_action_prefix": [{"action": "UP"}],
+        "predicted_effect": "continue after recording reset",
+    }
+    reuse_reset_update = {
+        "schema_version": 1,
+        "base_revision": 4,
+        "observed_through_transition": 4,
+        "operations": [],
+        "used_item_ids": ["blocked-reset"],
+        "planned_action_prefix": [{"action": "RESET"}],
+        "predicted_effect": "reset remains blocked",
+    }
     scripts = {
         (0, 0): {"code": "action('UP')"},
         (1, 0): {"code": "action('UP')", "state_update": create_update},
@@ -1969,6 +2001,16 @@ def test_live_pinned_adapter_seals_reachable_action_role_receipt_and_scores_it(
             "state_update": reuse_update,
         },
         (2, 1): {"code": "action('UP')"},
+        (3, 0): {"code": "action('RESET')"},
+        (4, 0): {"code": "action('UP')", "state_update": create_reset_update},
+        (5, 0): {
+            "code": (
+                "query_result = evidence_query('transition', {'transition_indices': [3]})\n"
+                "result = {'ok': query_result['ok'], 'receipt_id': query_result['receipt_id']}"
+            ),
+            "state_update": reuse_reset_update,
+        },
+        (5, 1): {"code": "action('RESET')"},
     }
 
     class BaseAgent:
@@ -2044,7 +2086,7 @@ def test_live_pinned_adapter_seals_reachable_action_role_receipt_and_scores_it(
                 self._build_user_message(f"turn {self._base_turn}", None),
             ]
             executed = False
-            attempt_total = 2 if self._base_turn == 2 else 1
+            attempt_total = 2 if self._base_turn in {2, 5} else 1
             for _ in range(attempt_total):
                 response = self._chat_completion(messages, tools=self._tools(state_path))
                 calls = response.message["tool_calls"]
@@ -2092,19 +2134,20 @@ def test_live_pinned_adapter_seals_reachable_action_role_receipt_and_scores_it(
             }
 
         def play(self):
-            for _ in range(3):
+            for _ in range(6):
                 self.analyzer.analyze(self.state_path, 0)
 
         def _handle_action(self, actions):
-            assert actions == [{"action": "UP"}]
-            action = SimpleNamespace(id=SimpleNamespace(name="ACTION1"), data={})
+            assert len(actions) == 1 and actions[0]["action"] in {"UP", "RESET"}
+            engine_name = "ACTION1" if actions[0]["action"] == "UP" else "RESET"
+            action = SimpleNamespace(id=SimpleNamespace(name=engine_name), data={})
             payload = self._execute_action(action, batch_index=1, batch_size=1)
             return {"action_result": payload, "state": self._sandbox_state()}
 
         def _execute_action(self, action, **kwargs):
             return {
                 "executed": True,
-                "action_name": "ACTION1",
+                "action_name": action.id.name,
                 "action_data": {},
                 "level": 1,
                 "score": 0,
@@ -2154,13 +2197,161 @@ def test_live_pinned_adapter_seals_reachable_action_role_receipt_and_scores_it(
         verifier_key,
     )
     query_payload = session.analyzer.tool_payloads[2]["result"]
+    reset_query_payload = session.analyzer.tool_payloads[6]["result"]
 
     assert query_payload["ok"] is True and query_payload["receipt_id"]
+    assert reset_query_payload["ok"] is True and reset_query_payload["receipt_id"] is None
     assert loaded["registry"]["query_receipts"][0]["result_payload"]["role"] == "action"
     assert report.valid, report.validation_errors
     session_id = session.analyzer._stage1_session_state.session_id
     assert report.direct_useful_turn_ids == (f"{session_id}:2",)
     assert report.retrospective_useful_turn_ids == (f"{session_id}:1",)
+
+
+def test_game_over_and_engine_auto_reset_transitions_stay_public_but_noncausal(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    context = module._Context(tmp_path)
+    state = context.session(tmp_path / "lifecycle.json")
+    state.evidence = module.EvidenceStore(tmp_path / "evidence", state.session_id)
+    state.evidence.record_initial_frame(
+        [[1]],
+        {
+            "level": 1,
+            "score": 0,
+            "valid_actions": ["UP", "RESET"],
+            "done": False,
+            "game_over": False,
+            "run_complete": False,
+        },
+    )
+    game_over = {
+        "schema_version": 1,
+        "action": "UP",
+        "action_origin": "model",
+        "data": {},
+        "level": 1,
+        "score": 0,
+        "reward": 0.0,
+        "board_changed": False,
+        "valid_actions": [],
+        "done": False,
+        "game_over": True,
+        "level_completed": False,
+        "run_complete": False,
+        "batch_position": {"index": 1, "size": 1},
+    }
+    auto_reset = {
+        **game_over,
+        "action": "RESET",
+        "action_origin": "engine_auto_reset",
+        "valid_actions": ["UP", "RESET"],
+        "game_over": False,
+    }
+    assert state.evidence.append_transition(game_over, [[1]]).accepted
+    assert state.evidence.append_transition(auto_reset, [[1]]).accepted
+    state.initialized = True
+    state.transition_count = 2
+    state.current_transition = 1
+    state.evidence_owners = {0: state.session_id, 1: state.session_id}
+    items = [
+        {
+            "item_id": "game-over-up",
+            "item_kind": "failed_plan",
+            "scope": "game",
+            "statement": "up ended the game",
+            "evidence_indices": [0],
+            "subject_role": "action",
+            "relation": "blocks",
+            "condition": "up",
+        },
+        {
+            "item_id": "auto-reset",
+            "item_kind": "failed_plan",
+            "scope": "game",
+            "statement": "engine reset after game over",
+            "evidence_indices": [1],
+            "subject_role": "action",
+            "relation": "blocks",
+            "condition": "reset",
+        },
+    ]
+    assert state.ledger.apply_update(
+        {
+            "schema_version": 1,
+            "base_revision": 0,
+            "observed_through_transition": 1,
+            "operations": [{"operation": "add", "item": item} for item in items],
+            "used_item_ids": [],
+            "planned_action_prefix": [],
+            "predicted_effect": "",
+        },
+        current_transition=1,
+        evidence_owners=state.evidence_owners,
+    ).accepted
+    state.current_turn = module._new_turn(state)
+    nonce = "1" * 32
+    seen: set[str] = set()
+
+    def query(item_id: str, action: str, transition_index: int):
+        module._TLS.pending_update = {
+            "schema_version": 1,
+            "base_revision": 1,
+            "observed_through_transition": 1,
+            "operations": [],
+            "used_item_ids": [item_id],
+            "planned_action_prefix": [{"action": action}],
+            "predicted_effect": "no lifecycle credit",
+        }
+        module._TLS.attempt_index = transition_index
+        return module._handle_evidence_query(
+            context,
+            state,
+            {
+                "schema_version": 1,
+                "request_id": f"lifecycle-{transition_index}",
+                "nonce": nonce,
+                "evidence_snapshot_revision": 2,
+                "query": "transition",
+                "params": {"transition_indices": [transition_index]},
+            },
+            expected_nonce=nonce,
+            seen_request_ids=seen,
+        )
+
+    try:
+        terminal_result = query("game-over-up", "UP", 0)
+        reset_result = query("auto-reset", "RESET", 1)
+    finally:
+        module._TLS.pending_update = None
+        module._TLS.attempt_index = None
+
+    assert terminal_result["ok"] is True and terminal_result["receipt_id"] is None
+    assert terminal_result["data"][0]["game_over"] is True
+    assert reset_result["ok"] is True and reset_result["receipt_id"] is None
+    assert reset_result["data"][0]["action_origin"] == "engine_auto_reset"
+    assert state.query_receipts == []
+
+
+@pytest.mark.parametrize(
+    ("stored", "typed", "condition"),
+    [
+        ({"action": "ACTION7", "data": {}}, {"action": "ACTION7"}, "action7"),
+        ({"action": "SPACE", "data": {}}, {"action": "SPACE"}, "space"),
+        (
+            {"action": "MOUSE", "data": {"row": 2, "col": 3}},
+            {"action": "MOUSE", "row": 2, "col": 3},
+            "mouse:2:3",
+        ),
+    ],
+)
+def test_non_lifecycle_special_actions_keep_exact_action_and_condition_rules(
+    stored: dict[str, object], typed: dict[str, object], condition: str
+) -> None:
+    module = _module()
+    assert module._typed_action_from_transition(stored) == typed
+    assert module._action_condition(typed) == condition
 
 
 def test_evidence_response_accepts_exact_256k_and_replaces_one_byte_overflow() -> None:
