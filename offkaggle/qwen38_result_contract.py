@@ -6,7 +6,8 @@ echoed values are used to construct the contract hash or relax validation.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import asdict, dataclass
+import builtins
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -14,6 +15,8 @@ import math
 import os
 import posixpath
 import stat as stat_module
+import sys
+from types import ModuleType
 from pathlib import Path
 import tempfile
 from typing import Any, Callable, Mapping
@@ -299,6 +302,716 @@ class BlockExpectation:
     arms: tuple[ArmExpectation, ...]
     allow_deadline_cancellation: bool = False
     promotion_mode: bool = False
+
+
+_STAGE1_DOMAIN = "arcagi3.qwen38.arm-projection.v1"
+_STAGE1_GRAPH_LIMIT = 512 * 1024 * 1024
+_STAGE1_ROOT_NAMES = frozenset({
+    "attempts.jsonl", "turns.jsonl", "issued_receipt_registry.json",
+    "evidence_owners.json", "events.jsonl", "evidence", "manifest.json",
+})
+_STAGE1_EVIDENCE_NAMES = frozenset({"evidence.sqlite3", "evidence.seal.json"})
+_STAGE1_ARTIFACTS = (
+    ("attempts.jsonl", "jsonl", True),
+    ("turns.jsonl", "jsonl", True),
+    ("issued_receipt_registry.json", "json", False),
+    ("evidence_owners.json", "json", False),
+    ("events.jsonl", "jsonl", True),
+    ("evidence/evidence.sqlite3", "sqlite3", False),
+    ("evidence/evidence.seal.json", "json", False),
+)
+_CANDIDATE_COUNTERS = frozenset({
+    "raw_responses", "missing_tool_calls", "malformed_args", "invalid_python",
+    "unknown_tools", "markup_recoveries", "invalid_markup_calls",
+    "schema_rejections", "request_errors", "context_retries", "actionless_turns",
+})
+
+
+def _strict_json_external(raw: bytes) -> object:
+    def exact_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if type(key) is not str or key in result:
+                raise ValueError("duplicate or invalid JSON key")
+            result[key] = value
+        return result
+
+    return json.loads(
+        raw.decode("utf-8"), object_pairs_hook=exact_object,
+        parse_constant=lambda value: (_ for _ in ()).throw(
+            ValueError(f"invalid JSON constant: {value}")
+        ),
+    )
+
+
+def _canonical_signature_bytes(value: object) -> bytes:
+    def check(item: object, depth: int = 0) -> None:
+        if depth > 64:
+            raise ValueError("JSON tree is too deep")
+        if item is None or type(item) in {str, int, bool}:
+            return
+        if type(item) is float and math.isfinite(item):
+            return
+        if type(item) is list:
+            for child in item:
+                check(child, depth + 1)
+            return
+        if type(item) is dict and all(type(key) is str for key in item):
+            for child in item.values():
+                check(child, depth + 1)
+            return
+        raise ValueError("value is not an exact JSON tree")
+
+    check(value)
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        allow_nan=False,
+    ).encode("ascii")
+
+
+def _stable_tuple(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size,
+        info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
+def _read_regular_at(
+    directory_fd: int, name: str, identities: set[tuple[int, int]], total: list[int],
+) -> tuple[bytes, int, tuple[int, ...]]:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    descriptor = os.open(name, flags, dir_fd=directory_fd)
+    try:
+        before = os.fstat(descriptor)
+        identity = (before.st_dev, before.st_ino)
+        if (not stat_module.S_ISREG(before.st_mode) or before.st_nlink != 1
+                or identity in identities):
+            raise ValueError("sealed authority is aliased")
+        identities.add(identity)
+        total[0] += before.st_size
+        if total[0] > _STAGE1_GRAPH_LIMIT:
+            raise ValueError("sealed graph is oversized")
+        chunks: list[bytes] = []
+        remaining = before.st_size
+        while remaining:
+            chunk = os.read(descriptor, min(1024 * 1024, remaining))
+            if not chunk:
+                raise ValueError("sealed authority was truncated")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        if os.read(descriptor, 1):
+            raise ValueError("sealed authority grew")
+        after = os.fstat(descriptor)
+        entry = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if (_stable_tuple(before) != _stable_tuple(after)
+                or (entry.st_dev, entry.st_ino) != identity):
+            raise ValueError("sealed authority changed during read")
+        return b"".join(chunks), descriptor, _stable_tuple(before)
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+_GraphBinding = tuple[
+    int | None, str, int, tuple[int, ...], frozenset[str] | None,
+]
+
+
+def _open_bound_directory(
+    parent_fd: int | None,
+    name: str,
+    identities: set[tuple[int, int]],
+    *,
+    exact_entries: frozenset[str] | None = None,
+) -> tuple[int, _GraphBinding]:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    descriptor = os.open(name, flags) if parent_fd is None else os.open(
+        name, flags, dir_fd=parent_fd,
+    )
+    try:
+        info = os.fstat(descriptor)
+        entry = (
+            os.stat(name, follow_symlinks=False)
+            if parent_fd is None
+            else os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        )
+        identity = (info.st_dev, info.st_ino)
+        if (not stat_module.S_ISDIR(info.st_mode)
+                or identity != (entry.st_dev, entry.st_ino)
+                or identity in identities
+                or (exact_entries is not None
+                    and frozenset(os.listdir(descriptor)) != exact_entries)):
+            raise ValueError("sealed directory binding is invalid")
+        identities.add(identity)
+        stable = _stable_tuple(info)
+        return descriptor, (parent_fd, name, descriptor, stable, exact_entries)
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _revalidate_graph_binding(binding: _GraphBinding) -> None:
+    parent_fd, name, descriptor, stable, exact_entries = binding
+    entry = (
+        os.stat(name, follow_symlinks=False)
+        if parent_fd is None
+        else os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    )
+    if (_stable_tuple(os.fstat(descriptor)) != stable
+            or (entry.st_dev, entry.st_ino) != (stable[0], stable[1])
+            or (exact_entries is not None
+                and frozenset(os.listdir(descriptor)) != exact_entries)):
+        raise ValueError("sealed graph changed after evaluation")
+
+
+def _canonical_stage1_bytes(value: object) -> bytes:
+    _canonical_signature_bytes(value)
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def _parse_stage1_json(raw: bytes) -> object:
+    value = _strict_json_external(raw)
+    _canonical_signature_bytes(value)
+    if _canonical_stage1_bytes(value) != raw:
+        raise ValueError("Stage1 authority is not canonically encoded")
+    return value
+
+
+def _parse_stage1_jsonl(raw: bytes) -> list[object]:
+    if raw and not raw.endswith(b"\n"):
+        raise ValueError("Stage1 JSONL has a partial final line")
+    lines = raw[:-1].split(b"\n") if raw else []
+    if any(not line for line in lines):
+        raise ValueError("Stage1 JSONL contains a blank line")
+    values = [_parse_stage1_json(line) for line in lines]
+    if b"".join(_canonical_stage1_bytes(value) + b"\n" for value in values) != raw:
+        raise ValueError("Stage1 JSONL is not canonically encoded")
+    return values
+
+
+def _load_verified_adoption(
+    result_parent: Path,
+    arm: ArmExpectation,
+    identities: set[tuple[int, int]],
+) -> tuple[Callable[..., object], Callable[..., dict[str, object]], list[int], list[_GraphBinding]]:
+    descriptors: list[int] = []
+    bindings: list[_GraphBinding] = []
+    try:
+        result_fd, result_binding = _open_bound_directory(
+            None, str(result_parent), identities,
+        )
+        descriptors.append(result_fd)
+        bindings.append(result_binding)
+        snapshot_fd, snapshot_binding = _open_bound_directory(
+            result_fd, ".verified_source_snapshot", identities,
+        )
+        descriptors.append(snapshot_fd)
+        bindings.append(snapshot_binding)
+        offkaggle_fd, offkaggle_binding = _open_bound_directory(
+            snapshot_fd, "offkaggle", identities,
+        )
+        descriptors.append(offkaggle_fd)
+        bindings.append(offkaggle_binding)
+        submission_fd, submission_binding = _open_bound_directory(
+            snapshot_fd, "submission", identities,
+        )
+        descriptors.append(submission_fd)
+        bindings.append(submission_binding)
+        stage1_fd, stage1_binding = _open_bound_directory(
+            submission_fd, "_qwen38_stage1", identities,
+        )
+        descriptors.append(stage1_fd)
+        bindings.append(stage1_binding)
+        total = [0]
+        adoption_raw, adoption_fd, adoption_stable = _read_regular_at(
+            offkaggle_fd, "stage1_adoption.py", identities, total,
+        )
+        descriptors.append(adoption_fd)
+        bindings.append((
+            offkaggle_fd, "stage1_adoption.py", adoption_fd, adoption_stable, None,
+        ))
+        typed_raw, typed_fd, typed_stable = _read_regular_at(
+            stage1_fd, "typed_state.py", identities, total,
+        )
+        descriptors.append(typed_fd)
+        bindings.append((stage1_fd, "typed_state.py", typed_fd, typed_stable, None))
+        if (hashlib.sha256(adoption_raw).hexdigest()
+                != arm.mandatory_hashes.get("stage1_adoption")
+                or hashlib.sha256(typed_raw).hexdigest()
+                != arm.mandatory_hashes.get("stage1_typed_state")):
+            raise ValueError("verified adoption snapshot does not match manifest")
+
+        suffix = hashlib.sha256(adoption_raw + typed_raw).hexdigest()
+        typed_name = f"_qwen38_verified_typed_state_{suffix}"
+        adoption_name = f"_qwen38_verified_adoption_{suffix}"
+        typed_module = ModuleType(typed_name)
+        typed_module.__file__ = "<verified-stage1-typed-state>"
+        adoption_module = ModuleType(adoption_name)
+        adoption_module.__file__ = "<verified-stage1-adoption>"
+        original_import = builtins.__import__
+
+        def verified_import(
+            name: str, globals: object = None, locals: object = None,
+            fromlist: tuple[str, ...] = (), level: int = 0,
+        ) -> object:
+            if name == "submission._qwen38_stage1.typed_state" and level == 0:
+                return typed_module
+            return original_import(name, globals, locals, fromlist, level)
+
+        verified_builtins = dict(vars(builtins))
+        verified_builtins["__import__"] = verified_import
+        typed_module.__dict__["__builtins__"] = dict(vars(builtins))
+        adoption_module.__dict__["__builtins__"] = verified_builtins
+        sys.modules[typed_name] = typed_module
+        sys.modules[adoption_name] = adoption_module
+        try:
+            exec(compile(
+                typed_raw, "<verified-stage1-typed-state>", "exec",
+            ), typed_module.__dict__)
+            exec(compile(
+                adoption_raw, "<verified-stage1-adoption>", "exec",
+            ), adoption_module.__dict__)
+        finally:
+            sys.modules.pop(adoption_name, None)
+            sys.modules.pop(typed_name, None)
+        evaluate = adoption_module.__dict__.get("evaluate_candidate_adoption")
+        aggregate = adoption_module.__dict__.get("aggregate_candidate_reports")
+        if not callable(evaluate) or not callable(aggregate):
+            raise ValueError("verified adoption snapshot lacks required API")
+        return evaluate, aggregate, descriptors, bindings
+    except BaseException:
+        for descriptor in reversed(descriptors):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        raise
+
+
+class _OfflineRegistryVerifier:
+    __slots__ = ("_registry_sha256", "_seal_sha256", "_used")
+
+    def __init__(self, registry_raw: bytes, seal_sha256: str) -> None:
+        self._registry_sha256 = hashlib.sha256(registry_raw).hexdigest()
+        self._seal_sha256 = seal_sha256
+        self._used = False
+
+    def verify_registry(self, registry: object) -> str | None:
+        if self._used:
+            return None
+        self._used = True
+        try:
+            observed = hashlib.sha256(_canonical_stage1_bytes(registry)).hexdigest()
+        except BaseException:
+            return None
+        return self._seal_sha256 if observed == self._registry_sha256 else None
+
+
+def _exact_candidate_projection(value: object) -> None:
+    if (type(value) is not dict or set(value) != {
+        "schema_version", "projection_type", "sessions", "games", "totals",
+        "useful_turn_ids", "local_gates",
+    } or value.get("schema_version") != 1
+            or value.get("projection_type") != "candidate_local"):
+        raise ValueError("candidate projection schema is invalid")
+    sessions, games, totals = value["sessions"], value["games"], value["totals"]
+    if type(sessions) is not list or type(games) is not list or type(totals) is not dict:
+        raise ValueError("candidate projection schema is invalid")
+    if any(
+        type(item) is not dict
+        or set(item) != {"session_id", "game_id", "session_seal_sha256"}
+        or any(type(item[key]) is not str for key in ("session_id", "game_id"))
+        or not _is_digest(item["session_seal_sha256"])
+        for item in sessions
+    ):
+        raise ValueError("candidate projection session schema is invalid")
+    if any(
+        type(item) is not dict
+        or set(item) != {"game_id", "eligible_turns", "useful_turns", "local_gates"}
+        or type(item["game_id"]) is not str
+        or type(item["eligible_turns"]) is not int
+        or type(item["useful_turns"]) is not int
+        or type(item["local_gates"]) is not dict
+        or set(item["local_gates"]) != {"per_game_usefulness", "early_usefulness"}
+        or any(type(gate) is not bool for gate in item["local_gates"].values())
+        for item in games
+    ):
+        raise ValueError("candidate projection game schema is invalid")
+    if set(totals) != {
+        "attempts", "finalized_turns", "eligible_turns", "useful_turns", "counters"
+    } or any(type(totals[key]) is not int for key in (
+        "attempts", "finalized_turns", "eligible_turns", "useful_turns"
+    )) or type(totals["counters"]) is not dict or set(totals["counters"]) != _CANDIDATE_COUNTERS:
+        raise ValueError("candidate projection totals schema is invalid")
+    if any(type(count) is not int for count in totals["counters"].values()):
+        raise ValueError("candidate projection counters are invalid")
+    useful = value["useful_turn_ids"]
+    gates = value["local_gates"]
+    if (type(useful) is not dict or set(useful) != {"direct", "retrospective", "union"}
+            or any(type(items) is not list or any(type(item) is not str for item in items)
+                   for items in useful.values())
+            or type(gates) is not dict
+            or set(gates) != {"overall_usefulness", "per_game_usefulness", "early_usefulness"}
+            or any(type(gate) is not bool for gate in gates.values())):
+        raise ValueError("candidate projection gate schema is invalid")
+    _canonical_signature_bytes(value)
+
+
+def _mapped_path(path: Path, relocations: Mapping[str, str]) -> Path:
+    original = path.absolute()
+    matches: list[tuple[int, Path]] = []
+    for old, new in relocations.items():
+        old_path = Path(old).absolute()
+        try:
+            relative = original.relative_to(old_path)
+        except ValueError:
+            continue
+        matches.append((len(old_path.parts), Path(new).absolute() / relative))
+    return max(matches, default=(0, original), key=lambda item: item[0])[1]
+
+
+def _relocated_validation_view(
+    block: BlockExpectation,
+    original_root: Path,
+    relocated_root: Path,
+    result: object,
+) -> tuple[BlockExpectation, object]:
+    def mapped(path: Path) -> Path:
+        relative = path.absolute().relative_to(original_root.absolute())
+        return relocated_root.absolute() / relative
+
+    relocated_arms = tuple(replace(
+        arm, arm_root=mapped(arm.arm_root), result_root=mapped(arm.result_root),
+    ) for arm in block.arms)
+    relocated_block = replace(
+        block,
+        block_root=relocated_root.absolute(),
+        arm_roots={name: mapped(path) for name, path in block.arm_roots.items()},
+        arms=relocated_arms,
+    )
+
+    def map_json(value: object) -> object:
+        if type(value) is str and Path(value).is_absolute():
+            try:
+                relative = Path(value).absolute().relative_to(original_root.absolute())
+            except ValueError:
+                return value
+            return str(relocated_root.absolute() / relative)
+        if type(value) is list:
+            return [map_json(item) for item in value]
+        if type(value) is dict:
+            return {key: map_json(item) for key, item in value.items()}
+        return value
+
+    relocated_result = map_json(result)
+    if type(result) is dict and type(relocated_result) is dict:
+        original_identity = result.get("identity")
+        relocated_identity = relocated_result.get("identity")
+        original_requests = (
+            original_identity.get("requests")
+            if type(original_identity) is dict else None
+        )
+        relocated_requests = (
+            relocated_identity.get("requests")
+            if type(relocated_identity) is dict else None
+        )
+        physical_fields = (
+            "log_device", "log_inode", "log_size", "log_mtime_ns",
+            "log_ctime_ns", "log_nlink",
+        )
+        if (type(original_requests) is not dict
+                or type(relocated_requests) is not dict
+                or any(type(original_requests.get(key)) is not int
+                       or original_requests[key] < 0 for key in physical_fields)
+                or original_requests.get("log_nlink") != 1
+                or type(relocated_requests.get("log_path")) is not str):
+            raise ValueError("relocated request identity is invalid")
+        observed = Path(relocated_requests["log_path"]).stat()
+        if (not stat_module.S_ISREG(observed.st_mode) or observed.st_nlink != 1
+                or original_requests.get("log_size") != observed.st_size):
+            raise ValueError("relocated request identity is invalid")
+        relocated_requests.update({
+            "log_device": observed.st_dev,
+            "log_inode": observed.st_ino,
+            "log_size": observed.st_size,
+            "log_mtime_ns": observed.st_mtime_ns,
+            "log_ctime_ns": observed.st_ctime_ns,
+            "log_nlink": observed.st_nlink,
+        })
+    return relocated_block, relocated_result
+
+
+def _load_offline_session(
+    root: Path, expected_clone: str, global_identities: set[tuple[int, int]],
+    evaluate_candidate_adoption: Callable[..., object],
+) -> tuple[object, list[int], list[_GraphBinding]]:
+    root_fd, root_binding = _open_bound_directory(
+        None, str(root), global_identities, exact_entries=_STAGE1_ROOT_NAMES,
+    )
+    descriptors = [root_fd]
+    bindings: list[_GraphBinding] = [root_binding]
+    try:
+        evidence_fd, evidence_binding = _open_bound_directory(
+            root_fd, "evidence", global_identities,
+            exact_entries=_STAGE1_EVIDENCE_NAMES,
+        )
+        descriptors.append(evidence_fd)
+        bindings.append(evidence_binding)
+        total = [0]
+        raw_by_path: dict[str, bytes] = {}
+        parsed: dict[str, object] = {}
+        records: list[dict[str, object]] = []
+        for relative, kind, counted in _STAGE1_ARTIFACTS:
+            directory = evidence_fd if relative.startswith("evidence/") else root_fd
+            name = relative.rsplit("/", 1)[-1]
+            raw, descriptor, stable = _read_regular_at(
+                directory, name, global_identities, total,
+            )
+            descriptors.append(descriptor)
+            bindings.append((directory, name, descriptor, stable, None))
+            raw_by_path[relative] = raw
+            record_count = None
+            if kind == "jsonl":
+                parsed[relative] = _parse_stage1_jsonl(raw)
+                record_count = len(parsed[relative])
+            elif kind == "json":
+                parsed[relative] = _parse_stage1_json(raw)
+            record = {
+                "relative_path": relative, "kind": kind, "byte_size": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+            if counted:
+                record["record_count"] = record_count
+            records.append(record)
+        manifest_raw, manifest_fd, manifest_stable = _read_regular_at(
+            root_fd, "manifest.json", global_identities, total,
+        )
+        descriptors.append(manifest_fd)
+        bindings.append((root_fd, "manifest.json", manifest_fd, manifest_stable, None))
+        manifest = _parse_stage1_json(manifest_raw)
+        if (type(manifest) is not dict or set(manifest) != {
+            "schema_version", "status", "session_seal_payload", "session_seal"
+        } or manifest.get("schema_version") != 1 or manifest.get("status") != "sealed"):
+            raise ValueError("Stage1 manifest schema is invalid")
+        payload, seal = manifest["session_seal_payload"], manifest["session_seal"]
+        if (type(payload) is not dict or set(payload) != {
+            "schema_version", "session_id", "game_id", "artifact_root_basename",
+            "transition_count", "event_count", "artifacts",
+        } or type(payload.get("schema_version")) is not int
+                or payload.get("schema_version") != 1
+                or type(payload.get("session_id")) is not str
+                or not payload.get("session_id")
+                or type(payload.get("game_id")) is not str
+                or payload.get("game_id") != expected_clone
+                or type(payload.get("artifact_root_basename")) is not str
+                or payload.get("artifact_root_basename") != root.name
+                or type(payload.get("transition_count")) is not int
+                or payload.get("transition_count") < 0
+                or type(payload.get("event_count")) is not int
+                or payload.get("event_count") < 0
+                or payload.get("artifacts") != records
+                or type(seal) is not dict
+                or set(seal) != {"schema_version", "algorithm", "mac"}
+                or seal.get("schema_version") != 1
+                or seal.get("algorithm") != "hmac-sha256"
+                or not _is_digest(seal.get("mac"))):
+            raise ValueError("Stage1 manifest does not bind the graph")
+        evidence_receipt = parsed["evidence/evidence.seal.json"]
+        database = raw_by_path["evidence/evidence.sqlite3"]
+        if (type(evidence_receipt) is not dict or set(evidence_receipt) != {
+            "schema_version", "path", "size", "sha256", "wal"
+        } or evidence_receipt != {
+            "schema_version": 1, "path": "evidence.sqlite3", "size": len(database),
+            "sha256": hashlib.sha256(database).hexdigest(), "wal": {"present": False},
+        } or len(parsed["events.jsonl"]) != payload.get("event_count")):
+            raise ValueError("Stage1 evidence receipt is invalid")
+        seal_sha256 = hashlib.sha256(manifest_raw).hexdigest()
+        verifier = _OfflineRegistryVerifier(
+            raw_by_path["issued_receipt_registry.json"], seal_sha256,
+        )
+        report = evaluate_candidate_adoption(
+            parsed["attempts.jsonl"], parsed["turns.jsonl"],
+            parsed["issued_receipt_registry.json"], parsed["evidence_owners.json"],
+            verifier,
+        )
+        if (not verifier._used
+                or type(getattr(report, "session_id", None)) is not str
+                or report.session_id != payload["session_id"]
+                or type(getattr(report, "game_id", None)) is not str
+                or report.game_id != payload["game_id"]
+                or type(getattr(report, "session_seal_sha256", None)) is not str
+                or report.session_seal_sha256 != seal_sha256):
+            raise ValueError("candidate evaluator did not consume its verifier")
+        return report, descriptors, bindings
+    except BaseException:
+        for descriptor in reversed(descriptors):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        raise
+
+
+def verify_stage1_result_bundle(
+    manifest_path: Path, result_path: Path, *,
+    trusted_relocations: Mapping[str, str] | None = None,
+) -> dict[str, object]:
+    """Recompute and verify one signed Stage1 result using only path authorities."""
+    descriptors: list[int] = []
+    bindings: list[_GraphBinding] = []
+    try:
+        if trusted_relocations is None:
+            relocations: dict[str, str] = {}
+        elif type(trusted_relocations) is not dict:
+            raise ValueError("trusted relocation authority is invalid")
+        else:
+            relocations = dict(trusted_relocations)
+            normalized: set[str] = set()
+            for old, new in relocations.items():
+                if (type(old) is not str or type(new) is not str
+                        or not old or not new
+                        or not Path(old).is_absolute() or not Path(new).is_absolute()
+                        or str(Path(old)) != old or str(Path(new)) != new
+                        or old == new or new in normalized):
+                    raise ValueError("trusted relocation authority is invalid")
+                normalized.add(new)
+        manifest_raw = _stable_file_identity(Path(manifest_path))[0]
+        result_raw = _stable_file_identity(Path(result_path))[0]
+        manifest_outer = _strict_json_external(manifest_raw)
+        result = _strict_json_external(result_raw)
+        if type(manifest_outer) is not dict or type(result) is not dict:
+            raise ValueError("external artifact is not an object")
+        block = block_expectation_from_dict(manifest_outer["contract"])
+        if (manifest_outer.get("schema_version") != 2
+                or manifest_outer.get("block_contract_schema_version") != 1
+                or manifest_outer.get("block_contract_sha256")
+                != canonical_block_contract_sha256(block)):
+            raise ValueError("immutable manifest is invalid")
+        original_block_root = block.block_root.absolute()
+        if relocations:
+            if len(relocations) != 1:
+                raise ValueError("trusted relocation authority is invalid")
+            old, new = next(iter(relocations.items()))
+            if old != str(original_block_root):
+                raise ValueError("trusted relocation must name the manifest block root")
+            active_block_root = Path(new).absolute()
+        else:
+            active_block_root = original_block_root
+        if Path(manifest_path).absolute() != active_block_root / "screen_manifest.json":
+            raise ValueError("manifest path does not preserve the block-relative location")
+        candidates = [
+            arm for arm in block.arms
+            if _under(Path(result_path), _mapped_path(arm.result_root, relocations))
+        ]
+        if len(candidates) != 1:
+            raise ValueError("result path does not identify one manifest arm")
+        arm = candidates[0]
+        if (arm.runner_arm != "stage1" or result.get("schema_version") != 2
+                or result.get("stage") != "done" or result.get("error") is not None
+                or result.get("block_id") != block.block_id
+                or result.get("block_contract_sha256") != canonical_block_contract_sha256(block)
+                or result.get("run_id") != arm.run_id
+                or result.get("experimental_arm") != arm.experimental_arm
+                or result.get("runner_arm") != "stage1"
+                or result.get("contract_sha256") != canonical_contract_sha256(arm)):
+            raise ValueError("result identity is invalid")
+        if relocations:
+            validation_block, validation_result = _relocated_validation_view(
+                block, original_block_root, active_block_root, result,
+            )
+            validation_arms = [
+                item for item in validation_block.arms
+                if item.experimental_arm == arm.experimental_arm
+            ]
+            if len(validation_arms) != 1:
+                raise ValueError("relocated arm identity is invalid")
+            validation_arm = validation_arms[0]
+        else:
+            validation_block, validation_arm, validation_result = block, arm, result
+        if _stage1_final_structural_violations(
+            validation_block,
+            validation_arm,
+            validation_result,
+            Path(result_path),
+            contract_block=block,
+            contract_arm=arm,
+        ):
+            raise ValueError("full final result semantics are invalid")
+        adoption = arm.config.get("stage1_adoption_v1")
+        if type(adoption) is not dict or set(adoption) != {"attestation_public_contract"}:
+            raise ValueError("manifest public contract is invalid")
+        identity = result.get("identity")
+        runtime = identity.get("runtime") if type(identity) is dict else None
+        post_run = runtime.get("post_run") if type(runtime) is dict else None
+        sessions = post_run.get("sessions") if type(post_run) is dict else None
+        expected_clones = {clone_id for clone_id, _ in arm.clone_map}
+        if type(sessions) is not list or len(sessions) != len(expected_clones):
+            raise ValueError("runtime session locator set is invalid")
+        locators: dict[str, Path] = {}
+        for session in sessions:
+            if type(session) is not dict:
+                raise ValueError("runtime session locator is invalid")
+            clone_id, raw_root = session.get("clone_id"), session.get("stage1_artifact_root")
+            if (type(clone_id) is not str or clone_id in locators
+                    or type(raw_root) is not str):
+                raise ValueError("runtime session locator is invalid")
+            root = _mapped_path(Path(raw_root), relocations)
+            if not _under(root, _mapped_path(arm.arm_root, relocations)):
+                raise ValueError("runtime session locator escapes the arm")
+            locators[clone_id] = root
+        if set(locators) != expected_clones or len(set(locators.values())) != len(locators):
+            raise ValueError("runtime session clone/root bijection is invalid")
+        reports = []
+        identities: set[tuple[int, int]] = set()
+        evaluate, aggregate, opened, observed_bindings = _load_verified_adoption(
+            Path(result_path).parent, arm, identities,
+        )
+        descriptors.extend(opened)
+        bindings.extend(observed_bindings)
+        for clone_id in sorted(locators):
+            report, opened, observed_bindings = _load_offline_session(
+                locators[clone_id], clone_id, identities, evaluate,
+            )
+            reports.append(report)
+            descriptors.extend(opened)
+            bindings.extend(observed_bindings)
+        projection = aggregate(reports)
+        _exact_candidate_projection(projection)
+        unsigned = {key: value for key, value in result.items()
+                    if key != "authenticated_projection"}
+        expected_payload = {
+            "schema_version": 1, "domain": _STAGE1_DOMAIN,
+            "block_id": block.block_id,
+            "block_contract_sha256": canonical_block_contract_sha256(block),
+            "run_id": arm.run_id, "experimental_arm": arm.experimental_arm,
+            "runner_arm": arm.runner_arm,
+            "arm_contract_sha256": canonical_contract_sha256(arm),
+            "unsigned_result_sha256": hashlib.sha256(
+                _canonical_signature_bytes(unsigned)
+            ).hexdigest(),
+            "projection": projection,
+        }
+        from offkaggle.qwen38_attestation import verify_signed_payload
+        violations = verify_signed_payload(
+            result.get("authenticated_projection"),
+            adoption["attestation_public_contract"], expected_payload,
+        )
+        if violations:
+            raise ValueError("signed projection is invalid")
+        for binding in bindings:
+            _revalidate_graph_binding(binding)
+        return projection
+    except BaseException:
+        raise ValueError("Stage1 result bundle is invalid") from None
+    finally:
+        for descriptor in reversed(descriptors):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
 
 
 TEST_ONLY_REPLAY_AUTHORITY = object()
@@ -1017,21 +1730,29 @@ def _validate_effective_identity(
 
 
 def validate_arm_result(
-    block: BlockExpectation, arm: ArmExpectation, result: Any, result_path: Path
+    block: BlockExpectation,
+    arm: ArmExpectation,
+    result: Any,
+    result_path: Path,
+    *,
+    contract_block: BlockExpectation | None = None,
+    contract_arm: ArmExpectation | None = None,
 ) -> list[str]:
     """Return every observed arm-contract violation without raising."""
+    authority_block = contract_block or block
+    authority_arm = contract_arm or arm
     violations = _quarantine_violations(block, arm, result_path)
     prefix = f"{arm.experimental_arm}:"
     if not isinstance(result, Mapping):
         return [*violations, f"{prefix} result is not an object"]
     required = {
         "schema_version": RESULT_SCHEMA_VERSION,
-        "block_id": arm.block_id,
-        "block_contract_sha256": canonical_block_contract_sha256(block),
-        "run_id": arm.run_id,
-        "experimental_arm": arm.experimental_arm,
-        "runner_arm": arm.runner_arm,
-        "contract_sha256": canonical_contract_sha256(arm),
+        "block_id": authority_arm.block_id,
+        "block_contract_sha256": canonical_block_contract_sha256(authority_block),
+        "run_id": authority_arm.run_id,
+        "experimental_arm": authority_arm.experimental_arm,
+        "runner_arm": authority_arm.runner_arm,
+        "contract_sha256": canonical_contract_sha256(authority_arm),
         "stage": "done",
         "error": None,
         "geometry": dict(arm.geometry),
@@ -1104,6 +1825,29 @@ def validate_arm_result(
     if not isinstance(adoption, Mapping) or adoption.get("actions_total") != expected_actions:
         violations.append(f"{prefix} adoption.actions_total does not equal row action totals")
     return violations
+
+
+def _stage1_final_structural_violations(
+    block: BlockExpectation,
+    arm: ArmExpectation,
+    result: Any,
+    result_path: Path,
+    *,
+    contract_block: BlockExpectation,
+    contract_arm: ArmExpectation,
+) -> list[str]:
+    """Keep promotion ineligibility distinct from Stage1 bundle invalidity."""
+    return [
+        violation for violation in validate_arm_result(
+            block,
+            arm,
+            result,
+            result_path,
+            contract_block=contract_block,
+            contract_arm=contract_arm,
+        )
+        if not violation.startswith(INELIGIBLE_PREFIX)
+    ]
 
 
 def _same_root(left: Path, right: Path) -> bool:

@@ -424,6 +424,10 @@ def identity_code_paths(runner: Path, *, arm: str | None = None) -> dict[str, Pa
     }
     if arm == "stage1":
         paths["stage1_patch"] = REPO / "submission/_qwen38_stage1/stage1_patch.py"
+        paths["stage1_typed_state"] = (
+            REPO / "submission/_qwen38_stage1/typed_state.py"
+        )
+        paths["stage1_adoption"] = REPO / "offkaggle/stage1_adoption.py"
         paths["qwen38_attestation"] = REPO / "offkaggle/qwen38_attestation.py"
         paths["dependency_manifest"] = REPO / "pyproject.toml"
         paths["dependency_lock"] = REPO / "uv.lock"
@@ -1525,6 +1529,12 @@ def _main_impl(
     out_dir.mkdir(parents=True, exist_ok=True)
     snapshot_root = out_dir / ".verified_source_snapshot"
     materialize_verified_source_graph(snapshot_root, source_graph)
+    if args.arm == "stage1":
+        adoption_source = execution_inputs.get("stage1_adoption")
+        if adoption_source is not None:
+            adoption_path = snapshot_root / "offkaggle/stage1_adoption.py"
+            adoption_path.parent.mkdir(parents=True, exist_ok=True)
+            adoption_path.write_bytes(adoption_source)
     _install_paths(snapshot_root, arm=args.arm)
 
     bound_ab = snapshot_root / "ab"

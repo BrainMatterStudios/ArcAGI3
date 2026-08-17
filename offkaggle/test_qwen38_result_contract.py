@@ -5,7 +5,9 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -1634,3 +1636,498 @@ def test_arm_contract_rejects_observed_policy_drift(tmp_path: Path, name: str) -
         expectation, arm, result, arm.result_root / "result.json")
 
     assert any(f"policy.observed.{name}" in item for item in violations), violations
+
+
+def _b4_real_sealed_candidate(
+    artifact_root: Path,
+) -> tuple[list[Path], dict[str, object]]:
+    """Create a canonical B3 graph through the committed live runtime."""
+    from offkaggle.stage1_adoption import CandidateAdoptionEvaluator
+    from submission._qwen38_stage1 import test_stage1_patch as fixtures
+
+    stage1 = fixtures._module()
+    holder = fixtures._transaction_modules("action_error")
+    tool_agent = holder["tool_agent"]
+    update = fixtures._empty_update()
+    update["planned_action_prefix"] = [{"action": "UP"}]
+    update["predicted_effect"] = "avatar moves"
+    holder["chat_message"] = {
+        "tool_calls": [{
+            "id": "decision",
+            "type": "function",
+            "function": {
+                "name": "python",
+                "arguments": json.dumps({"code": "pass", "state_update": update}),
+            },
+        }]
+    }
+
+    class Session:
+        def __init__(self, state_path: Path, game_id: str) -> None:
+            self.state_path = state_path
+            self.grid = [[0]]
+            self.game = SimpleNamespace(
+                game_id=game_id,
+                current_state=SimpleNamespace(levels_completed=0),
+            )
+            self.analyzer = tool_agent.ToolAgent()
+            self.analyzer._action_handler = self._handle_action
+
+        def current_frame(self):
+            return SimpleNamespace(grid=self.grid, level=1)
+
+        def play(self):
+            self.analyzer.analyze(self.state_path, 0)
+
+        def _handle_action(self, actions):
+            action = SimpleNamespace(id=SimpleNamespace(name="ACTION1"), data={})
+            payload = self._execute_action(action, batch_index=1, batch_size=1)
+            return {
+                "action_result": payload,
+                "state": {"current_frame": self.grid, "history": [],
+                          "valid_actions": ["UP"]},
+            }
+
+        def _execute_action(self, action, **kwargs):
+            self.grid = [[1]]
+            return {
+                "executed": True, "action_name": "ACTION1", "action_data": {},
+                "level": 1, "score": 0, "reward": 0.0,
+                "valid_actions": ["UP"], "done": False, "game_over": False,
+                "level_completed": False, "run_complete": False,
+                "batch_index": kwargs["batch_index"],
+                "batch_size": kwargs["batch_size"],
+            }
+
+        def _execute_auto_reset(self):
+            return None
+
+        def step_env(self, arguments):
+            return {}
+
+    holder["solver"]._HarnessGameSession = Session
+    stage1.install(
+        enabled=True,
+        tool_agent_module=tool_agent,
+        solver_module=holder["solver"],
+        sandbox_module=holder["sandbox"],
+        artifact_root=artifact_root,
+    )
+    sessions = [
+        Session(artifact_root.parent / f"candidate-{index}.json", f"candidate-{index}")
+        for index in range(2)
+    ]
+    for session in sessions:
+        session.play()
+    roots = [session._stage1_artifact_dir for session in sessions]
+    projection = Session._qwen38_stage1_context_holder.project_sealed_sessions(
+        CandidateAdoptionEvaluator()
+    )
+    assert projection["sessions"][0]["game_id"] == "candidate-0"
+    assert {
+        item["session_seal_sha256"] for item in projection["sessions"]
+    } == {
+        hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest()
+        for root in roots
+    }
+    return roots, projection
+
+
+def _b4_signed_bundle(
+    contract,
+    tmp_path: Path,
+    *,
+    result_mutator=None,
+    payload_mutator=None,
+    graph_mutator=None,
+):
+    from offkaggle.qwen38_attestation import generate_arm_signer, read_one_shot_signer
+
+    block = _expectations(contract, tmp_path)
+    arm = block.arms[1]
+    roots, projection = _b4_real_sealed_candidate(arm.arm_root / "stage1")
+    if graph_mutator is not None:
+        graph_mutator(roots, projection)
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+    seed = authority.raw_seed_once()
+    os_module = __import__("os")
+    read_fd, write_fd = os_module.pipe()
+    os_module.write(write_fd, bytes(seed))
+    seed[:] = b"\0" * len(seed)
+    os_module.close(write_fd)
+    signer = read_one_shot_signer(read_fd, public)
+
+    object.__setattr__(arm, "runner_arm", "stage1")
+    config = copy.deepcopy(dict(arm.config))
+    config.update({
+        "stage1_enabled": True,
+        "stage1_schema_version": 1,
+        "stage1_source_sha256": hashlib.sha256(
+            Path("submission/_qwen38_stage1/stage1_patch.py").read_bytes()
+        ).hexdigest(),
+        "stage1_adoption_v1": {"attestation_public_contract": public},
+    })
+    object.__setattr__(arm, "config", config)
+    hashes = dict(arm.mandatory_hashes)
+    hashes["stage1_adoption"] = hashlib.sha256(
+        Path("offkaggle/stage1_adoption.py").read_bytes()
+    ).hexdigest()
+    hashes["stage1_typed_state"] = hashlib.sha256(
+        Path("submission/_qwen38_stage1/typed_state.py").read_bytes()
+    ).hexdigest()
+    object.__setattr__(arm, "mandatory_hashes", hashes)
+
+    result = _result(contract, arm)
+    result["runner_arm"] = "stage1"
+    result["contract_sha256"] = contract.canonical_contract_sha256(arm)
+    result["block_contract_sha256"] = contract.canonical_block_contract_sha256(block)
+    result["identity"]["config"] = {
+        key: value for key, value in config.items() if key != "policy"
+    }
+    for index, (session, root) in enumerate(zip(
+        result["identity"]["runtime"]["post_run"]["sessions"], roots,
+    )):
+        session.update({
+            "clone_id": f"candidate-{index}",
+            "stage1_artifact_root": str(root),
+        })
+    if result_mutator is not None:
+        result_mutator(result, roots)
+    unsigned = json.loads(json.dumps(
+        result, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        allow_nan=False,
+    ))
+    payload = {
+        "schema_version": 1,
+        "domain": "arcagi3.qwen38.arm-projection.v1",
+        "block_id": block.block_id,
+        "block_contract_sha256": contract.canonical_block_contract_sha256(block),
+        "run_id": arm.run_id,
+        "experimental_arm": arm.experimental_arm,
+        "runner_arm": "stage1",
+        "arm_contract_sha256": contract.canonical_contract_sha256(arm),
+        "unsigned_result_sha256": hashlib.sha256(json.dumps(
+            unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+            allow_nan=False,
+        ).encode("ascii")).hexdigest(),
+        "projection": projection,
+    }
+    if payload_mutator is not None:
+        payload_mutator(payload)
+    result["authenticated_projection"] = signer.sign(payload)
+    manifest_path = block.block_root / "screen_manifest.json"
+    manifest_path.write_text(json.dumps({
+        "schema_version": 2,
+        "block_contract_schema_version": 1,
+        "block_contract_sha256": contract.canonical_block_contract_sha256(block),
+        "contract": contract.expectation_to_dict(block),
+    }, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+    result_path = arm.result_root / "result.json"
+    snapshot = result_path.parent / ".verified_source_snapshot"
+    (snapshot / "offkaggle").mkdir(parents=True)
+    (snapshot / "submission/_qwen38_stage1").mkdir(parents=True)
+    (snapshot / "offkaggle/stage1_adoption.py").write_bytes(
+        Path("offkaggle/stage1_adoption.py").read_bytes()
+    )
+    (snapshot / "submission/_qwen38_stage1/typed_state.py").write_bytes(
+        Path("submission/_qwen38_stage1/typed_state.py").read_bytes()
+    )
+    result_path.write_text(json.dumps(
+        result, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ), encoding="utf-8")
+    return manifest_path, result_path, roots, projection
+
+
+def test_b4_standalone_consumer_recomputes_real_sealed_candidate_before_signature(
+    tmp_path: Path,
+) -> None:
+    contract = load_contract_module()
+    manifest_path, result_path, _root, projection = _b4_signed_bundle(contract, tmp_path)
+
+    verified = contract.verify_stage1_result_bundle(manifest_path, result_path)
+
+    assert verified == projection
+
+
+@pytest.mark.parametrize("relative_path", [
+    "attempts.jsonl", "turns.jsonl", "issued_receipt_registry.json",
+    "evidence_owners.json", "events.jsonl", "manifest.json",
+    "evidence/evidence.sqlite3", "evidence/evidence.seal.json",
+])
+def test_b4_standalone_consumer_rejects_each_real_graph_mutation_even_if_echo_changes(
+    tmp_path: Path, relative_path: str,
+) -> None:
+    contract = load_contract_module()
+    manifest_path, result_path, roots, _projection = _b4_signed_bundle(contract, tmp_path)
+    with (roots[0] / relative_path).open("ab") as handle:
+        handle.write(b"x")
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    result["authenticated_projection"]["payload"]["projection"]["local_gates"][
+        "overall_usefulness"
+    ] = False
+    result_path.write_text(json.dumps(result), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Stage1 result bundle is invalid"):
+        contract.verify_stage1_result_bundle(manifest_path, result_path)
+
+
+@pytest.mark.parametrize("target", ["result", "manifest", "attempts"])
+def test_b4_standalone_consumer_rejects_duplicate_json_keys(
+    tmp_path: Path, target: str,
+) -> None:
+    contract = load_contract_module()
+    manifest_path, result_path, roots, _projection = _b4_signed_bundle(contract, tmp_path)
+    path = {"result": result_path, "manifest": manifest_path,
+            "attempts": roots[0] / "attempts.jsonl"}[target]
+    raw = path.read_bytes()
+    if target == "attempts":
+        raw = raw.replace(b'{"', b'{"schema_version":1,"', 1)
+    else:
+        raw = raw.replace(b"{", b'{"schema_version":1,', 1)
+    path.write_bytes(raw)
+
+    with pytest.raises(ValueError, match="Stage1 result bundle is invalid"):
+        contract.verify_stage1_result_bundle(manifest_path, result_path)
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda result, _roots: result["identity"]["runtime"]["post_run"]["sessions"][0]
+        .update({"clone_id": "wrong-clone"}),
+    lambda result, _roots: result["identity"]["runtime"]["post_run"]["sessions"][0]
+        .update({"stage1_artifact_root": "/tmp/repointed"}),
+    lambda result, _roots: result["identity"]["runtime"]["post_run"]["sessions"][0]
+        .pop("stage1_artifact_root"),
+    lambda result, _roots: result["identity"]["runtime"]["post_run"]["sessions"][1]
+        .update({"clone_id": "candidate-0"}),
+    lambda result, roots: result["identity"]["runtime"]["post_run"]["sessions"][1]
+        .update({"stage1_artifact_root": str(roots[0])}),
+    lambda result, roots: (
+        result["identity"]["runtime"]["post_run"]["sessions"][0]
+            .update({"stage1_artifact_root": str(roots[1])}),
+        result["identity"]["runtime"]["post_run"]["sessions"][1]
+            .update({"stage1_artifact_root": str(roots[0])}),
+    ),
+])
+def test_b4_standalone_consumer_rejects_validly_signed_bad_runtime_graph(
+    tmp_path: Path, mutation,
+) -> None:
+    contract = load_contract_module()
+    manifest_path, result_path, _root, _projection = _b4_signed_bundle(
+        contract, tmp_path, result_mutator=mutation,
+    )
+
+    with pytest.raises(ValueError, match="Stage1 result bundle is invalid"):
+        contract.verify_stage1_result_bundle(manifest_path, result_path)
+
+
+def test_b4_standalone_consumer_rejects_validly_signed_wrong_projection(
+    tmp_path: Path,
+) -> None:
+    contract = load_contract_module()
+
+    def mutate(payload):
+        payload["projection"]["projection_type"] = "comparative_pass"
+
+    manifest_path, result_path, _roots, _projection = _b4_signed_bundle(
+        contract, tmp_path, payload_mutator=mutate,
+    )
+
+    with pytest.raises(ValueError, match="Stage1 result bundle is invalid"):
+        contract.verify_stage1_result_bundle(manifest_path, result_path)
+
+
+@pytest.mark.parametrize("relative", [
+    "offkaggle/stage1_adoption.py",
+    "submission/_qwen38_stage1/typed_state.py",
+])
+def test_b4_standalone_consumer_rejects_verified_snapshot_tamper(
+    tmp_path: Path, relative: str,
+) -> None:
+    contract = load_contract_module()
+    manifest_path, result_path, _roots, _projection = _b4_signed_bundle(
+        contract, tmp_path,
+    )
+    snapshot_file = result_path.parent / ".verified_source_snapshot" / relative
+    snapshot_file.write_bytes(snapshot_file.read_bytes() + b"\n# tampered\n")
+
+    with pytest.raises(ValueError, match="Stage1 result bundle is invalid"):
+        contract.verify_stage1_result_bundle(manifest_path, result_path)
+
+
+def test_b4_standalone_consumer_does_not_execute_live_adoption_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import offkaggle.stage1_adoption as live_adoption
+
+    contract = load_contract_module()
+    manifest_path, result_path, _roots, projection = _b4_signed_bundle(
+        contract, tmp_path,
+    )
+    monkeypatch.setattr(
+        live_adoption, "evaluate_candidate_adoption",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("live evaluator executed")
+        ),
+    )
+    monkeypatch.setattr(
+        live_adoption, "aggregate_candidate_reports",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("live aggregate executed")
+        ),
+    )
+
+    assert contract.verify_stage1_result_bundle(manifest_path, result_path) == projection
+
+
+@pytest.mark.parametrize("field,mutate", [
+    ("session_id", lambda _value: "attacker-session"),
+    ("session_id", lambda _value: 7),
+    ("transition_count", lambda _value: True),
+    ("transition_count", lambda value: float(value)),
+    ("event_count", lambda value: float(value)),
+])
+def test_b4_rejects_validly_signed_manifest_report_identity_or_type_mismatch(
+    tmp_path: Path, field: str, mutate,
+) -> None:
+    contract = load_contract_module()
+
+    def mutate_graph(roots, projection):
+        manifest_path = roots[0] / "manifest.json"
+        original_raw = manifest_path.read_bytes()
+        original_digest = hashlib.sha256(original_raw).hexdigest()
+        manifest = json.loads(original_raw)
+        payload = manifest["session_seal_payload"]
+        payload[field] = mutate(payload[field])
+        rewritten = json.dumps(
+            manifest, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, allow_nan=False,
+        ).encode("utf-8")
+        manifest_path.write_bytes(rewritten)
+        replacement_digest = hashlib.sha256(rewritten).hexdigest()
+        for session in projection["sessions"]:
+            if session["session_seal_sha256"] == original_digest:
+                session["session_seal_sha256"] = replacement_digest
+
+    manifest_path, result_path, _roots, _projection = _b4_signed_bundle(
+        contract, tmp_path, graph_mutator=mutate_graph,
+    )
+
+    with pytest.raises(ValueError, match="Stage1 result bundle is invalid"):
+        contract.verify_stage1_result_bundle(manifest_path, result_path)
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda result, _roots: result["rows"][0].update({"score": 101.0}),
+    lambda result, _roots: result["identity"]["request_sample"]["payload"]
+        .update({"temperature": 1.0}),
+    lambda result, _roots: result["hashes"].update({"driver": "0" * 64}),
+    lambda result, _roots: result.update({"ended_utc": "2026-08-17T00:00:00Z"}),
+    lambda result, _roots: result["rows"][0].update({"source_id": "full/other.json"}),
+])
+def test_b4_rejects_validly_signed_invalid_final_result_semantics(
+    tmp_path: Path, mutation,
+) -> None:
+    contract = load_contract_module()
+    manifest_path, result_path, _roots, _projection = _b4_signed_bundle(
+        contract, tmp_path, result_mutator=mutation,
+    )
+
+    with pytest.raises(ValueError, match="Stage1 result bundle is invalid"):
+        contract.verify_stage1_result_bundle(manifest_path, result_path)
+
+
+def test_b4_stage1_final_keeps_structural_failure_alongside_ineligibility(
+    tmp_path: Path,
+) -> None:
+    contract = load_contract_module()
+    manifest_path, result_path, _roots, _projection = _b4_signed_bundle(
+        contract,
+        tmp_path,
+        result_mutator=lambda result, _roots: result["rows"][0].update(
+            {"score": 101.0}
+        ),
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    block = contract.block_expectation_from_dict(manifest["contract"])
+    arm = next(item for item in block.arms if item.experimental_arm == "candidate")
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    violations = contract.validate_arm_result(block, arm, result, result_path)
+
+    assert any(item.startswith("INELIGIBLE:") for item in violations)
+    assert any("score must be finite" in item for item in violations)
+    with pytest.raises(ValueError, match="Stage1 result bundle is invalid"):
+        contract.verify_stage1_result_bundle(manifest_path, result_path)
+
+
+def test_b4_accepts_only_authorized_whole_block_relocation(tmp_path: Path) -> None:
+    contract = load_contract_module()
+    original = tmp_path / "original"
+    manifest_path, result_path, _roots, projection = _b4_signed_bundle(
+        contract, original,
+    )
+    relocated_root = tmp_path / "relocated-block"
+    shutil.copytree(manifest_path.parent, relocated_root)
+    relocated_manifest = relocated_root / manifest_path.relative_to(manifest_path.parent)
+    relocated_result = relocated_root / result_path.relative_to(manifest_path.parent)
+
+    verified = contract.verify_stage1_result_bundle(
+        relocated_manifest,
+        relocated_result,
+        trusted_relocations={str(manifest_path.parent): str(relocated_root)},
+    )
+
+    assert verified == projection
+
+
+@pytest.mark.parametrize("relocation_factory", [
+    lambda old, new: {str(old / "candidate"): str(new / "candidate")},
+    lambda old, new: {
+        str(old): str(new),
+        str(old / "candidate"): str(new / "candidate"),
+    },
+    lambda old, new: {
+        str(old): str(new),
+        str(old / "candidate/stage1/candidate-0"):
+            str(new / "candidate/stage1/candidate-0"),
+    },
+])
+def test_b4_rejects_partial_multiple_or_session_root_relocation_authority(
+    tmp_path: Path, relocation_factory,
+) -> None:
+    contract = load_contract_module()
+    original = tmp_path / "original"
+    manifest_path, result_path, _roots, _projection = _b4_signed_bundle(
+        contract, original,
+    )
+    relocated_root = tmp_path / "relocated-block"
+    shutil.copytree(manifest_path.parent, relocated_root)
+
+    with pytest.raises(ValueError, match="Stage1 result bundle is invalid"):
+        contract.verify_stage1_result_bundle(
+            relocated_root / manifest_path.relative_to(manifest_path.parent),
+            relocated_root / result_path.relative_to(manifest_path.parent),
+            trusted_relocations=relocation_factory(manifest_path.parent, relocated_root),
+        )
+
+
+def test_b4_rejects_hardlinked_stage1_authority(tmp_path: Path) -> None:
+    contract = load_contract_module()
+    manifest_path, result_path, roots, _projection = _b4_signed_bundle(contract, tmp_path)
+    authority = roots[0] / "attempts.jsonl"
+    alias = roots[0] / "attempts.alias"
+    __import__("os").link(authority, alias)
+
+    with pytest.raises(ValueError, match="Stage1 result bundle is invalid"):
+        contract.verify_stage1_result_bundle(manifest_path, result_path)
+
+
+@pytest.mark.parametrize("relative", ["EXTRA", "evidence/evidence.sqlite3-wal",
+                                       "evidence/evidence.sqlite3-shm"])
+def test_b4_rejects_extra_or_sqlite_sidecar(tmp_path: Path, relative: str) -> None:
+    contract = load_contract_module()
+    manifest_path, result_path, roots, _projection = _b4_signed_bundle(contract, tmp_path)
+    (roots[0] / relative).write_bytes(b"unexpected")
+
+    with pytest.raises(ValueError, match="Stage1 result bundle is invalid"):
+        contract.verify_stage1_result_bundle(manifest_path, result_path)
