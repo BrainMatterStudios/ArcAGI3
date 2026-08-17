@@ -304,7 +304,9 @@ def _request_controls_v2_violations(
             or (controls.get("max_output_tokens") is not None
                 and (type(controls.get("max_output_tokens")) is not int
                      or controls.get("max_output_tokens") not in {4096, 8192}))
-            or controls.get("token_trace") != "disabled"
+            or controls.get("token_trace") != (
+                "exact_vllm_token_ids_v1"
+                if config.get("request_schema_version") == 3 else "disabled")
             or type(controls.get("prompt_reply_reserve_tokens")) is not int
             or controls.get("prompt_reply_reserve_tokens") != 512):
         return [f"{prefix}.request_controls_v1 is invalid"]
@@ -1504,12 +1506,14 @@ def _validate_effective_identity(
                 "message_nested_schema_sha256", "system_prompt_sha256",
                 "tool_names", "tool_schema_sha256",
             }
-            if config.get("request_schema_version") == 2:
+            if config.get("request_schema_version") in {2, 3}:
                 expected_payload_keys.update({
                     "reasoning_effort", "max_tokens_present", "enable_thinking",
                     "enable_thinking_source", "prompt_reply_reserve_tokens",
                     "omitted_sampling_controls",
                 })
+            if config.get("request_schema_version") == 3:
+                expected_payload_keys.add("return_token_ids")
             if set(payload) != expected_payload_keys:
                 violations.append(f"{prefix}.request_sample.payload schema is not exact")
             request_to_config = {
@@ -1552,9 +1556,13 @@ def _validate_effective_identity(
                 violations.append(f"{prefix}.request_sample.payload.raw_keys is invalid")
             elif "stop" in raw_keys or arm.config.get("stop_tokens") != []:
                 violations.append(f"{prefix}.request_sample.payload.stop contract is invalid")
-            if config.get("request_schema_version") == 2:
+            if config.get("request_schema_version") in {2, 3}:
                 violations.extend(_request_controls_v2_violations(
                     payload, config, f"{prefix}.request_sample.payload"))
+            if (config.get("request_schema_version") == 3
+                    and payload.get("return_token_ids") is not True):
+                violations.append(
+                    f"{prefix}.request_sample.payload.return_token_ids is not literal True")
         if not _exact_contract_value(
                 request.get("image_schema_version"), arm.config.get("image_schema_version")):
             violations.append(f"{prefix}.request_sample.image_schema_version does not match")
@@ -1701,12 +1709,14 @@ def _validate_effective_identity(
                 "message_nested_schema_sha256", "system_prompt_sha256",
                 "tool_names", "tool_schema_sha256",
             }
-            if config.get("request_schema_version") == 2:
+            if config.get("request_schema_version") in {2, 3}:
                 expected_payload_keys.update({
                     "reasoning_effort", "max_tokens_present", "enable_thinking",
                     "enable_thinking_source", "prompt_reply_reserve_tokens",
                     "omitted_sampling_controls",
                 })
+            if config.get("request_schema_version") == 3:
+                expected_payload_keys.add("return_token_ids")
             if set(payload) != expected_payload_keys:
                 violations.append(f"{prefix}.requests[{index}].payload schema is not exact")
             for request_key, config_key in {
@@ -1739,9 +1749,13 @@ def _validate_effective_identity(
                 violations.append(f"{prefix}.requests[{index}].payload.raw_keys is invalid")
             elif "stop" in raw_keys or arm.config.get("stop_tokens") != []:
                 violations.append(f"{prefix}.requests[{index}].payload.stop contract is invalid")
-            if config.get("request_schema_version") == 2:
+            if config.get("request_schema_version") in {2, 3}:
                 violations.extend(_request_controls_v2_violations(
                     payload, config, f"{prefix}.requests[{index}].payload"))
+            if (config.get("request_schema_version") == 3
+                    and payload.get("return_token_ids") is not True):
+                violations.append(
+                    f"{prefix}.requests[{index}].payload.return_token_ids is not literal True")
             roles = payload.get("message_roles")
             if (not isinstance(roles, list) or len(roles) < 2 or roles[0] != "system"
                     or roles[1] != "user" or roles.count("system") != 1

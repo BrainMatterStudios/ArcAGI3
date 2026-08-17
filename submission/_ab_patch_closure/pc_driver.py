@@ -349,14 +349,15 @@ def _pc_effective_config(tool_agent_module, solver, upscale, server_identity_v1=
     control_json = _pc_os.environ.get("LOCAL_ANALYZER_REQUEST_CONTROLS_V1")
     if control_json is not None:
         control = _pc_runtime_request_controls_v1(control_json)
+        exact_trace = control["token_trace"] == "exact_vllm_token_ids_v1"
         config.update({
-            "request_schema_version": 2,
+            "request_schema_version": 3 if exact_trace else 2,
             "max_output_tokens": control["max_output_tokens"],
             "request_payload_keys": [
                 "chat_template_kwargs",
                 *(["max_tokens"] if control["max_output_tokens"] is not None else []),
-                "messages", "model", "seed", "stream", "temperature", "tool_choice",
-                "tools", "top_k", "top_p",
+                "messages", "model", *(["return_token_ids"] if exact_trace else []),
+                "seed", "stream", "temperature", "tool_choice", "tools", "top_k", "top_p",
             ],
             "request_controls_v1": control,
         })
@@ -389,7 +390,8 @@ def _pc_runtime_request_controls_v1(raw):
             or (control.get("max_output_tokens") is not None
                 and (type(control.get("max_output_tokens")) is not int
                      or control["max_output_tokens"] not in {4096, 8192}))
-            or control.get("token_trace") != "disabled"
+            or control.get("token_trace") not in {
+                "disabled", "exact_vllm_token_ids_v1"}
             or type(control.get("prompt_reply_reserve_tokens")) is not int
             or control.get("prompt_reply_reserve_tokens") != 512):
         raise RuntimeError("[pc] immutable request contract drifted: request_controls")
@@ -789,7 +791,7 @@ def _pc_sanitize_request_sample(
         str(name).lower() == "content-type" for name in headers) else [])
     chat_template = payload.get("chat_template_kwargs")
     v2_controls = None
-    if request_schema_version == 2:
+    if request_schema_version in {2, 3}:
         v2_controls = _pc_v2_control_evidence(payload)
     elif (strict and (type(chat_template) is not dict
                       or set(chat_template) != {"enable_thinking"}
@@ -825,6 +827,11 @@ def _pc_sanitize_request_sample(
     }
     if v2_controls is not None:
         safe_payload.update(v2_controls)
+    if request_schema_version == 3:
+        if payload.get("return_token_ids") is not True:
+            raise RuntimeError(
+                "[pc] immutable request contract drifted: return_token_ids")
+        safe_payload["return_token_ids"] = True
     usage = usage if isinstance(usage, dict) else {}
     visual = usage.get("visual_tokens")
     return {
@@ -920,7 +927,7 @@ def _pc_validate_request_contract(observed, expected):
         mismatches.append("payload_keys")
     if expected.get("stop_tokens") == [] and "stop" in payload.get("raw_keys", []):
         mismatches.append("stop")
-    if expected.get("request_schema_version") == 2:
+    if expected.get("request_schema_version") in {2, 3}:
         try:
             controls = _pc_runtime_request_controls_v1(
                 _pc_json.dumps(expected.get("request_controls_v1"), sort_keys=True,
@@ -942,6 +949,9 @@ def _pc_validate_request_contract(observed, expected):
             for name, value in expected_v2.items():
                 if not _pc_exact_contract_value(payload.get(name), value):
                     mismatches.append(name)
+        if (expected.get("request_schema_version") == 3
+                and payload.get("return_token_ids") is not True):
+            mismatches.append("return_token_ids")
     if mismatches:
         raise RuntimeError(
             "[pc] immutable request contract drifted: " + ",".join(sorted(mismatches)))

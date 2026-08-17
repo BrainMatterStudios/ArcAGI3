@@ -34,6 +34,7 @@ from inference.agent.runtime_state import Frame, HistoryEntry, RUNTIME_STATE_FIL
 from inference.utils.openai_compat import (
     build_chat_payload,
     build_headers,
+    extract_exact_vllm_token_ids_v1,
     load_request_controls_v1_from_environment,
 )
 
@@ -913,6 +914,7 @@ class _ChatCompletionResult:
     message: dict[str, Any]
     finish_reason: str = ""
     usage: dict[str, Any] | None = None
+    token_trace_v1: dict[str, object] | None = None
 
 
 class ToolAgent:
@@ -1345,15 +1347,23 @@ class ToolAgent:
             if detail:
                 message += f" | response: {detail}"
             raise requests.RequestException(message)
-        payload = response.json()
-        choices = payload.get("choices", [])
+        response_payload = response.json()
+        choices = response_payload.get("choices", [])
         if not choices:
             raise requests.RequestException("server returned no choices")
         choice = choices[0]
+        token_trace_v1 = None
+        if (
+            _REQUEST_CONTROLS_V1 is not None
+            and _REQUEST_CONTROLS_V1.enabled
+            and _REQUEST_CONTROLS_V1.token_trace == "exact_vllm_token_ids_v1"
+        ):
+            token_trace_v1 = extract_exact_vllm_token_ids_v1(payload, response_payload)
         return _ChatCompletionResult(
             message=choice.get("message", {}),
             finish_reason=str(choice.get("finish_reason", "") or ""),
-            usage=payload.get("usage"),
+            usage=response_payload.get("usage"),
+            token_trace_v1=token_trace_v1,
         )
 
     def _trim_tool_text(self, text: str) -> tuple[str, bool]:

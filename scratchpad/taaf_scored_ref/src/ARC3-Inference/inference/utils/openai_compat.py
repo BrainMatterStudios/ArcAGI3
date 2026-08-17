@@ -182,5 +182,85 @@ def build_chat_payload(
         payload["chat_template_kwargs"] = chat_template_kwargs
         if seed is not None and seed >= 0:
             payload["seed"] = seed
+        if (
+            request_controls_v1 is not None
+            and request_controls_v1.enabled
+            and request_controls_v1.token_trace == "exact_vllm_token_ids_v1"
+        ):
+            payload["return_token_ids"] = True
 
     return payload
+
+
+def extract_exact_vllm_token_ids_v1(
+    request_payload: object,
+    response_payload: object,
+) -> dict[str, object]:
+    """Validate vLLM 0.19's native non-streaming token-ID response.
+
+    Exact trace mode intentionally has no tokenizer-based or text-based
+    fallback.  A malformed or incomplete server response invalidates the
+    request rather than silently changing the capture protocol.
+    """
+    def invalid() -> None:
+        raise ValueError("exact server token trace is invalid")
+
+    def token_array(value: object) -> list[int]:
+        if (
+            type(value) is not list
+            or len(value) > 65_536
+            or any(type(token) is not int or token < 0 for token in value)
+        ):
+            invalid()
+        return list(value)
+
+    def count(value: object) -> int:
+        if type(value) is not int or value < 0:
+            invalid()
+        return value
+
+    if (
+        type(request_payload) is not dict
+        or request_payload.get("stream") is not False
+        or request_payload.get("return_token_ids") is not True
+        or type(response_payload) is not dict
+    ):
+        invalid()
+    response_id = response_payload.get("id")
+    if type(response_id) is not str or not response_id:
+        invalid()
+    prompt_ids = token_array(response_payload.get("prompt_token_ids"))
+    choices = response_payload.get("choices")
+    if type(choices) is not list or len(choices) != 1 or type(choices[0]) is not dict:
+        invalid()
+    choice = choices[0]
+    if type(choice.get("index")) is not int or choice.get("index") != 0:
+        invalid()
+    generated_ids = token_array(choice.get("token_ids"))
+    finish_reason = choice.get("finish_reason")
+    if type(finish_reason) is not str or not finish_reason:
+        invalid()
+    usage = response_payload.get("usage")
+    if type(usage) is not dict:
+        invalid()
+    prompt_tokens = count(usage.get("prompt_tokens"))
+    completion_tokens = count(usage.get("completion_tokens"))
+    total_tokens = count(usage.get("total_tokens"))
+    if (
+        len(prompt_ids) != prompt_tokens
+        or len(generated_ids) != completion_tokens
+        or total_tokens != prompt_tokens + completion_tokens
+    ):
+        invalid()
+    return {
+        "response_id": response_id,
+        "choice_index": 0,
+        "raw_prompt_token_ids": prompt_ids,
+        "raw_generated_token_ids": generated_ids,
+        "finish_reason": finish_reason,
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+        },
+    }

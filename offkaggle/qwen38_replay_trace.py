@@ -1,0 +1,932 @@
+"""Frozen, content-minimizing replay manifests and exact vLLM token traces.
+
+This module is deliberately usable without importing the scored harness or a
+serving client.  The R1 launcher can therefore run its complete preflight and
+create the immutable manifest before it is allowed to bind networking.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import tempfile
+import threading
+from typing import Mapping
+
+try:
+    from qwen38_request_controls import RequestControls, request_controls_to_dict
+    from run_wave import validated_server_identity_v1
+except ModuleNotFoundError:
+    from offkaggle.qwen38_request_controls import RequestControls, request_controls_to_dict
+    from offkaggle.run_wave import validated_server_identity_v1
+
+
+MANIFEST_SCHEMA_VERSION = 1
+TRACE_SCHEMA_VERSION = 1
+CAPTURE_PROTOCOL = "exact_vllm_token_ids_v1"
+MAX_CORPUS_PROMPTS = 256
+MIN_REPLAY_PROMPTS = 10
+MAX_RAW_CORPUS_BYTES = 1_048_576
+MAX_IMAGES_PER_PROMPT = 4
+MAX_TOKEN_IDS_PER_ARRAY = 65_536
+ZERO_SHA256 = "0" * 64
+
+_DIGEST_CHARS = frozenset("0123456789abcdef")
+_CORPUS_ROLES = frozenset({"protected", "default", "public_synthetic"})
+_OUTCOME_CLASSES = frozenset({
+    "success_content", "success_tool_call", "empty_response", "malformed_tool_call",
+    "http_error", "parse_error",
+})
+_STRATA_KEYS = frozenset({"game", "turn", "prompt_length_quartile", "phase"})
+_FORBIDDEN_RAW_KEYS = frozenset({
+    "authorization", "authentication", "auth", "headers", "url", "base_url",
+    "endpoint", "environment", "env", "secret", "token", "api_key", "password",
+    "backend_exception", "exception", "traceback",
+})
+_SAFE_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
+
+
+class ReplayContractError(ValueError):
+    """A generic fail-closed replay-contract failure."""
+
+
+def _fail() -> None:
+    raise ReplayContractError("replay contract is invalid")
+
+
+def _is_digest(value: object) -> bool:
+    return type(value) is str and len(value) == 64 and set(value).issubset(_DIGEST_CHARS)
+
+
+def _is_safe_identifier(value: object) -> bool:
+    return bool(
+        type(value) is str
+        and _SAFE_IDENTIFIER_RE.fullmatch(value)
+        and not value.lower().startswith("bearer")
+    )
+
+
+def _builtin_json_tree(value: object) -> bool:
+    if value is None or type(value) in {str, bool, int}:
+        return True
+    if type(value) is float:
+        return math.isfinite(value)
+    if type(value) is list:
+        return all(_builtin_json_tree(item) for item in value)
+    if type(value) is dict:
+        return all(type(key) is str and _builtin_json_tree(item)
+                   for key, item in value.items())
+    return False
+
+
+def _exact_value(observed: object, expected: object) -> bool:
+    if type(observed) is not type(expected):
+        return False
+    if type(expected) is dict:
+        return (set(observed) == set(expected)
+                and all(_exact_value(observed[key], item)
+                        for key, item in expected.items()))
+    if type(expected) is list:
+        return (len(observed) == len(expected)
+                and all(_exact_value(item, wanted)
+                        for item, wanted in zip(observed, expected)))
+    return observed == expected
+
+
+def _canonical_json_bytes(value: object) -> bytes:
+    if not _builtin_json_tree(value):
+        _fail()
+    try:
+        return json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+            allow_nan=False,
+        ).encode("ascii")
+    except (TypeError, ValueError, UnicodeEncodeError):
+        _fail()
+
+
+def canonical_json_sha256(value: object) -> str:
+    return hashlib.sha256(_canonical_json_bytes(value)).hexdigest()
+
+
+def _validate_strata(value: object) -> dict[str, object]:
+    if (type(value) is not dict or set(value) != _STRATA_KEYS
+            or any(type(key) is not str for key in value)):
+        _fail()
+    game = value.get("game")
+    turn = value.get("turn")
+    quartile = value.get("prompt_length_quartile")
+    phase = value.get("phase")
+    if (type(game) is not str or not game or type(turn) is not str
+            or turn not in {"first", "continuation"}
+            or type(quartile) is not int or quartile not in {1, 2, 3, 4}
+            or type(phase) is not str or phase not in {"inspect", "act"}):
+        _fail()
+    return dict(value)
+
+
+def _raw_tree_is_safe(value: object, *, parent_key: str = "") -> tuple[bool, int]:
+    """Reject transport/security material; count explicitly allowed PNG data images."""
+    images = 0
+    if type(value) is dict:
+        for key, item in value.items():
+            if type(key) is not str or key.lower() in _FORBIDDEN_RAW_KEYS:
+                return False, images
+            safe, count = _raw_tree_is_safe(item, parent_key=key.lower())
+            if not safe:
+                return False, images
+            images += count
+        return True, images
+    if type(value) is list:
+        for item in value:
+            safe, count = _raw_tree_is_safe(item, parent_key=parent_key)
+            if not safe:
+                return False, images
+            images += count
+        return True, images
+    if type(value) is str:
+        lowered = value.lower()
+        if lowered.startswith("data:image/png;base64,"):
+            return True, 1
+        if "://" in lowered or "bearer " in lowered:
+            return False, images
+    return _builtin_json_tree(value), images
+
+
+def validate_corpus_document(
+    value: object, *, public_synthetic_authority: object | None = None,
+) -> dict[str, object]:
+    """Validate the bounded local corpus without exposing protected content."""
+    if (type(value) is not dict
+            or set(value) != {"schema_version", "corpus_role", "prompts"}
+            or any(type(key) is not str for key in value)
+            or type(value.get("schema_version")) is not int
+            or value.get("schema_version") != 1
+            or type(value.get("corpus_role")) is not str
+            or value.get("corpus_role") not in _CORPUS_ROLES
+            or type(value.get("prompts")) is not list
+            or not 1 <= len(value["prompts"]) <= MAX_CORPUS_PROMPTS):
+        _fail()
+    role = value["corpus_role"]
+    prompt_ids: set[str] = set()
+    for prompt in value["prompts"]:
+        expected_keys = {"prompt_id", "request_sha256", "strata"}
+        if role == "public_synthetic":
+            expected_keys.add("request")
+        if (type(prompt) is not dict or set(prompt) != expected_keys
+                or any(type(key) is not str for key in prompt)):
+            _fail()
+        prompt_id = prompt.get("prompt_id")
+        if not _is_safe_identifier(prompt_id) or prompt_id in prompt_ids:
+            _fail()
+        prompt_ids.add(prompt_id)
+        if not _is_digest(prompt.get("request_sha256")):
+            _fail()
+        _validate_strata(prompt.get("strata"))
+        if role == "public_synthetic":
+            request = prompt.get("request")
+            if type(request) is not dict or not request:
+                _fail()
+            safe, image_count = _raw_tree_is_safe(request)
+            if (not safe or image_count > MAX_IMAGES_PER_PROMPT
+                    or canonical_json_sha256(request) != prompt["request_sha256"]):
+                _fail()
+    corpus_bytes = _canonical_json_bytes(value)
+    if len(corpus_bytes) > MAX_RAW_CORPUS_BYTES:
+        _fail()
+    if role == "public_synthetic":
+        authority = public_synthetic_authority
+        if (type(authority) is not dict
+                or set(authority) != {"schema_version", "authority_type", "corpus_sha256"}
+                or any(type(key) is not str for key in authority)
+                or type(authority.get("schema_version")) is not int
+                or authority.get("schema_version") != 1
+                or type(authority.get("authority_type")) is not str
+                or authority.get("authority_type") != "audited_local_public_synthetic_v1"
+                or authority.get("corpus_sha256") != hashlib.sha256(corpus_bytes).hexdigest()):
+            _fail()
+    elif public_synthetic_authority is not None:
+        _fail()
+    return json.loads(corpus_bytes)
+
+
+def _corpus_projection(corpus: Mapping[str, object]) -> dict[str, object]:
+    prompts = []
+    for prompt in corpus["prompts"]:  # type: ignore[index]
+        prompts.append({
+            "prompt_id": prompt["prompt_id"],
+            "request_sha256": prompt["request_sha256"],
+            "strata": dict(prompt["strata"]),
+        })
+    return {
+        "schema_version": 1,
+        "corpus_role": corpus["corpus_role"],
+        "ordered_prompts": prompts,
+        "corpus_sha256": canonical_json_sha256(corpus),
+    }
+
+
+def _traced_arms() -> list[dict[str, object]]:
+    values = (
+        ("A", "inherit", None),
+        ("B", "medium", None),
+        ("C", "inherit", 8192),
+        ("D", "medium", 8192),
+    )
+    return [{
+        "arm_id": arm_id,
+        "request_controls_v1": request_controls_to_dict(RequestControls(
+            True, effort, cap, CAPTURE_PROTOCOL, 512,
+        )),
+    } for arm_id, effort, cap in values]
+
+
+def _validate_model_identity(value: object) -> dict[str, object]:
+    keys = {"model_id", "model_revision", "tokenizer_sha256", "chat_template_sha256"}
+    if (type(value) is not dict or set(value) != keys
+            or any(type(key) is not str for key in value)
+            or type(value.get("model_id")) is not str
+            or value.get("model_id") != "Qwen/Qwen3.8-27B-FP8"
+            or type(value.get("model_revision")) is not str
+            or len(value["model_revision"]) != 40
+            or not set(value["model_revision"]).issubset(_DIGEST_CHARS)
+            or not _is_digest(value.get("tokenizer_sha256"))
+            or not _is_digest(value.get("chat_template_sha256"))):
+        _fail()
+    return dict(value)
+
+
+def _validate_seeds(value: object) -> list[int]:
+    if (type(value) is not list or len(value) != 3
+            or any(type(seed) is not int or seed < 0 for seed in value)
+            or len(set(value)) != 3):
+        _fail()
+    return list(value)
+
+
+def _balanced_request_order(
+    prompts: list[dict[str, object]], seeds: list[int],
+) -> list[dict[str, object]]:
+    arms = ("A", "B", "C", "D")
+    rows: list[dict[str, object]] = []
+    block = 0
+    for prompt in prompts:
+        for seed in seeds:
+            rotation = block % len(arms)
+            order = arms[rotation:] + arms[:rotation]
+            for position, arm_id in enumerate(order):
+                rows.append({
+                    "order_index": len(rows),
+                    "prompt_id": prompt["prompt_id"],
+                    "seed": seed,
+                    "position": position,
+                    "arm_id": arm_id,
+                })
+            block += 1
+    return rows
+
+
+def build_replay_manifest(
+    corpus_document: object, *, model_identity: object,
+    server_identity_v1: object, seeds: object,
+    public_synthetic_authority: object | None = None,
+    token_id_capture_authority: object | None = None,
+) -> dict[str, object]:
+    corpus = validate_corpus_document(
+        corpus_document, public_synthetic_authority=public_synthetic_authority)
+    if len(corpus["prompts"]) < MIN_REPLAY_PROMPTS:  # type: ignore[arg-type]
+        _fail()
+    model = _validate_model_identity(model_identity)
+    try:
+        server = validated_server_identity_v1(server_identity_v1)
+    except (TypeError, ValueError):
+        _fail()
+    if (server["model_revision"] != model["model_revision"]
+            or server["tokenizer_sha256"] != model["tokenizer_sha256"]
+            or server["chat_template_sha256"] != model["chat_template_sha256"]):
+        _fail()
+    exact_seeds = _validate_seeds(seeds)
+    projected = _corpus_projection(corpus)
+    if (type(token_id_capture_authority) is not dict
+            or set(token_id_capture_authority) != {
+                "schema_version", "authority_type", "corpus_sha256"}
+            or any(type(key) is not str for key in token_id_capture_authority)
+            or type(token_id_capture_authority.get("schema_version")) is not int
+            or token_id_capture_authority.get("schema_version") != 1
+            or type(token_id_capture_authority.get("authority_type")) is not str
+            or token_id_capture_authority.get("authority_type")
+            != "audited_replay_token_ids_v1"
+            or token_id_capture_authority.get("corpus_sha256")
+            != projected["corpus_sha256"]):
+        _fail()
+    manifest: dict[str, object] = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "capture_protocol": CAPTURE_PROTOCOL,
+        "corpus": projected,
+        "model_identity": model,
+        "arms": _traced_arms(),
+        "sampling_controls": {
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+        },
+        "token_id_capture_authority": dict(token_id_capture_authority),
+        "seeds": exact_seeds,
+        "request_order": _balanced_request_order(projected["ordered_prompts"], exact_seeds),
+        "capture_contract": {
+            "response_mode": "non_streaming",
+            "server_token_source": "native_vllm_return_token_ids",
+            "local_retokenization": "forbidden",
+            "raw_content_policy": "public_synthetic_separate_authority_only",
+            "max_prompts": MAX_CORPUS_PROMPTS,
+            "max_token_ids_per_array": MAX_TOKEN_IDS_PER_ARRAY,
+        },
+        "server_identity_v1": server,
+        "server_identity_sha256": canonical_json_sha256(server),
+    }
+    manifest["manifest_sha256"] = canonical_json_sha256(manifest)
+    _validate_manifest(manifest)
+    return manifest
+
+
+def _validate_projected_corpus(value: object) -> dict[str, object]:
+    keys = {"schema_version", "corpus_role", "ordered_prompts", "corpus_sha256"}
+    if (type(value) is not dict or set(value) != keys
+            or any(type(key) is not str for key in value)
+            or type(value.get("schema_version")) is not int
+            or value.get("schema_version") != 1
+            or type(value.get("corpus_role")) is not str
+            or value.get("corpus_role") not in _CORPUS_ROLES
+            or type(value.get("ordered_prompts")) is not list
+            or not MIN_REPLAY_PROMPTS <= len(value["ordered_prompts"]) <= MAX_CORPUS_PROMPTS
+            or not _is_digest(value.get("corpus_sha256"))):
+        _fail()
+    ids: set[str] = set()
+    for prompt in value["ordered_prompts"]:
+        if (type(prompt) is not dict
+                or set(prompt) != {"prompt_id", "request_sha256", "strata"}
+                or any(type(key) is not str for key in prompt)
+                or not _is_safe_identifier(prompt.get("prompt_id"))
+                or prompt["prompt_id"] in ids
+                or not _is_digest(prompt.get("request_sha256"))):
+            _fail()
+        ids.add(prompt["prompt_id"])
+        _validate_strata(prompt.get("strata"))
+    if value["corpus_role"] in {"protected", "default"}:
+        source = {
+            "schema_version": 1,
+            "corpus_role": value["corpus_role"],
+            "prompts": value["ordered_prompts"],
+        }
+        if canonical_json_sha256(source) != value["corpus_sha256"]:
+            _fail()
+    return json.loads(_canonical_json_bytes(value))
+
+
+def _validate_manifest(value: object) -> dict[str, object]:
+    keys = {
+        "schema_version", "capture_protocol", "corpus", "model_identity", "arms",
+        "sampling_controls", "token_id_capture_authority", "seeds", "request_order",
+        "capture_contract", "server_identity_v1",
+        "server_identity_sha256", "manifest_sha256",
+    }
+    if (type(value) is not dict or set(value) != keys
+            or any(type(key) is not str for key in value)
+            or type(value.get("schema_version")) is not int
+            or value.get("schema_version") != MANIFEST_SCHEMA_VERSION
+            or type(value.get("capture_protocol")) is not str
+            or value.get("capture_protocol") != CAPTURE_PROTOCOL):
+        _fail()
+    supplied_digest = value.get("manifest_sha256")
+    unsigned = {key: item for key, item in value.items() if key != "manifest_sha256"}
+    if not _is_digest(supplied_digest) or canonical_json_sha256(unsigned) != supplied_digest:
+        _fail()
+    corpus = _validate_projected_corpus(value.get("corpus"))
+    model = _validate_model_identity(value.get("model_identity"))
+    seeds = _validate_seeds(value.get("seeds"))
+    if not _exact_value(value.get("arms"), _traced_arms()):
+        _fail()
+    if not _exact_value(value.get("sampling_controls"), {
+        "temperature": 0.6, "top_p": 0.95, "top_k": 20,
+    }):
+        _fail()
+    authority = value.get("token_id_capture_authority")
+    if (type(authority) is not dict
+            or set(authority) != {"schema_version", "authority_type", "corpus_sha256"}
+            or any(type(key) is not str for key in authority)
+            or type(authority.get("schema_version")) is not int
+            or authority.get("schema_version") != 1
+            or type(authority.get("authority_type")) is not str
+            or authority.get("authority_type") != "audited_replay_token_ids_v1"
+            or authority.get("corpus_sha256") != corpus["corpus_sha256"]):
+        _fail()
+    try:
+        server = validated_server_identity_v1(value.get("server_identity_v1"))
+    except (TypeError, ValueError):
+        _fail()
+    if (value.get("server_identity_sha256") != canonical_json_sha256(server)
+            or server["model_revision"] != model["model_revision"]
+            or server["tokenizer_sha256"] != model["tokenizer_sha256"]
+            or server["chat_template_sha256"] != model["chat_template_sha256"]):
+        _fail()
+    expected_capture = {
+        "response_mode": "non_streaming",
+        "server_token_source": "native_vllm_return_token_ids",
+        "local_retokenization": "forbidden",
+        "raw_content_policy": "public_synthetic_separate_authority_only",
+        "max_prompts": MAX_CORPUS_PROMPTS,
+        "max_token_ids_per_array": MAX_TOKEN_IDS_PER_ARRAY,
+    }
+    if not _exact_value(value.get("capture_contract"), expected_capture):
+        _fail()
+    expected_order = _balanced_request_order(corpus["ordered_prompts"], seeds)
+    if not _exact_value(value.get("request_order"), expected_order):
+        _fail()
+    return json.loads(_canonical_json_bytes(value))
+
+
+def _strict_json_file(path: Path) -> object:
+    try:
+        return json.loads(path.read_bytes(), parse_constant=lambda _: _fail())
+    except ReplayContractError:
+        raise
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        _fail()
+
+
+def load_replay_manifest(
+    path: Path | str, *, expected_manifest_sha256: object | None = None,
+) -> dict[str, object]:
+    manifest = _validate_manifest(_strict_json_file(Path(path)))
+    if expected_manifest_sha256 is not None and (
+        not _is_digest(expected_manifest_sha256)
+        or expected_manifest_sha256 == ZERO_SHA256
+        or manifest["manifest_sha256"] != expected_manifest_sha256
+    ):
+        _fail()
+    return manifest
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    offset = 0
+    while offset < len(data):
+        written = os.write(fd, data[offset:])
+        if written <= 0:
+            raise OSError("short write")
+        offset += written
+
+
+def _atomic_create(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".partial", dir=path.parent)
+    temp_path = Path(raw_temp)
+    try:
+        _write_all(fd, data)
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.link(temp_path, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _atomic_replace(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw_temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".partial", dir=path.parent)
+    temp_path = Path(raw_temp)
+    try:
+        _write_all(fd, data)
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(temp_path, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def create_replay_manifest(path: Path | str, manifest: object) -> str:
+    validated = _validate_manifest(manifest)
+    _atomic_create(Path(path), _canonical_json_bytes(validated) + b"\n")
+    return validated["manifest_sha256"]
+
+
+def _exact_nonnegative_int(value: object) -> int:
+    if type(value) is not int or value < 0:
+        _fail()
+    return value
+
+
+def _exact_token_array(value: object) -> list[int]:
+    if (type(value) is not list or len(value) > MAX_TOKEN_IDS_PER_ARRAY
+            or any(type(item) is not int or item < 0 for item in value)):
+        _fail()
+    return list(value)
+
+
+def extract_exact_vllm_token_ids(
+    request_payload: object, response_payload: object,
+) -> dict[str, object]:
+    """Extract only vLLM 0.19 native non-streaming IDs; never retokenize."""
+    if (type(request_payload) is not dict
+            or request_payload.get("stream") is not False
+            or request_payload.get("return_token_ids") is not True
+            or type(response_payload) is not dict):
+        _fail()
+    response_id = response_payload.get("id")
+    if not _is_safe_identifier(response_id):
+        _fail()
+    prompt_ids = _exact_token_array(response_payload.get("prompt_token_ids"))
+    choices = response_payload.get("choices")
+    if type(choices) is not list or len(choices) != 1 or type(choices[0]) is not dict:
+        _fail()
+    choice = choices[0]
+    if type(choice.get("index")) is not int or choice.get("index") != 0:
+        _fail()
+    generated_ids = _exact_token_array(choice.get("token_ids"))
+    finish_reason = choice.get("finish_reason")
+    if type(finish_reason) is not str or not finish_reason:
+        _fail()
+    usage = response_payload.get("usage")
+    if type(usage) is not dict:
+        _fail()
+    prompt_tokens = _exact_nonnegative_int(usage.get("prompt_tokens"))
+    completion_tokens = _exact_nonnegative_int(usage.get("completion_tokens"))
+    total_tokens = _exact_nonnegative_int(usage.get("total_tokens"))
+    if (len(prompt_ids) != prompt_tokens or len(generated_ids) != completion_tokens
+            or total_tokens != prompt_tokens + completion_tokens):
+        _fail()
+    return {
+        "response_id": response_id,
+        "choice_index": 0,
+        "raw_prompt_token_ids": prompt_ids,
+        "raw_generated_token_ids": generated_ids,
+        "finish_reason": finish_reason,
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+        },
+    }
+
+
+def _validate_realized_controls(value: object) -> dict[str, object]:
+    keys = {
+        "reasoning_effort", "max_tokens_present", "max_tokens", "enable_thinking",
+        "prompt_reply_reserve_tokens",
+    }
+    if (type(value) is not dict or set(value) != keys
+            or any(type(key) is not str for key in value)
+            or type(value.get("reasoning_effort")) is not str
+            or value.get("reasoning_effort") not in {"inherit", "xhigh", "medium", "low"}
+            or type(value.get("max_tokens_present")) is not bool
+            or (value.get("max_tokens") is not None
+                and (type(value.get("max_tokens")) is not int
+                     or value.get("max_tokens") not in {4096, 8192}))
+            or value.get("max_tokens_present") is not (value.get("max_tokens") is not None)
+            or value.get("enable_thinking") is not True
+            or type(value.get("prompt_reply_reserve_tokens")) is not int
+            or value.get("prompt_reply_reserve_tokens") != 512):
+        _fail()
+    return dict(value)
+
+
+def _validate_trace_record(value: object) -> dict[str, object]:
+    keys = {
+        "trace_schema_version", "record_id", "prompt_id", "response_id",
+        "choice_index", "request_sha256", "request_controls_sha256",
+        "server_identity_sha256", "raw_prompt_token_ids", "raw_generated_token_ids",
+        "finish_reason", "usage", "latency_monotonic_seconds", "seed",
+        "realized_controls", "outcome_class",
+    }
+    if (type(value) is not dict or set(value) != keys
+            or any(type(key) is not str for key in value)
+            or type(value.get("trace_schema_version")) is not int
+            or value.get("trace_schema_version") != TRACE_SCHEMA_VERSION
+            or not _is_digest(value.get("record_id"))
+            or type(value.get("prompt_id")) is not str or not value.get("prompt_id")
+            or type(value.get("response_id")) is not str or not value.get("response_id")
+            or type(value.get("choice_index")) is not int or value.get("choice_index") != 0
+            or not _is_digest(value.get("request_sha256"))
+            or not _is_digest(value.get("request_controls_sha256"))
+            or not _is_digest(value.get("server_identity_sha256"))
+            or type(value.get("finish_reason")) is not str or not value.get("finish_reason")
+            or type(value.get("latency_monotonic_seconds")) is not float
+            or not math.isfinite(value["latency_monotonic_seconds"])
+            or value["latency_monotonic_seconds"] < 0
+            or type(value.get("seed")) is not int or value["seed"] < 0
+            or type(value.get("outcome_class")) is not str
+            or value.get("outcome_class") not in _OUTCOME_CLASSES):
+        _fail()
+    _exact_token_array(value.get("raw_prompt_token_ids"))
+    _exact_token_array(value.get("raw_generated_token_ids"))
+    usage = value.get("usage")
+    if type(usage) is not dict or set(usage) != {
+        "prompt_tokens", "completion_tokens", "total_tokens",
+    }:
+        _fail()
+    p = _exact_nonnegative_int(usage.get("prompt_tokens"))
+    c = _exact_nonnegative_int(usage.get("completion_tokens"))
+    total = _exact_nonnegative_int(usage.get("total_tokens"))
+    if (p != len(value["raw_prompt_token_ids"])
+            or c != len(value["raw_generated_token_ids"]) or total != p + c):
+        _fail()
+    _validate_realized_controls(value.get("realized_controls"))
+    unsigned = {key: item for key, item in value.items() if key != "record_id"}
+    if canonical_json_sha256(unsigned) != value["record_id"]:
+        _fail()
+    return json.loads(_canonical_json_bytes(value))
+
+
+def _head_path(trace_dir: Path) -> Path:
+    return trace_dir / "trace-head.json"
+
+
+def _initial_head(manifest_sha256: str) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "manifest_sha256": manifest_sha256,
+        "record_count": 0,
+        "last_envelope_sha256": manifest_sha256,
+    }
+
+
+def _validate_head(value: object, manifest_sha256: str) -> dict[str, object]:
+    if (type(value) is not dict
+            or set(value) != {"schema_version", "manifest_sha256", "record_count",
+                              "last_envelope_sha256"}
+            or any(type(key) is not str for key in value)
+            or type(value.get("schema_version")) is not int or value.get("schema_version") != 1
+            or value.get("manifest_sha256") != manifest_sha256
+            or type(value.get("record_count")) is not int or value["record_count"] < 0
+            or not _is_digest(value.get("last_envelope_sha256"))):
+        _fail()
+    return dict(value)
+
+
+def _read_trace(trace_dir: Path, manifest_sha256: str) -> list[dict[str, object]]:
+    if not trace_dir.is_dir():
+        _fail()
+    unexpected = [path for path in trace_dir.iterdir()
+                  if path.name != "trace-head.json" and not (
+                      len(path.name) == 17 and path.name[:12].isdigit()
+                      and path.name.endswith(".json"))]
+    if unexpected:
+        _fail()
+    head = _validate_head(_strict_json_file(_head_path(trace_dir)), manifest_sha256)
+    record_paths = sorted(path for path in trace_dir.glob("*.json")
+                          if path.name != "trace-head.json")
+    if len(record_paths) != head["record_count"]:
+        _fail()
+    envelopes: list[dict[str, object]] = []
+    previous = manifest_sha256
+    for sequence, path in enumerate(record_paths):
+        if path.name != f"{sequence:012d}.json":
+            _fail()
+        envelope = _strict_json_file(path)
+        keys = {"schema_version", "sequence", "manifest_sha256",
+                "previous_record_sha256", "record", "record_sha256"}
+        if (type(envelope) is not dict or set(envelope) != keys
+                or any(type(key) is not str for key in envelope)
+                or type(envelope.get("schema_version")) is not int
+                or envelope.get("schema_version") != 1
+                or type(envelope.get("sequence")) is not int
+                or envelope.get("sequence") != sequence
+                or envelope.get("manifest_sha256") != manifest_sha256
+                or envelope.get("previous_record_sha256") != previous):
+            _fail()
+        record = _validate_trace_record(envelope.get("record"))
+        if envelope.get("record_sha256") != canonical_json_sha256(record):
+            _fail()
+        exact = json.loads(_canonical_json_bytes(envelope))
+        previous = canonical_json_sha256(exact)
+        envelopes.append(exact)
+    if head["last_envelope_sha256"] != previous:
+        _fail()
+    return envelopes
+
+
+class AtomicTraceLog:
+    """Append immutable record files and atomically advance a fail-closed head."""
+
+    def __init__(self, trace_dir: Path | str, manifest_sha256: object):
+        if not _is_digest(manifest_sha256) or manifest_sha256 == ZERO_SHA256:
+            _fail()
+        self.trace_dir = Path(trace_dir)
+        self.manifest_sha256 = manifest_sha256
+        self._lock = threading.Lock()
+        self.trace_dir.mkdir(parents=True, exist_ok=True)
+        head_path = _head_path(self.trace_dir)
+        if not head_path.exists():
+            _atomic_create(
+                head_path, _canonical_json_bytes(_initial_head(manifest_sha256)) + b"\n")
+        _read_trace(self.trace_dir, self.manifest_sha256)
+
+    def append(
+        self, record: object, *, expected_sequence: int | None = None,
+    ) -> dict[str, object]:
+        exact_record = _validate_trace_record(record)
+        with self._lock:
+            envelopes = _read_trace(self.trace_dir, self.manifest_sha256)
+            sequence = len(envelopes)
+            if expected_sequence is not None and sequence != expected_sequence:
+                _fail()
+            previous = (self.manifest_sha256 if not envelopes
+                        else canonical_json_sha256(envelopes[-1]))
+            envelope: dict[str, object] = {
+                "schema_version": 1,
+                "sequence": sequence,
+                "manifest_sha256": self.manifest_sha256,
+                "previous_record_sha256": previous,
+                "record": exact_record,
+                "record_sha256": canonical_json_sha256(exact_record),
+            }
+            target = self.trace_dir / f"{sequence:012d}.json"
+            _atomic_create(target, _canonical_json_bytes(envelope) + b"\n")
+            head = {
+                "schema_version": 1,
+                "manifest_sha256": self.manifest_sha256,
+                "record_count": sequence + 1,
+                "last_envelope_sha256": canonical_json_sha256(envelope),
+            }
+            _atomic_replace(_head_path(self.trace_dir), _canonical_json_bytes(head) + b"\n")
+            return json.loads(_canonical_json_bytes(envelope))
+
+
+def append_exact_trace_response(
+    *, log: AtomicTraceLog, manifest: object, order_index: object,
+    request: object, response: object, latency_monotonic_seconds: object,
+    outcome_class: object,
+) -> dict[str, object]:
+    exact_manifest = _validate_manifest(manifest)
+    if (log.manifest_sha256 != exact_manifest["manifest_sha256"]
+            or type(order_index) is not int
+            or not 0 <= order_index < len(exact_manifest["request_order"])
+            or type(latency_monotonic_seconds) not in {int, float}
+            or type(latency_monotonic_seconds) is bool
+            or not math.isfinite(float(latency_monotonic_seconds))
+            or float(latency_monotonic_seconds) < 0
+            or type(outcome_class) is not str or outcome_class not in _OUTCOME_CLASSES):
+        _fail()
+    order = exact_manifest["request_order"][order_index]
+    arm = next(item for item in exact_manifest["arms"] if item["arm_id"] == order["arm_id"])
+    control = arm["request_controls_v1"]
+    if type(request) is not dict:
+        _fail()
+    nested = request.get("chat_template_kwargs")
+    expected_nested = {"enable_thinking": True}
+    if control["reasoning_effort"] != "inherit":
+        expected_nested["reasoning_effort"] = control["reasoning_effort"]
+    cap = control["max_output_tokens"]
+    expected_sampling = exact_manifest["sampling_controls"]
+    if (not _exact_value(nested, expected_nested)
+            or "reasoning_effort" in request
+            or ("max_tokens" in request) is not (cap is not None)
+            or request.get("max_tokens") != cap
+            or request.get("model") != exact_manifest["model_identity"]["model_id"]
+            or type(request.get("seed")) is not int
+            or request.get("seed") != order["seed"]
+            or type(request.get("temperature")) is not float
+            or request.get("temperature") != expected_sampling["temperature"]
+            or type(request.get("top_p")) is not float
+            or request.get("top_p") != expected_sampling["top_p"]
+            or type(request.get("top_k")) is not int
+            or request.get("top_k") != expected_sampling["top_k"]):
+        _fail()
+    token_evidence = extract_exact_vllm_token_ids(request, response)
+    record: dict[str, object] = {
+        "trace_schema_version": TRACE_SCHEMA_VERSION,
+        "record_id": ZERO_SHA256,
+        "prompt_id": order["prompt_id"],
+        "response_id": token_evidence["response_id"],
+        "choice_index": token_evidence["choice_index"],
+        "request_sha256": canonical_json_sha256(request),
+        "request_controls_sha256": canonical_json_sha256(control),
+        "server_identity_sha256": exact_manifest["server_identity_sha256"],
+        "raw_prompt_token_ids": token_evidence["raw_prompt_token_ids"],
+        "raw_generated_token_ids": token_evidence["raw_generated_token_ids"],
+        "finish_reason": token_evidence["finish_reason"],
+        "usage": token_evidence["usage"],
+        "latency_monotonic_seconds": float(latency_monotonic_seconds),
+        "seed": order["seed"],
+        "realized_controls": {
+            "reasoning_effort": control["reasoning_effort"],
+            "max_tokens_present": cap is not None,
+            "max_tokens": cap,
+            "enable_thinking": True,
+            "prompt_reply_reserve_tokens": control["prompt_reply_reserve_tokens"],
+        },
+        "outcome_class": outcome_class,
+    }
+    record["record_id"] = canonical_json_sha256({
+        key: item for key, item in record.items() if key != "record_id"
+    })
+    return log.append(record, expected_sequence=order_index)
+
+
+def validate_trace_log(
+    trace_dir: Path | str, manifest: object,
+) -> list[dict[str, object]]:
+    exact_manifest = _validate_manifest(manifest)
+    envelopes = _read_trace(Path(trace_dir), exact_manifest["manifest_sha256"])
+    for sequence, envelope in enumerate(envelopes):
+        if sequence >= len(exact_manifest["request_order"]):
+            _fail()
+        order = exact_manifest["request_order"][sequence]
+        arm = next(item for item in exact_manifest["arms"]
+                   if item["arm_id"] == order["arm_id"])
+        record = envelope["record"]
+        cap = arm["request_controls_v1"]["max_output_tokens"]
+        expected_controls = {
+            "reasoning_effort": arm["request_controls_v1"]["reasoning_effort"],
+            "max_tokens_present": cap is not None,
+            "max_tokens": cap,
+            "enable_thinking": True,
+            "prompt_reply_reserve_tokens": 512,
+        }
+        if (record["prompt_id"] != order["prompt_id"]
+                or record["seed"] != order["seed"]
+                or record["request_controls_sha256"]
+                != canonical_json_sha256(arm["request_controls_v1"])
+                or record["server_identity_sha256"]
+                != exact_manifest["server_identity_sha256"]
+                or record["realized_controls"] != expected_controls):
+            _fail()
+    return envelopes
+
+
+def _load_optional(path: str | None) -> object | None:
+    return None if path is None else _strict_json_file(Path(path))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Offline Qwen3.8 replay preflight")
+    parser.add_argument("--preflight-only", action="store_true", required=True)
+    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--expected-manifest-sha256", required=True)
+    parser.add_argument("--corpus", type=Path, required=True)
+    parser.add_argument("--public-synthetic-authority", type=Path)
+    parser.add_argument("--trace-dir", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        manifest = load_replay_manifest(
+            args.manifest,
+            expected_manifest_sha256=args.expected_manifest_sha256,
+        )
+        corpus = validate_corpus_document(
+            _strict_json_file(args.corpus),
+            public_synthetic_authority=_load_optional(
+                str(args.public_synthetic_authority)
+                if args.public_synthetic_authority is not None else None),
+        )
+        if canonical_json_sha256(corpus) != manifest["corpus"]["corpus_sha256"]:
+            _fail()
+        if [item["prompt_id"] for item in corpus["prompts"]] != [
+            item["prompt_id"] for item in manifest["corpus"]["ordered_prompts"]
+        ]:
+            _fail()
+        if args.trace_dir is not None:
+            validate_trace_log(args.trace_dir, manifest)
+    except ReplayContractError:
+        parser.error("offline replay preflight failed")
+    print(json.dumps({
+        "manifest_sha256": manifest["manifest_sha256"],
+        "preflight": "valid_offline",
+        "requests": len(manifest["request_order"]),
+    }, sort_keys=True, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+__all__ = [
+    "AtomicTraceLog", "ReplayContractError", "append_exact_trace_response",
+    "build_replay_manifest", "canonical_json_sha256", "create_replay_manifest",
+    "extract_exact_vllm_token_ids", "load_replay_manifest", "main",
+    "validate_corpus_document", "validate_trace_log",
+]
