@@ -456,31 +456,176 @@ def test_model_readiness_rechecks_deadline_and_process_after_body_read(
             process, "https://capture.modal.run/v1", deadline=5)
 
 
-def test_model_readiness_has_hard_attempt_wall_clock_bound(monkeypatch) -> None:
+def test_model_readiness_retries_after_attempt_wall_clock_expiry(
+    monkeypatch,
+) -> None:
+    slow = _ReadinessResponse({
+        "data": [{"id": "Qwen/Qwen3.8-27B-FP8"}],
+    })
+    ready = _ReadinessResponse({
+        "data": [{"id": "Qwen/Qwen3.8-27B-FP8"}],
+    })
+    responses = iter((slow, ready))
+    calls = 0
+
+    def slow_trickle(limit: int) -> bytes:
+        time.sleep(0.03)
+        return slow.body[:limit]
+
+    def open_response(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return next(responses)
+
+    slow.read = slow_trickle
+    monkeypatch.setattr(orchestrate, "_READINESS_ATTEMPT_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(orchestrate, "_open_readiness_response", open_response)
+    process = type("Process", (), {"poll": lambda self: None})()
+    started = time.monotonic()
+
+    orchestrate._wait_for_model_ready(
+        process, "https://capture.modal.run/v1",
+        deadline=time.monotonic() + 1)
+
+    assert calls == 2
+    assert time.monotonic() - started < 0.2
+
+
+@pytest.mark.parametrize("late_state", ["mismatch", "redirect"])
+def test_model_readiness_preserves_fatal_result_after_attempt_expiry(
+    monkeypatch, late_state: str,
+) -> None:
+    first = _ReadinessResponse({
+        "data": [{"id": "wrong/model"}],
+    }, final_url=(
+        "https://untrusted.invalid/v1/models"
+        if late_state == "redirect"
+        else "https://capture.modal.run/v1/models"
+    ))
+    ready = _ReadinessResponse({
+        "data": [{"id": "Qwen/Qwen3.8-27B-FP8"}],
+    })
+    responses = iter((first, ready))
+    calls = 0
+    original_read = first.read
+    original_geturl = first.geturl
+
+    def slow_read(limit: int) -> bytes:
+        time.sleep(0.03)
+        return original_read(limit)
+
+    def slow_geturl() -> str:
+        time.sleep(0.03)
+        return original_geturl()
+
+    if late_state == "mismatch":
+        first.read = slow_read
+    else:
+        first.geturl = slow_geturl
+
+    def open_response(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return next(responses)
+
+    monkeypatch.setattr(orchestrate, "_READINESS_ATTEMPT_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(orchestrate, "_open_readiness_response", open_response)
+    process = type("Process", (), {"poll": lambda self: None})()
+
+    with pytest.raises(RuntimeError, match=late_state):
+        orchestrate._wait_for_model_ready(
+            process, "https://capture.modal.run/v1",
+            deadline=time.monotonic() + 1)
+
+    assert calls == 1
+
+
+def test_model_readiness_closes_http_error_response(monkeypatch) -> None:
+    stream = io.BytesIO(b"redirect response")
+    error = urllib.error.HTTPError(
+        "https://capture.modal.run/v1/models", 302, "redirect", {}, stream,
+    )
+
+    def raise_http_error(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(orchestrate, "_open_readiness_response", raise_http_error)
+    request = orchestrate.urllib.request.Request(
+        "https://capture.modal.run/v1/models", method="GET",
+    )
+
+    assert orchestrate._readiness_attempt(
+        request, "https://capture.modal.run/v1/models", timeout_s=0.1,
+    ) == "redirect"
+    assert stream.closed is True
+
+
+def test_model_readiness_stuck_attempt_does_not_accumulate_workers(
+    monkeypatch,
+) -> None:
     release = threading.Event()
+    entered = threading.Event()
+    response = _ReadinessResponse({
+        "data": [{"id": "Qwen/Qwen3.8-27B-FP8"}],
+    })
+    calls = 0
+
+    def stuck_read(limit: int) -> bytes:
+        entered.set()
+        release.wait(timeout=1)
+        return response.body[:limit]
+
+    def open_response(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return response
+
+    response.read = stuck_read
+    monkeypatch.setattr(orchestrate, "_READINESS_ATTEMPT_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(orchestrate, "_open_readiness_response", open_response)
+    process = type("Process", (), {"poll": lambda self: None})()
+    started = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError, match="deadline"):
+            orchestrate._wait_for_model_ready(
+                process, "https://capture.modal.run/v1",
+                deadline=time.monotonic() + 0.05)
+        assert entered.is_set()
+        assert calls == 1
+    finally:
+        release.set()
+
+    assert time.monotonic() - started < 0.2
+
+
+def test_model_readiness_rechecks_process_while_expired_worker_finishes(
+    monkeypatch,
+) -> None:
+    release = threading.Event()
+    process_state = {"returncode": None}
     response = _ReadinessResponse({
         "data": [{"id": "Qwen/Qwen3.8-27B-FP8"}],
     })
 
-    def slow_trickle(limit: int) -> bytes:
+    def stuck_read(limit: int) -> bytes:
+        process_state["returncode"] = 23
         release.wait(timeout=1)
         return response.body[:limit]
 
-    response.read = slow_trickle
+    response.read = stuck_read
     monkeypatch.setattr(orchestrate, "_READINESS_ATTEMPT_TIMEOUT_S", 0.01)
     monkeypatch.setattr(orchestrate, "_open_readiness_response",
                         lambda *_a, **_kw: response)
-    process = type("Process", (), {"poll": lambda self: None})()
-    started = time.monotonic()
+    process = type("Process", (), {
+        "poll": lambda self: process_state["returncode"],
+    })()
     try:
-        with pytest.raises(TimeoutError):
+        with pytest.raises(RuntimeError, match="readiness"):
             orchestrate._wait_for_model_ready(
                 process, "https://capture.modal.run/v1",
                 deadline=time.monotonic() + 1)
     finally:
         release.set()
-
-    assert time.monotonic() - started < 0.2
 
 
 def test_model_readiness_rejects_redirected_response(monkeypatch) -> None:

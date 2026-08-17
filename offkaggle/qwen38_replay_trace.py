@@ -1339,6 +1339,19 @@ def _module_scope_action_call_present(trees: list[ast.AST]) -> bool:
         class EscapeVisitor(ast.NodeVisitor):
             found = False
 
+            def visit_consumed_generator(
+                self, current: ast.GeneratorExp,
+            ) -> None:
+                """Visit expressions evaluated while a generator is consumed."""
+                self.visit(current.elt)
+                for generator in current.generators:
+                    if isinstance(generator.iter, ast.GeneratorExp):
+                        self.visit_consumed_generator(generator.iter)
+                    else:
+                        self.visit(generator.iter)
+                    for condition in generator.ifs:
+                        self.visit(condition)
+
             def visit_NamedExpr(self, current: ast.NamedExpr) -> None:  # noqa: N802
                 if isinstance(current.target, ast.Name) and current.target.id == "action":
                     self.found = True
@@ -1351,17 +1364,43 @@ def _module_scope_action_call_present(trees: list[ast.AST]) -> bool:
                     if default is not None:
                         self.visit(default)
 
+            def visit_Call(self, current: ast.Call) -> None:  # noqa: N802
+                self.visit(current.func)
+                for argument in current.args:
+                    if isinstance(argument, ast.GeneratorExp):
+                        self.visit_consumed_generator(argument)
+                    else:
+                        self.visit(argument)
+                for keyword in current.keywords:
+                    if isinstance(keyword.value, ast.GeneratorExp):
+                        self.visit_consumed_generator(keyword.value)
+                    else:
+                        self.visit(keyword.value)
+
+            def visit_Starred(self, current: ast.Starred) -> None:  # noqa: N802
+                if isinstance(current.value, ast.GeneratorExp):
+                    self.visit_consumed_generator(current.value)
+                else:
+                    self.visit(current.value)
+
+            def visit_Compare(self, current: ast.Compare) -> None:  # noqa: N802
+                self.visit(current.left)
+                for operator, comparator in zip(
+                    current.ops, current.comparators,
+                ):
+                    if (isinstance(operator, (ast.In, ast.NotIn))
+                            and isinstance(comparator, ast.GeneratorExp)):
+                        self.visit_consumed_generator(comparator)
+                    else:
+                        self.visit(comparator)
+
             def visit_GeneratorExp(self, current: ast.GeneratorExp) -> None:  # noqa: N802
                 if current.generators:
                     self.visit(current.generators[0].iter)
 
         visitor = EscapeVisitor()
         if isinstance(node, ast.GeneratorExp) and consume_generator:
-            visitor.visit(node.elt)
-            for generator in node.generators:
-                visitor.visit(generator.iter)
-                for condition in generator.ifs:
-                    visitor.visit(condition)
+            visitor.visit_consumed_generator(node)
         else:
             visitor.visit(node)
         return visitor.found

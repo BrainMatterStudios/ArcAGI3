@@ -25,6 +25,7 @@ _EXPECTED_MODEL_ID = "Qwen/Qwen3.8-27B-FP8"
 _STARTUP_BUDGET_S = 45 * 60
 _READINESS_ATTEMPT_TIMEOUT_S = 5.0
 _READINESS_POLL_INTERVAL_S = 2.0
+_READINESS_WORKER_POLL_S = 0.05
 _MAX_MODELS_RESPONSE_BYTES = 64 * 1024
 
 
@@ -34,6 +35,15 @@ class _RejectRedirects(urllib.request.HTTPRedirectHandler):
 
 
 _READINESS_OPENER = urllib.request.build_opener(_RejectRedirects())
+
+
+class _ReadinessAttemptExpired(TimeoutError):
+    def __init__(
+        self, worker: threading.Thread, outcomes: queue.Queue[str],
+    ) -> None:
+        super().__init__("model readiness attempt expired")
+        self.worker = worker
+        self.outcomes = outcomes
 
 
 def _write_pipe(value: str) -> int:
@@ -213,29 +223,54 @@ def _readiness_attempt(
 ) -> str:
     """Run one complete network attempt under a hard caller-side wall clock."""
     outcomes: queue.Queue[str] = queue.Queue(maxsize=1)
+    response_lock = threading.Lock()
+    active_response: list[object | None] = [None]
 
     def fetch() -> None:
         state = "retry"
         try:
-            with _open_readiness_response(request, timeout=timeout_s) as response:
-                if response.geturl() != models_url:
-                    state = "redirect"
-                elif response.status == 200:
-                    body = response.read(_MAX_MODELS_RESPONSE_BYTES + 1)
-                    if len(body) <= _MAX_MODELS_RESPONSE_BYTES:
-                        state = _model_response_state(body)
+            response = _open_readiness_response(request, timeout=timeout_s)
+            with response_lock:
+                active_response[0] = response
+            try:
+                with response:
+                    if response.geturl() != models_url:
+                        state = "redirect"
+                    elif response.status == 200:
+                        body = response.read(_MAX_MODELS_RESPONSE_BYTES + 1)
+                        if len(body) <= _MAX_MODELS_RESPONSE_BYTES:
+                            state = _model_response_state(body)
+            finally:
+                with response_lock:
+                    if active_response[0] is response:
+                        active_response[0] = None
         except urllib.error.HTTPError as error:
-            if 300 <= error.code < 400:
-                state = "redirect"
+            try:
+                if 300 <= error.code < 400:
+                    state = "redirect"
+            finally:
+                try:
+                    error.close()
+                except Exception:  # noqa: BLE001 - retain readiness state
+                    pass
         except Exception:  # noqa: BLE001 - network failures are retryable
             pass
         outcomes.put_nowait(state)
 
-    threading.Thread(target=fetch, daemon=True).start()
+    worker = threading.Thread(target=fetch, daemon=True)
+    worker.start()
     try:
         return outcomes.get(timeout=timeout_s)
     except queue.Empty:
-        raise TimeoutError("model readiness attempt expired") from None
+        with response_lock:
+            response = active_response[0]
+        close = getattr(response, "close", None)
+        if close is not None:
+            try:
+                close()
+            except Exception:  # noqa: BLE001 - cleanup must not mask timeout
+                pass
+        raise _ReadinessAttemptExpired(worker, outcomes) from None
 
 
 def _wait_for_model_ready(
@@ -255,8 +290,29 @@ def _wait_for_model_ready(
         try:
             state = _readiness_attempt(
                 request, models_url, timeout_s=attempt_timeout)
-        except TimeoutError:
-            raise TimeoutError("model readiness attempt expired") from None
+        except _ReadinessAttemptExpired as error:
+            # Never start another attempt while the previous worker can still
+            # own a response. A responsive timeout is retryable, while a truly
+            # stuck operation consumes only the existing global startup budget.
+            while error.worker.is_alive():
+                if process.poll() is not None:
+                    raise RuntimeError(
+                        "modal serve exited during model readiness")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "model readiness deadline expired") from None
+                error.worker.join(timeout=min(
+                    _READINESS_WORKER_POLL_S, remaining))
+            try:
+                late_state = error.outcomes.get_nowait()
+            except queue.Empty:
+                late_state = "retry"
+            if late_state == "mismatch":
+                raise RuntimeError("model readiness identity mismatch")
+            if late_state == "redirect":
+                raise RuntimeError("model readiness redirect rejected")
+            continue
 
         if process.poll() is not None:
             raise RuntimeError("modal serve exited during model readiness")

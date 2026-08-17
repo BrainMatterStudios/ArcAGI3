@@ -122,6 +122,14 @@ def _tool_response(codes: list[str]) -> dict[str, object]:
         (["None in ((action := print) for _ in [0])\naction([])"], True, False),
         (["None not in ((action := print) for _ in [0])\naction([])"],
          True, False),
+        (["for _ in (list((action := print) for _ in [0]) for _ in [0]):\n"
+          "    pass\naction([])"], True, False),
+        (["[* (list((action := print) for _ in [0]) for _ in [0])]\n"
+          "action([])"], True, False),
+        (["None in (list((action := print) for _ in [0]) for _ in [0])\n"
+          "action([])"], True, False),
+        (["(list((action := print) for _ in [0]) for _ in [0])\n"
+          "action([])"], True, True),
     ],
 )
 def test_response_diagnostics_ast_contract(
