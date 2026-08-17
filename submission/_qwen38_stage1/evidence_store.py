@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import fcntl
 import json
 import math
 import os
@@ -47,6 +48,7 @@ _TRANSITION_KEYS: Final = frozenset(
     {
         "schema_version",
         "action",
+        "action_origin",
         "data",
         "level",
         "score",
@@ -146,6 +148,10 @@ def _validate_transition(value: object) -> dict[str, object]:
     if item["schema_version"] != SCHEMA_VERSION or type(item["schema_version"]) is not int:
         raise ValueError("schema_version is unsupported")
     _validate_action(item["action"], item["data"])
+    if type(item["action_origin"]) is not str or item["action_origin"] not in {"model", "engine_auto_reset"}:
+        raise ValueError("action_origin is invalid")
+    if item["action_origin"] == "engine_auto_reset" and item["action"] != "RESET":
+        raise ValueError("engine auto-reset origin requires RESET")
     if not _is_int(item["level"]):
         raise ValueError("level must be a nonnegative built-in integer")
     if not _is_int(item["score"]):
@@ -276,6 +282,8 @@ class EvidenceStore:
     __slots__ = (
         "_root",
         "_database_path",
+        "_seal_path",
+        "_lock_path",
         "_connection",
         "_session_id",
         "_revision",
@@ -301,12 +309,20 @@ class EvidenceStore:
         self._root = Path(root)
         self._root.mkdir(parents=True, exist_ok=True)
         self._database_path = self._root / "evidence.sqlite3"
-        self._connection = sqlite3.connect(self._database_path, isolation_level=None)
+        self._seal_path = self._root / "evidence.seal.json"
+        self._lock_path = self._root / ".evidence.writer.lock"
+        presealed = self._seal_path.exists()
+        self._connection = (
+            sqlite3.connect(f"file:{self._database_path}?mode=ro", uri=True, isolation_level=None)
+            if presealed
+            else sqlite3.connect(self._database_path, isolation_level=None)
+        )
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA foreign_keys = ON")
-        self._connection.execute("PRAGMA journal_mode = WAL")
-        self._connection.execute("PRAGMA synchronous = FULL")
-        self._create_schema()
+        if not presealed:
+            self._connection.execute("PRAGMA journal_mode = WAL")
+            self._connection.execute("PRAGMA synchronous = FULL")
+            self._create_schema()
         persisted = self._connection.execute("SELECT value FROM store_meta WHERE key='session_id'").fetchone()
         if persisted is None:
             self._connection.execute("INSERT INTO store_meta(key,value) VALUES('session_id',?)", (session_id,))
@@ -314,9 +330,11 @@ class EvidenceStore:
             self._connection.close()
             raise ValueError("session identity does not match durable evidence")
         self._session_id = session_id
-        self._sealed = self._connection.execute("SELECT 1 FROM store_meta WHERE key='sealed'").fetchone() is not None
+        self._sealed = presealed
         try:
             self._audit_database()
+            if presealed:
+                self._read_seal_receipt()
         except Exception:
             self._connection.close()
             raise
@@ -347,12 +365,14 @@ class EvidenceStore:
                 before_frame_hash TEXT NOT NULL,
                 after_frame_hash TEXT NOT NULL,
                 action_json TEXT NOT NULL,
+                action_origin TEXT NOT NULL,
                 before_level INTEGER NOT NULL,
                 after_level INTEGER NOT NULL,
                 before_score INTEGER NOT NULL,
                 after_score INTEGER NOT NULL,
                 reward REAL NOT NULL,
                 board_changed INTEGER NOT NULL,
+                before_valid_actions_json TEXT NOT NULL,
                 valid_actions_json TEXT NOT NULL,
                 done INTEGER NOT NULL,
                 game_over INTEGER NOT NULL,
@@ -379,7 +399,7 @@ class EvidenceStore:
             );
             CREATE INDEX IF NOT EXISTS frame_occurrences_hash ON frame_occurrences(content_hash, frame_index);
             CREATE INDEX IF NOT EXISTS transitions_before_hash ON transitions(before_frame_hash, transition_index);
-            CREATE INDEX IF NOT EXISTS transitions_state_action ON transitions(before_frame_hash, action_json, transition_index);
+            CREATE INDEX IF NOT EXISTS transitions_state_action ON transitions(before_frame_hash, action_json, before_valid_actions_json, transition_index);
             CREATE TRIGGER IF NOT EXISTS frame_blobs_no_update BEFORE UPDATE ON frame_blobs BEGIN SELECT RAISE(ABORT, 'append-only'); END;
             CREATE TRIGGER IF NOT EXISTS frame_blobs_no_delete BEFORE DELETE ON frame_blobs BEGIN SELECT RAISE(ABORT, 'append-only'); END;
             CREATE TRIGGER IF NOT EXISTS frame_occurrences_no_update BEFORE UPDATE ON frame_occurrences BEGIN SELECT RAISE(ABORT, 'append-only'); END;
@@ -395,6 +415,62 @@ class EvidenceStore:
             """
         )
 
+    def _read_seal_receipt(self) -> dict[str, object]:
+        try:
+            receipt = json.loads(self._seal_path.read_text(encoding="utf-8"))
+        except Exception as error:
+            raise ValueError("sealed receipt is unreadable") from error
+        expected_keys = {"schema_version", "path", "size", "sha256", "wal"}
+        if type(receipt) is not dict or set(receipt) != expected_keys or receipt["schema_version"] != SCHEMA_VERSION:
+            raise ValueError("sealed receipt schema is invalid")
+        raw = self._database_path.read_bytes()
+        wal_path = Path(str(self._database_path) + "-wal")
+        if (
+            receipt["path"] != str(self._database_path.resolve())
+            or type(receipt["size"]) is not int
+            or receipt["size"] != len(raw)
+            or not _is_digest(receipt["sha256"])
+            or receipt["sha256"] != _sha256(raw)
+            or receipt["wal"] != {"present": False}
+            or (wal_path.exists() and wal_path.stat().st_size)
+        ):
+            raise ValueError("sealed artifact digest verification failed")
+        return receipt
+
+    def _refresh_sealed(self) -> bool:
+        if self._seal_path.exists():
+            self._read_seal_receipt()
+            self._sealed = True
+        return self._sealed
+
+    def _publish_seal_receipt(self, receipt: dict[str, object]) -> None:
+        temporary = self._seal_path.with_name(f".{self._seal_path.name}.{os.getpid()}.tmp")
+        try:
+            with temporary.open("xb") as handle:
+                handle.write(_json_bytes(receipt))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self._seal_path)
+            directory_fd = os.open(self._root, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+
+    def _acquire_writer_lock(self) -> int:
+        descriptor = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        return descriptor
+
+    @staticmethod
+    def _release_writer_lock(descriptor: int | None) -> None:
+        if descriptor is not None:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            os.close(descriptor)
+
     def _audit_database(self) -> None:
         """Deeply consume every durable row before it can become authority.
 
@@ -409,7 +485,7 @@ class EvidenceStore:
             raise ValueError("session identity integrity failed")
         if "sealed" in meta_rows and meta_rows["sealed"] != "1":
             raise ValueError("sealed metadata is invalid")
-        self._sealed = "sealed" in meta_rows
+        self._sealed = "sealed" in meta_rows or self._seal_path.exists()
         frame_count = self._connection.execute("SELECT COUNT(*) FROM frame_occurrences").fetchone()[0]
         transition_count = self._connection.execute("SELECT COUNT(*) FROM transitions").fetchone()[0]
         role_count = self._connection.execute("SELECT COUNT(*) FROM role_bindings").fetchone()[0]
@@ -461,6 +537,7 @@ class EvidenceStore:
         level, score = initial["level"], initial["score"]
         valid_actions = initial["valid_actions"]
         terminal = initial["done"] or initial["game_over"] or initial["run_complete"]
+        previous_game_over = initial["game_over"]
         pending_size = pending_next = None
         for index, row in enumerate(self._connection.execute("SELECT * FROM transitions ORDER BY transition_index")):
             after_hash, after_canonical = validate_frame(next(occurrence_cursor), index + 1)
@@ -473,7 +550,7 @@ class EvidenceStore:
                     raise ValueError("boolean storage type is invalid")
                 if type(row["reward"]) is not float or not math.isfinite(row["reward"]):
                     raise ValueError("reward storage type is invalid")
-                for key in ("before_frame_hash", "after_frame_hash", "action_json", "valid_actions_json", "integrity_hash"):
+                for key in ("before_frame_hash", "after_frame_hash", "action_json", "action_origin", "before_valid_actions_json", "valid_actions_json", "integrity_hash"):
                     if type(row[key]) is not str:
                         raise ValueError("text storage type is invalid")
                 if not all(_is_digest(row[key]) for key in ("before_frame_hash", "after_frame_hash", "integrity_hash")):
@@ -483,6 +560,7 @@ class EvidenceStore:
                 item = _validate_transition({
                     "schema_version": 1,
                     "action": action["action"],
+                    "action_origin": row["action_origin"],
                     "data": action["data"],
                     "level": row["after_level"],
                     "score": row["after_score"],
@@ -503,9 +581,12 @@ class EvidenceStore:
                 raise ValueError(f"transition {index} frame hashes are invalid")
             if row["before_level"] != level or row["before_score"] != score:
                 raise ValueError(f"transition {index} before metadata is invalid")
+            if json.loads(row["before_valid_actions_json"]) != valid_actions:
+                raise ValueError(f"transition {index} before valid actions are invalid")
             if bool(row["board_changed"]) != (before_canonical != after_canonical):
                 raise ValueError(f"transition {index} board_changed is invalid")
-            if terminal or item["action"] not in valid_actions:
+            auto_reset = previous_game_over and item["action_origin"] == "engine_auto_reset" and item["action"] == "RESET"
+            if (terminal and not auto_reset) or (not terminal and (item["action_origin"] != "model" or item["action"] not in valid_actions)):
                 raise ValueError(f"transition {index} action authority is invalid")
             batch = item["batch_position"]
             if pending_next is None:
@@ -526,6 +607,7 @@ class EvidenceStore:
                 raise ValueError(f"transition {index} integrity chain failed")
             level, score, valid_actions = item["level"], item["score"], item["valid_actions"]
             terminal = item["done"] or item["game_over"] or item["run_complete"]
+            previous_game_over = item["game_over"]
             before_hash, before_canonical = after_hash, after_canonical
         blob_count = self._connection.execute("SELECT COUNT(*) FROM frame_blobs").fetchone()[0]
         referenced_blobs = self._connection.execute("SELECT COUNT(DISTINCT content_hash) FROM frame_occurrences").fetchone()[0]
@@ -543,9 +625,11 @@ class EvidenceStore:
             "before_frame_index": row["before_frame_index"], "after_frame_index": row["after_frame_index"],
             "before_frame_hash": row["before_frame_hash"], "after_frame_hash": row["after_frame_hash"],
             "action": json.loads(row["action_json"]), "before_level": row["before_level"],
+            "action_origin": row["action_origin"],
             "after_level": row["after_level"], "before_score": row["before_score"],
             "after_score": row["after_score"], "reward": row["reward"],
-            "board_changed": bool(row["board_changed"]), "valid_actions": json.loads(row["valid_actions_json"]),
+            "board_changed": bool(row["board_changed"]), "before_valid_actions": json.loads(row["before_valid_actions_json"]),
+            "valid_actions": json.loads(row["valid_actions_json"]),
             "done": bool(row["done"]), "game_over": bool(row["game_over"]),
             "level_completed": bool(row["level_completed"]), "run_complete": bool(row["run_complete"]),
             "batch_position": {"index": row["batch_index"], "size": row["batch_size"]},
@@ -615,7 +699,8 @@ class EvidenceStore:
         meta = {row["key"]: row["value"] for row in self._connection.execute("SELECT key,value FROM store_meta")}
         if meta.get("session_id") != self._session_id:
             raise ValueError("session identity integrity failed")
-        self._sealed = "sealed" in meta
+        self._refresh_sealed()
+        self._sealed = self._sealed or "sealed" in meta
         if self._sealed:
             raise ValueError("store is sealed")
         frames = self._connection.execute("SELECT COUNT(*) FROM frame_occurrences").fetchone()[0]
@@ -648,10 +733,14 @@ class EvidenceStore:
 
     @property
     def revision(self) -> int:
+        if self._refresh_sealed():
+            raise ValueError("store is sealed")
         return self._revision
 
     @property
     def session_id(self) -> str:
+        if self._refresh_sealed():
+            raise ValueError("store is sealed")
         return self._session_id
 
     def close(self) -> None:
@@ -681,14 +770,18 @@ class EvidenceStore:
         return digest
 
     def record_initial_frame(self, grid: object, metadata: object) -> MutationResult:
-        if self._sealed:
+        if self._refresh_sealed():
             return self._mutation_failure("store is sealed")
         if self._initialized:
             return self._mutation_failure("frame 0 already exists")
+        lock_descriptor = None
         try:
             parsed = _validate_initial(metadata)
             canonical, rows, columns = _canonical_frame(grid)
+            lock_descriptor = self._acquire_writer_lock()
             self._connection.execute("BEGIN IMMEDIATE")
+            if self._refresh_sealed():
+                raise ValueError("store is sealed")
             digest = self._insert_or_verify_frame(canonical, rows, columns)
             self._connection.execute("INSERT INTO frame_occurrences VALUES(0,?)", (digest,))
             self._connection.execute(
@@ -709,6 +802,8 @@ class EvidenceStore:
             if self._connection.in_transaction:
                 self._connection.execute("ROLLBACK")
             return self._mutation_failure(str(error) or "invalid initial frame")
+        finally:
+            self._release_writer_lock(lock_descriptor)
         self._initialized = True
         self._frame_count = 1
         return MutationResult(True, self._revision)
@@ -731,11 +826,11 @@ class EvidenceStore:
         ).fetchone()
         return row["after_level"], row["after_score"], row["after_frame_hash"], zlib.decompress(row["compressed"])
 
-    def _latest_authority(self) -> tuple[list[str], bool, int | None, int | None, str]:
+    def _latest_authority(self) -> tuple[list[str], bool, bool, int | None, int | None, str]:
         if self._transition_count == 0:
             metadata = json.loads(self._connection.execute("SELECT value FROM store_meta WHERE key='initial_metadata'").fetchone()[0])
             chain = self._connection.execute("SELECT value FROM store_meta WHERE key='initial_integrity'").fetchone()[0]
-            return metadata["valid_actions"], bool(metadata["done"] or metadata["game_over"] or metadata["run_complete"]), None, None, chain
+            return metadata["valid_actions"], bool(metadata["done"] or metadata["game_over"] or metadata["run_complete"]), bool(metadata["game_over"]), None, None, chain
         row = self._connection.execute("SELECT * FROM transitions WHERE transition_index=?", (self._transition_count - 1,)).fetchone()
         pending_next = (
             row["batch_index"] + 1
@@ -743,29 +838,32 @@ class EvidenceStore:
             and not (row["done"] or row["game_over"] or row["run_complete"] or row["level_completed"])
             else None
         )
-        return json.loads(row["valid_actions_json"]), bool(row["done"] or row["game_over"] or row["run_complete"]), row["batch_size"] if pending_next else None, pending_next, row["integrity_hash"]
+        return json.loads(row["valid_actions_json"]), bool(row["done"] or row["game_over"] or row["run_complete"]), bool(row["game_over"]), row["batch_size"] if pending_next else None, pending_next, row["integrity_hash"]
 
     def append_transition(self, metadata: object, grid: object) -> MutationResult:
-        if self._sealed:
+        if self._refresh_sealed():
             return self._mutation_failure("store is sealed")
         if not self._initialized:
             return self._mutation_failure("frame 0 must be recorded first")
+        lock_descriptor = None
         try:
             item = _validate_transition(metadata)
             canonical, rows, columns = _canonical_frame(grid)
+            lock_descriptor = self._acquire_writer_lock()
             self._connection.execute("BEGIN IMMEDIATE")
             self._refresh_writer()
             before_level, before_score, before_hash, before_canonical = self._latest_state()
-            allowed, terminal, pending_size, pending_next, previous_integrity = self._latest_authority()
+            allowed, terminal, previous_game_over, pending_size, pending_next, previous_integrity = self._latest_authority()
             if item["board_changed"] is not (canonical != before_canonical):
                 raise ValueError("board_changed disagrees with exact frame bytes")
             transition_index = self._transition_count
             after_frame_index = self._frame_count
             action, data = _validate_action(item["action"], item["data"])
             batch = item["batch_position"]
-            if terminal:
+            auto_reset = previous_game_over and item["action_origin"] == "engine_auto_reset" and action == "RESET"
+            if terminal and not auto_reset:
                 raise ValueError("cannot append an action after a terminal transition")
-            if action not in allowed:
+            if not terminal and (item["action_origin"] != "model" or action not in allowed):
                 raise ValueError("action was not allowed by the previous authoritative state")
             if pending_next is None and batch["index"] != 1:
                 raise ValueError("batch must start at position 1")
@@ -782,12 +880,14 @@ class EvidenceStore:
                     before_hash,
                     after_hash,
                     _json_bytes({"action": action, "data": data}).decode("utf-8"),
+                    item["action_origin"],
                     before_level,
                     item["level"],
                     before_score,
                     item["score"],
                     item["reward"],
                     int(item["board_changed"]),
+                    _json_bytes(allowed).decode("utf-8"),
                     _json_bytes(item["valid_actions"]).decode("utf-8"),
                     int(item["done"]),
                     int(item["game_over"]),
@@ -801,9 +901,11 @@ class EvidenceStore:
                 "transition_index": transition_index, "before_frame_index": transition_index,
                 "after_frame_index": after_frame_index, "before_frame_hash": before_hash,
                 "after_frame_hash": after_hash, "action": {"action": action, "data": data},
+                "action_origin": item["action_origin"],
                 "before_level": before_level, "after_level": item["level"],
                 "before_score": before_score, "after_score": item["score"], "reward": item["reward"],
-                "board_changed": item["board_changed"], "valid_actions": item["valid_actions"],
+                "board_changed": item["board_changed"], "before_valid_actions": allowed,
+                "valid_actions": item["valid_actions"],
                 "done": item["done"], "game_over": item["game_over"],
                 "level_completed": item["level_completed"], "run_complete": item["run_complete"],
                 "batch_position": {"index": batch["index"], "size": batch["size"]},
@@ -811,7 +913,7 @@ class EvidenceStore:
             }
             integrity = _transition_integrity(previous_integrity, payload)
             self._connection.execute(
-                "INSERT INTO transitions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO transitions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 values + (integrity,),
             )
             previous_root = self._connection.execute(
@@ -826,20 +928,34 @@ class EvidenceStore:
             if self._connection.in_transaction:
                 self._connection.execute("ROLLBACK")
             return self._mutation_failure(str(error) or "invalid transition")
+        finally:
+            self._release_writer_lock(lock_descriptor)
         self._revision += 1
         self._transition_count += 1
         self._frame_count += 1
         return MutationResult(True, self._revision)
 
     def stats(self) -> dict[str, int]:
-        if self._sealed:
+        if self._refresh_sealed():
             raise ValueError("store is sealed")
-        unique = self._connection.execute("SELECT COUNT(*) FROM frame_blobs").fetchone()[0]
-        return {
-            "frame_occurrences": self._frame_count,
-            "transitions": self._transition_count,
-            "unique_frame_blobs": int(unique),
-        }
+        descriptor = self._acquire_writer_lock()
+        try:
+            if self._refresh_sealed():
+                raise ValueError("store is sealed")
+            self._connection.execute("BEGIN")
+            self._audit_database()
+            if self._refresh_sealed():
+                raise ValueError("store is sealed")
+            unique = self._connection.execute("SELECT COUNT(*) FROM frame_blobs").fetchone()[0]
+            result = {"frame_occurrences": self._frame_count, "transitions": self._transition_count, "unique_frame_blobs": int(unique)}
+            self._connection.execute("COMMIT")
+            return result
+        except Exception:
+            if self._connection.in_transaction:
+                self._connection.execute("ROLLBACK")
+            raise
+        finally:
+            self._release_writer_lock(descriptor)
 
     def _error_response(self, message: str) -> dict[str, object]:
         return {
@@ -931,11 +1047,17 @@ class EvidenceStore:
             raise ValueError(f"limit must be a built-in integer from 1 through {MAX_COMPACT_RECORDS}")
 
     def query(self, request: object) -> dict[str, object]:
-        if self._sealed:
+        if self._refresh_sealed():
             return self._error_response("store is sealed")
+        lock_descriptor = None
         try:
+            lock_descriptor = self._acquire_writer_lock()
+            if self._refresh_sealed():
+                raise ValueError("store is sealed")
             self._connection.execute("BEGIN")
             self._audit_database()
+            if self._refresh_sealed():
+                raise ValueError("store is sealed")
             name, params = self._validate_query(request)
             if name == "frame":
                 data = self._query_frames(params["frame_indices"])
@@ -961,6 +1083,8 @@ class EvidenceStore:
             if self._connection.in_transaction:
                 self._connection.execute("ROLLBACK")
             return self._error_response(str(error) or "malformed query")
+        finally:
+            self._release_writer_lock(lock_descriptor)
 
     def _query_frames(self, indices: list[int]) -> list[dict[str, object]]:
         result = []
@@ -998,12 +1122,14 @@ class EvidenceStore:
             "before_frame_hash": row["before_frame_hash"],
             "after_frame_hash": row["after_frame_hash"],
             "action": json.loads(row["action_json"]),
+            "action_origin": row["action_origin"],
             "before_level": row["before_level"],
             "after_level": row["after_level"],
             "before_score": row["before_score"],
             "after_score": row["after_score"],
             "reward": row["reward"],
             "board_changed": bool(row["board_changed"]),
+            "before_valid_actions": json.loads(row["before_valid_actions_json"]),
             "valid_actions": json.loads(row["valid_actions_json"]),
             "done": bool(row["done"]),
             "game_over": bool(row["game_over"]),
@@ -1082,8 +1208,9 @@ class EvidenceStore:
         }
 
     def bind_roles(self, request: object) -> MutationResult:
-        if self._sealed:
+        if self._refresh_sealed():
             return self._mutation_failure("store is sealed")
+        lock_descriptor = None
         try:
             root = _exact_object(request, _ROLE_REQUEST_KEYS, "role binding request")
             if type(root["schema_version"]) is not int or root["schema_version"] != 1:
@@ -1103,8 +1230,11 @@ class EvidenceStore:
                 if type(evidence) is not list or not evidence or len(evidence) > 32 or len(set(evidence)) != len(evidence):
                     raise ValueError("role evidence is invalid")
                 parsed.append(item)
+            lock_descriptor = self._acquire_writer_lock()
             self._connection.execute("BEGIN IMMEDIATE")
             self._audit_database()
+            if self._refresh_sealed():
+                raise ValueError("store is sealed")
             if root["snapshot_revision"] != self._revision:
                 raise ValueError("role binding snapshot is stale")
             start = self._connection.execute("SELECT COUNT(*) FROM role_bindings").fetchone()[0]
@@ -1138,6 +1268,8 @@ class EvidenceStore:
             if self._connection.in_transaction:
                 self._connection.execute("ROLLBACK")
             return self._mutation_failure(str(error) or "invalid role binding")
+        finally:
+            self._release_writer_lock(lock_descriptor)
 
     def _query_changes(self, start: int, end: int, limit: int) -> list[dict[str, object]]:
         rows = self._connection.execute(
@@ -1173,6 +1305,8 @@ class EvidenceStore:
             if row["before_score"] == row["after_score"]
             and row["before_level"] == row["after_level"]
             and row["reward"] == 0.0
+            and frozenset(json.loads(row["before_valid_actions_json"]))
+            == frozenset(json.loads(row["valid_actions_json"]))
             and not (row["done"] or row["game_over"] or row["level_completed"] or row["run_complete"])
             else None
             for row in rows
@@ -1212,8 +1346,9 @@ class EvidenceStore:
                    right_row.transition_index AS right_transition
             FROM transitions AS left_row INDEXED BY transitions_state_action
             JOIN transitions AS right_row INDEXED BY transitions_state_action
-              ON right_row.before_frame_hash=left_row.before_frame_hash
+             ON right_row.before_frame_hash=left_row.before_frame_hash
              AND right_row.action_json=left_row.action_json
+             AND right_row.before_valid_actions_json=left_row.before_valid_actions_json
              AND right_row.transition_index > left_row.transition_index
             WHERE left_row.transition_index < ? AND right_row.transition_index < ?
               AND (left_row.after_frame_hash != right_row.after_frame_hash
@@ -1238,8 +1373,27 @@ class EvidenceStore:
         ]
 
     def initial_payload(self) -> dict[str, object]:
-        if self._sealed:
+        if self._refresh_sealed():
             raise ValueError("store is sealed")
+        descriptor = self._acquire_writer_lock()
+        try:
+            if self._refresh_sealed():
+                raise ValueError("store is sealed")
+            self._connection.execute("BEGIN")
+            self._audit_database()
+            if self._refresh_sealed():
+                raise ValueError("store is sealed")
+            payload = self._initial_payload_unlocked()
+            self._connection.execute("COMMIT")
+            return payload
+        except Exception:
+            if self._connection.in_transaction:
+                self._connection.execute("ROLLBACK")
+            raise
+        finally:
+            self._release_writer_lock(descriptor)
+
+    def _initial_payload_unlocked(self) -> dict[str, object]:
         latest: dict[str, object] | None = None
         if self._initialized:
             frame_index = self._frame_count - 1
@@ -1287,10 +1441,13 @@ class EvidenceStore:
         integrity chains detect accidental/ordinary mutation; they are not a
         cryptographic signature against an actor able to rewrite code and data.
         """
-        if self._sealed:
+        if self._refresh_sealed():
             raise ValueError("store is already sealed")
-        self._connection.execute("BEGIN IMMEDIATE")
+        descriptor = self._acquire_writer_lock()
         try:
+            if self._refresh_sealed():
+                raise ValueError("store is already sealed")
+            self._connection.execute("BEGIN")
             self._audit_database()
             if [row[0] for row in self._connection.execute("PRAGMA integrity_check")] != ["ok"]:
                 raise ValueError("SQLite integrity check failed")
@@ -1298,25 +1455,49 @@ class EvidenceStore:
                 "SELECT batch_index,batch_size,done,game_over,run_complete,level_completed FROM transitions ORDER BY transition_index DESC LIMIT 1"
             )):
                 raise ValueError("cannot seal an incomplete batch")
-            self._connection.execute("INSERT INTO store_meta(key,value) VALUES('sealed','1')")
             self._connection.execute("COMMIT")
+            checkpoint = self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if checkpoint is None or checkpoint[0] != 0:
+                raise ValueError("WAL checkpoint is busy; store remains unsealed")
+            self._connection.execute("BEGIN IMMEDIATE")
+            self._audit_database()
+            if self._refresh_sealed():
+                raise ValueError("store is already sealed")
+            wal_path = Path(str(self._database_path) + "-wal")
+            if wal_path.exists() and wal_path.stat().st_size:
+                raise ValueError("WAL checkpoint did not produce a single artifact")
+            database_fd = os.open(self._database_path, os.O_RDONLY)
+            try:
+                os.fsync(database_fd)
+            finally:
+                os.close(database_fd)
+            raw = self._database_path.read_bytes()
+            artifact = {
+                "schema_version": SCHEMA_VERSION,
+                "path": str(self._database_path.resolve()),
+                "size": len(raw),
+                "sha256": _sha256(raw),
+                "wal": {"present": False},
+            }
+            self._publish_seal_receipt(artifact)
+            self._connection.execute("COMMIT")
+            self._sealed = True
+            return self._read_seal_receipt()
         except Exception:
             if self._connection.in_transaction:
                 self._connection.execute("ROLLBACK")
+            if self._seal_path.exists():
+                try:
+                    artifact = self._read_seal_receipt()
+                except Exception:
+                    self._seal_path.unlink(missing_ok=True)
+                else:
+                    self._sealed = True
+                    return artifact
+            self._sealed = False
             raise
-        self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        self._sealed = True
-        raw = self._database_path.read_bytes()
-        wal_path = Path(str(self._database_path) + "-wal")
-        if wal_path.exists() and wal_path.stat().st_size:
-            raise ValueError("WAL checkpoint did not produce a single artifact")
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "path": str(self._database_path.resolve()),
-            "size": len(raw),
-            "sha256": _sha256(raw),
-            "wal": {"present": False},
-        }
+        finally:
+            self._release_writer_lock(descriptor)
 
     def seal_and_close(self) -> dict[str, object]:
         artifact = self.seal()
@@ -1338,6 +1519,8 @@ class EvidenceStore:
         history list can be hidden by a shallow ``getsizeof(self)`` measurement.
         """
 
+        if self._refresh_sealed():
+            raise ValueError("store is sealed")
         seen: set[int] = set()
 
         def measure(value: object) -> int:

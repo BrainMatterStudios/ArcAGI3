@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+from pathlib import Path
 import sys
 
 import pytest
@@ -41,6 +42,7 @@ def _transition(
     return {
         "schema_version": 1,
         "action": action,
+        "action_origin": "model",
         "data": data,
         "level": level,
         "score": score,
@@ -607,3 +609,74 @@ def test_seal_checkpoints_to_one_digest_and_forbids_further_access(tmp_path) -> 
     assert len(artifact["sha256"]) == 64
     assert not store.append_transition(_transition(), [[2]]).accepted
     assert store.query({"schema_version": 1, "snapshot_revision": 0, "query": "avatar", "params": {}})["ok"] is False
+
+
+def test_stale_open_store_cannot_mutate_after_another_store_seals(tmp_path) -> None:
+    root = tmp_path / "evidence"
+    sealer = EvidenceStore(root, "session-a")
+    sealer.record_initial_frame([[1]], _initial())
+    sealer.append_transition(_transition("UP"), [[2]])
+    stale = EvidenceStore(root, "session-a")
+    artifact = sealer.seal_and_close()
+    before = Path(artifact["path"]).read_bytes()
+
+    rejected = stale.bind_roles({
+        "schema_version": 1,
+        "snapshot_revision": 1,
+        "bindings": [{"role": "avatar", "value": {"color": 2}, "evidence_indices": [0]}],
+    })
+    stale.close()
+
+    after = Path(artifact["path"]).read_bytes()
+    assert rejected.accepted is False and "sealed" in rejected.errors[0]
+    assert after == before
+    assert module.hashlib.sha256(after).hexdigest() == artifact["sha256"]
+    assert not Path(artifact["path"] + "-wal").exists()
+
+
+def test_busy_checkpoint_leaves_store_unsealed_and_retryable(tmp_path) -> None:
+    root = tmp_path / "evidence"
+    store = EvidenceStore(root, "session-a")
+    store.record_initial_frame([[1]], _initial())
+    reader = module.sqlite3.connect(root / "evidence.sqlite3")
+    reader.execute("BEGIN")
+    reader.execute("SELECT * FROM frame_occurrences").fetchall()
+    store.append_transition(_transition("UP"), [[2]])
+
+    with pytest.raises((ValueError, module.sqlite3.DatabaseError), match="checkpoint|locked|busy"):
+        store.seal()
+
+    reader.rollback(); reader.close()
+    assert store.append_transition(_transition("DOWN"), [[3]]).accepted
+    artifact = store.seal_and_close()
+    assert module.hashlib.sha256(Path(artifact["path"]).read_bytes()).hexdigest() == artifact["sha256"]
+
+
+def test_only_authenticated_engine_auto_reset_can_follow_game_over(tmp_path) -> None:
+    store = EvidenceStore(tmp_path / "evidence", "session-a")
+    store.record_initial_frame([[1]], _initial())
+    terminal = _transition("UP", game_over=True)
+    terminal["valid_actions"] = []
+    assert store.append_transition(terminal, [[2]]).accepted
+    assert not store.append_transition(_transition("RESET"), [[1]]).accepted
+
+    reset = _transition("RESET")
+    reset["action_origin"] = "engine_auto_reset"
+    assert store.append_transition(reset, [[1]]).accepted
+
+
+def test_affordance_change_is_progress_not_an_ineffective_periodic_loop(tmp_path) -> None:
+    store = EvidenceStore(tmp_path / "evidence", "session-a")
+    initial = _initial(); initial["valid_actions"] = ["UP", "DOWN"]
+    store.record_initial_frame([[1]], initial)
+    events = [
+        ("UP", [[2]], ["UP", "DOWN", "LEFT"]),
+        ("DOWN", [[1]], ["UP", "DOWN"]),
+        ("UP", [[2]], ["UP", "DOWN", "LEFT"]),
+        ("DOWN", [[1]], ["UP", "DOWN"]),
+    ]
+    for action, grid, valid_actions in events:
+        event = _transition(action); event["valid_actions"] = valid_actions
+        assert store.append_transition(event, grid).accepted
+    result = _query(store, "ineffective_loops", _loop_params(before_transition=4, max_period=2))
+    assert result["data"] == []
