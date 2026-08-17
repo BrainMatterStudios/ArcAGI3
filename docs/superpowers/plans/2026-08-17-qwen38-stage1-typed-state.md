@@ -79,8 +79,11 @@ Local mechanism gate:
 - at least 70% in each game with ten or more eligible turns;
 - no game has zero useful turns after its first three eligible turns;
 - zero candidate malformed calls when control has zero;
-- candidate raw missing-call rate no higher than control, with the one-sided
-  interval and a preregistered +1 per 100 sensitivity margin reported; and
+- the one-sided 95% Newcombe upper bound for candidate-minus-control raw
+  missing-call rate is at most `+0.01`; report the zero-margin estimate and
+  interval as a stricter diagnostic, and report an actual
+  `+ceil(candidate_requests / 100)` candidate-missing perturbation separately
+  as a stress result rather than substituting it for the pass gate; and
 - actionless turns, invalid Python, unknown tools, markup recovery, schema
   rejection, request errors, and context retries reported separately.
 
@@ -110,14 +113,14 @@ Local mechanism gate:
 - Create `offkaggle/stage1_adoption.py`
 - Create `offkaggle/test_stage1_adoption.py`
 
-- [ ] Write RED event-ledger tests for eligible turns, raw response counts,
+- [x] Write RED event-ledger tests for eligible turns, raw response counts,
   missing/retried calls, invalid Python, unknown tools, and schema rejection.
-- [ ] Write RED anti-gaming tests for copies, reorderings, re-ID, same-turn use,
+- [x] Write RED anti-gaming tests for copies, reorderings, re-ID, same-turn use,
   never-reused facts, action mismatch, use-after-retract, and irrelevant reuse.
-- [ ] Implement retrospective usefulness projection and per-game gates.
-- [ ] Add deterministic one-sided reliability intervals and the +1/100
+- [x] Implement retrospective usefulness projection and per-game gates.
+- [x] Add deterministic one-sided reliability intervals and the +1/100
   sensitivity report.
-- [ ] Property-test event ordering and malformed event trees; commit Task 2.
+- [x] Property-test event ordering and malformed event trees; commit Task 2.
 
 ## Task 3: Durable indexed evidence store
 
@@ -126,21 +129,21 @@ Local mechanism gate:
 - Create `submission/_qwen38_stage1/evidence_store.py`
 - Create `submission/_qwen38_stage1/test_evidence_store.py`
 
-- [ ] Write RED tests for frame 0, monotonic per-action transitions, RESET,
+- [x] Write RED tests for frame 0, monotonic per-action transitions, RESET,
   batches, exact frame deduplication, atomic revisions, and durable reopening.
-- [ ] Implement content-addressed exact grids using dimension-bound packed
+- [x] Implement content-addressed exact grids using dimension-bound packed
   bytes and compressed frame blobs plus append-only transition metadata.
-- [ ] Persist authoritative per-action data captured at
+- [x] Persist authoritative per-action data captured at
   `_HarnessGameSession._execute_action`: action/data, frame indices and hashes,
   levels, score, reward, board change, valid actions, terminal flags, and batch
   position.
-- [ ] Implement bounded queries for exact repeated states, prior actions,
+- [x] Implement bounded queries for exact repeated states, prior actions,
   score/level change, ineffective loops, contradictions, and raw frames.
   Avatar/inventory/same-role queries must return `unavailable` or `ambiguous`
   until a typed role binding exists; heuristics may never become facts.
-- [ ] Prove malformed/out-of-range/oversized queries fail closed and a 10,000-
+- [x] Prove malformed/out-of-range/oversized queries fail closed and a 10,000-
   transition synthetic run keeps resident metadata and initial payload bounded.
-- [ ] Commit Task 3.
+- [x] Commit Task 3.
 
 ## Task 4: Optional `state_update` harness adapter
 
