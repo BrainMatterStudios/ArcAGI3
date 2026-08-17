@@ -346,6 +346,20 @@ def _pc_effective_config(tool_agent_module, solver, upscale):
         "stream": False,
         "tool_choice": "auto",
     }
+    control_json = _pc_os.environ.get("LOCAL_ANALYZER_REQUEST_CONTROLS_V1")
+    if control_json is not None:
+        control = _pc_runtime_request_controls_v1(control_json)
+        config.update({
+            "request_schema_version": 2,
+            "max_output_tokens": control["max_output_tokens"],
+            "request_payload_keys": [
+                "chat_template_kwargs",
+                *(["max_tokens"] if control["max_output_tokens"] is not None else []),
+                "messages", "model", "seed", "stream", "temperature", "tool_choice",
+                "tools", "top_k", "top_p",
+            ],
+            "request_controls_v1": control,
+        })
     if type(installation) is dict:
         config.update({
             "stage1_enabled": True,
@@ -353,6 +367,30 @@ def _pc_effective_config(tool_agent_module, solver, upscale):
             "stage1_source_sha256": installation.get("source_sha256"),
         })
     return config
+
+
+def _pc_runtime_request_controls_v1(raw):
+    """Parse the frozen runtime control without accepting a loose environment value."""
+    try:
+        control = _pc_json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("[pc] immutable request contract drifted: request_controls") from exc
+    required = {
+        "enabled", "reasoning_effort", "max_output_tokens", "token_trace",
+        "prompt_reply_reserve_tokens",
+    }
+    if (type(control) is not dict or set(control) != required
+            or not _pc_builtin_json_tree(control)
+            or control.get("enabled") is not True
+            or control.get("reasoning_effort") not in {"inherit", "xhigh", "medium", "low"}
+            or (control.get("max_output_tokens") is not None
+                and (type(control.get("max_output_tokens")) is not int
+                     or control["max_output_tokens"] not in {4096, 8192}))
+            or control.get("token_trace") != "disabled"
+            or type(control.get("prompt_reply_reserve_tokens")) is not int
+            or control.get("prompt_reply_reserve_tokens") != 512):
+        raise RuntimeError("[pc] immutable request contract drifted: request_controls")
+    return control
 
 
 def _pc_code_names(code):
@@ -679,7 +717,43 @@ def _pc_message_contract(messages):
     }
 
 
-def _pc_sanitize_request_sample(url, headers, payload, usage, strict=False):
+def _pc_v2_control_evidence(payload):
+    """Extract the only control forms permitted by the schema-v2 wire contract."""
+    if type(payload) is not dict:
+        raise RuntimeError("[pc] immutable request contract drifted: payload")
+    if "reasoning_effort" in payload:
+        raise RuntimeError("[pc] immutable request contract drifted: top_level_reasoning_effort")
+    if any(name in payload for name in (
+            "min_p", "presence_penalty", "repetition_penalty")):
+        raise RuntimeError("[pc] immutable request contract drifted: sampling_controls")
+    nested = payload.get("chat_template_kwargs")
+    if (type(nested) is not dict or set(nested) not in (
+            {"enable_thinking"}, {"enable_thinking", "reasoning_effort"})
+            or type(nested.get("enable_thinking")) is not bool):
+        raise RuntimeError("[pc] immutable request contract drifted: chat_template_kwargs")
+    effort = nested.get("reasoning_effort", "inherit")
+    if type(effort) is not str or effort not in {"inherit", "xhigh", "medium", "low"}:
+        raise RuntimeError("[pc] immutable request contract drifted: reasoning_effort")
+    cap_present = "max_tokens" in payload
+    cap = payload.get("max_tokens")
+    if cap_present and (type(cap) is not int or cap not in {4096, 8192}):
+        raise RuntimeError("[pc] immutable request contract drifted: max_tokens")
+    return {
+        "reasoning_effort": effort,
+        "max_tokens_present": cap_present,
+        "max_tokens": cap if cap_present else None,
+        "enable_thinking": nested["enable_thinking"],
+        "enable_thinking_source": "preserved_base_request",
+        "prompt_reply_reserve_tokens": 512,
+        "omitted_sampling_controls": [
+            "min_p", "presence_penalty", "repetition_penalty",
+        ],
+    }
+
+
+def _pc_sanitize_request_sample(
+    url, headers, payload, usage, strict=False, request_schema_version=1,
+):
     """Retain request controls and accounting while dropping all secret/content data."""
     endpoint = _pc_sanitized_endpoint(url, "/v1/chat/completions")
     if strict and not _pc_builtin_json_tree(payload):
@@ -711,9 +785,12 @@ def _pc_sanitize_request_sample(url, headers, payload, usage, strict=False):
     safe_headers = (["Content-Type"] if any(
         str(name).lower() == "content-type" for name in headers) else [])
     chat_template = payload.get("chat_template_kwargs")
-    if (strict and (not isinstance(chat_template, dict)
-                    or set(chat_template) != {"enable_thinking"}
-                    or type(chat_template.get("enable_thinking")) is not bool)):
+    v2_controls = None
+    if request_schema_version == 2:
+        v2_controls = _pc_v2_control_evidence(payload)
+    elif (strict and (type(chat_template) is not dict
+                      or set(chat_template) != {"enable_thinking"}
+                      or type(chat_template.get("enable_thinking")) is not bool)):
         raise RuntimeError("[pc] immutable request contract drifted: chat_template_kwargs")
     if not isinstance(chat_template, dict):
         chat_template = {}
@@ -743,10 +820,12 @@ def _pc_sanitize_request_sample(url, headers, payload, usage, strict=False):
         ],
         "tool_schema_sha256": _pc_tool_schema_sha256(tools),
     }
+    if v2_controls is not None:
+        safe_payload.update(v2_controls)
     usage = usage if isinstance(usage, dict) else {}
     visual = usage.get("visual_tokens")
     return {
-        "request_schema_version": 1,
+        "request_schema_version": request_schema_version,
         "endpoint": endpoint,
         "authorization_present": any(str(name).lower() == "authorization" for name in headers),
         "header_names": safe_headers,
@@ -764,14 +843,19 @@ def _pc_sanitize_request_sample(url, headers, payload, usage, strict=False):
     }
 
 
-def _pc_request_contract_record(url, headers, payload, timeout, strict=True):
+def _pc_request_contract_record(
+    url, headers, payload, timeout, strict=True, request_schema_version=1,
+):
     if strict and type(url) is not str:
         raise RuntimeError("[pc] immutable request contract drifted: endpoint_scalar_type")
     if (strict and (type(headers) is not dict
                     or any(type(name) is not str or type(value) is not str
                            for name, value in headers.items()))):
         raise RuntimeError("[pc] immutable request contract drifted: header_scalar_types")
-    sample = _pc_sanitize_request_sample(url, headers, payload, {}, strict=strict)
+    sample = _pc_sanitize_request_sample(
+        url, headers, payload, {}, strict=strict,
+        request_schema_version=request_schema_version,
+    )
     return {
         "request_schema_version": sample["request_schema_version"],
         "endpoint": sample["endpoint"],
@@ -833,6 +917,28 @@ def _pc_validate_request_contract(observed, expected):
         mismatches.append("payload_keys")
     if expected.get("stop_tokens") == [] and "stop" in payload.get("raw_keys", []):
         mismatches.append("stop")
+    if expected.get("request_schema_version") == 2:
+        try:
+            controls = _pc_runtime_request_controls_v1(
+                _pc_json.dumps(expected.get("request_controls_v1"), sort_keys=True,
+                               separators=(",", ":"), ensure_ascii=True))
+        except RuntimeError:
+            mismatches.append("request_controls")
+        else:
+            expected_v2 = {
+                "reasoning_effort": controls["reasoning_effort"],
+                "max_tokens_present": controls["max_output_tokens"] is not None,
+                "max_tokens": controls["max_output_tokens"],
+                "enable_thinking": expected.get("thinking"),
+                "enable_thinking_source": "preserved_base_request",
+                "prompt_reply_reserve_tokens": controls["prompt_reply_reserve_tokens"],
+                "omitted_sampling_controls": [
+                    "min_p", "presence_penalty", "repetition_penalty",
+                ],
+            }
+            for name, value in expected_v2.items():
+                if not _pc_exact_contract_value(payload.get(name), value):
+                    mismatches.append(name)
     if mismatches:
         raise RuntimeError(
             "[pc] immutable request contract drifted: " + ",".join(sorted(mismatches)))
@@ -915,9 +1021,14 @@ def _pc_install_request_recorder(tool_agent_module, sink):
         if strict:
             _pc_validate_stage1_installation(
                 tool_agent_module, state["sink"]["expected"])
+        schema_version = (
+            state["sink"].get("expected", {}).get("request_schema_version", 1)
+            if isinstance(state["sink"].get("expected"), dict) else 1
+        )
         observed_request = _pc_request_contract_record(
             url, kwargs.get("headers") or {}, kwargs.get("json") or {},
             kwargs.get("timeout"), strict=strict,
+            request_schema_version=schema_version,
         )
         if isinstance(state["sink"].get("expected"), dict):
             _pc_validate_request_contract(observed_request, state["sink"]["expected"])
@@ -936,6 +1047,7 @@ def _pc_install_request_recorder(tool_agent_module, sink):
                 kwargs.get("headers") or {},
                 kwargs.get("json") or {},
                 usage,
+                request_schema_version=schema_version,
             )
         return response
 

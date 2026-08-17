@@ -839,6 +839,91 @@ def test_result_contract_revalidates_every_recorded_request_exactly(
 
 
 @pytest.mark.parametrize("mutation", [
+    None, "effort", "cap_presence", "thinking_source", "reserve", "sampling",
+])
+def test_result_contract_consumes_schema_v2_request_controls_fail_closed(
+    tmp_path: Path, mutation: str | None,
+) -> None:
+    """Schema v2 proves the derived request rather than trusting its log digest."""
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    arm = expectation.arms[0]
+    arm.config.update({
+        "request_schema_version": 2,
+        "max_output_tokens": 8192,
+        "request_payload_keys": [
+            "chat_template_kwargs", "max_tokens", "messages", "model", "seed",
+            "stream", "temperature", "tool_choice", "tools", "top_k", "top_p",
+        ],
+        "request_controls_v1": {
+            "enabled": True,
+            "reasoning_effort": "medium",
+            "max_output_tokens": 8192,
+            "token_trace": "disabled",
+            "prompt_reply_reserve_tokens": 512,
+        },
+    })
+    result = _result(contract, arm)
+    result["contract_sha256"] = contract.canonical_contract_sha256(arm)
+    result["block_contract_sha256"] = contract.canonical_block_contract_sha256(expectation)
+    result["identity"]["config"] = {
+        key: value for key, value in arm.config.items() if key != "policy"
+    }
+
+    def upgrade(payload: dict[str, object]) -> None:
+        payload.update({
+            "raw_keys": list(arm.config["request_payload_keys"]),
+            "max_tokens": 8192,
+            "reasoning_effort": "medium",
+            "max_tokens_present": True,
+            "enable_thinking": True,
+            "enable_thinking_source": "preserved_base_request",
+            "prompt_reply_reserve_tokens": 512,
+            "omitted_sampling_controls": [
+                "min_p", "presence_penalty", "repetition_penalty",
+            ],
+        })
+
+    sample = result["identity"]["request_sample"]
+    sample["request_schema_version"] = 2
+    upgrade(sample["payload"])
+    log_path = Path(result["identity"]["requests"]["log_path"])
+    record = json.loads(log_path.read_text(encoding="ascii"))
+    record["request"]["request_schema_version"] = 2
+    upgrade(record["request"]["payload"])
+    if mutation == "effort":
+        record["request"]["payload"]["reasoning_effort"] = "high"
+    elif mutation == "cap_presence":
+        record["request"]["payload"]["max_tokens_present"] = False
+    elif mutation == "thinking_source":
+        record["request"]["payload"]["enable_thinking_source"] = "injected"
+    elif mutation == "reserve":
+        record["request"]["payload"]["prompt_reply_reserve_tokens"] = 256
+    elif mutation == "sampling":
+        record["request"]["payload"]["omitted_sampling_controls"] = []
+    raw = (json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+    log_path.write_bytes(raw)
+    stat = log_path.stat()
+    result["identity"]["requests"].update({
+        "rolling_sha256": hashlib.sha256(raw).hexdigest(),
+        "log_sha256": hashlib.sha256(raw).hexdigest(),
+        "log_device": stat.st_dev, "log_inode": stat.st_ino, "log_size": stat.st_size,
+        "log_mtime_ns": stat.st_mtime_ns, "log_ctime_ns": stat.st_ctime_ns,
+        "log_nlink": stat.st_nlink,
+    })
+
+    violations = contract.validate_arm_result(
+        expectation, arm, result, arm.result_root / "result.json")
+
+    if mutation is None:
+        assert violations == [
+            "INELIGIBLE: control: mandatory remote identity is unknown",
+        ]
+    else:
+        assert any("requests[0].payload" in item for item in violations), violations
+
+
+@pytest.mark.parametrize("mutation", [
     "seed_nan", "seed_infinity", "seed_negative_infinity", "raw_keys_integer",
     "request_timeout_nan", "image_width_infinity", "request_timeout_list",
     "message_roles_nested", "message_content_kinds_integer",

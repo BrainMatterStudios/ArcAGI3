@@ -240,6 +240,54 @@ def _message_schema_evidence_violations(
     return violations
 
 
+def _request_controls_v2_violations(
+    payload: Mapping[str, Any], config: Mapping[str, Any], prefix: str,
+) -> list[str]:
+    """Validate the closed v2 derivation evidence against its frozen manifest arm."""
+    violations: list[str] = []
+    controls = config.get("request_controls_v1")
+    required = {
+        "enabled", "reasoning_effort", "max_output_tokens", "token_trace",
+        "prompt_reply_reserve_tokens",
+    }
+    if (type(controls) is not dict or set(controls) != required
+            or any(type(key) is not str for key in controls)
+            or controls.get("enabled") is not True
+            or type(controls.get("reasoning_effort")) is not str
+            or controls.get("reasoning_effort") not in {"inherit", "xhigh", "medium", "low"}
+            or (controls.get("max_output_tokens") is not None
+                and (type(controls.get("max_output_tokens")) is not int
+                     or controls.get("max_output_tokens") not in {4096, 8192}))
+            or controls.get("token_trace") != "disabled"
+            or type(controls.get("prompt_reply_reserve_tokens")) is not int
+            or controls.get("prompt_reply_reserve_tokens") != 512):
+        return [f"{prefix}.request_controls_v1 is invalid"]
+    cap = controls["max_output_tokens"]
+    expected = {
+        "reasoning_effort": controls["reasoning_effort"],
+        "max_tokens_present": cap is not None,
+        "max_tokens": cap,
+        "enable_thinking": config.get("thinking"),
+        "enable_thinking_source": "preserved_base_request",
+        "prompt_reply_reserve_tokens": 512,
+        "omitted_sampling_controls": [
+            "min_p", "presence_penalty", "repetition_penalty",
+        ],
+    }
+    for key, value in expected.items():
+        if not _exact_contract_value(payload.get(key), value):
+            violations.append(f"{prefix}.{key} does not match manifest")
+    if not _exact_contract_value(config.get("max_output_tokens"), cap):
+        violations.append(f"{prefix}.manifest max_output_tokens does not match controls")
+    expected_keys = list(config.get("request_payload_keys", []))
+    if cap is None:
+        if "max_tokens" in expected_keys:
+            violations.append(f"{prefix}.manifest max_tokens presence is invalid")
+    elif "max_tokens" not in expected_keys:
+        violations.append(f"{prefix}.manifest max_tokens presence is invalid")
+    return violations
+
+
 def canonical_endpoint_fingerprint(url: str) -> dict[str, str]:
     """Return a credential-free endpoint identity suitable for immutable manifests."""
     raw = str(url)
@@ -1383,13 +1431,20 @@ def _validate_effective_identity(
         if not isinstance(payload, Mapping):
             violations.append(f"{prefix}.request_sample.payload is missing")
         else:
-            if set(payload) != {
+            expected_payload_keys = {
                 "raw_keys", "model", "stream", "temperature", "top_p", "top_k", "seed",
                 "max_tokens", "thinking", "tool_choice", "message_schema_version",
                 "message_roles", "message_content_kinds", "message_nested_schema",
                 "message_nested_schema_sha256", "system_prompt_sha256",
                 "tool_names", "tool_schema_sha256",
-            }:
+            }
+            if config.get("request_schema_version") == 2:
+                expected_payload_keys.update({
+                    "reasoning_effort", "max_tokens_present", "enable_thinking",
+                    "enable_thinking_source", "prompt_reply_reserve_tokens",
+                    "omitted_sampling_controls",
+                })
+            if set(payload) != expected_payload_keys:
                 violations.append(f"{prefix}.request_sample.payload schema is not exact")
             request_to_config = {
                 "model": "model", "temperature": "temperature", "top_p": "top_p",
@@ -1431,6 +1486,9 @@ def _validate_effective_identity(
                 violations.append(f"{prefix}.request_sample.payload.raw_keys is invalid")
             elif "stop" in raw_keys or arm.config.get("stop_tokens") != []:
                 violations.append(f"{prefix}.request_sample.payload.stop contract is invalid")
+            if config.get("request_schema_version") == 2:
+                violations.extend(_request_controls_v2_violations(
+                    payload, config, f"{prefix}.request_sample.payload"))
         if not _exact_contract_value(
                 request.get("image_schema_version"), arm.config.get("image_schema_version")):
             violations.append(f"{prefix}.request_sample.image_schema_version does not match")
@@ -1577,6 +1635,12 @@ def _validate_effective_identity(
                 "message_nested_schema_sha256", "system_prompt_sha256",
                 "tool_names", "tool_schema_sha256",
             }
+            if config.get("request_schema_version") == 2:
+                expected_payload_keys.update({
+                    "reasoning_effort", "max_tokens_present", "enable_thinking",
+                    "enable_thinking_source", "prompt_reply_reserve_tokens",
+                    "omitted_sampling_controls",
+                })
             if set(payload) != expected_payload_keys:
                 violations.append(f"{prefix}.requests[{index}].payload schema is not exact")
             for request_key, config_key in {
@@ -1609,6 +1673,9 @@ def _validate_effective_identity(
                 violations.append(f"{prefix}.requests[{index}].payload.raw_keys is invalid")
             elif "stop" in raw_keys or arm.config.get("stop_tokens") != []:
                 violations.append(f"{prefix}.requests[{index}].payload.stop contract is invalid")
+            if config.get("request_schema_version") == 2:
+                violations.extend(_request_controls_v2_violations(
+                    payload, config, f"{prefix}.requests[{index}].payload"))
             roles = payload.get("message_roles")
             if (not isinstance(roles, list) or len(roles) < 2 or roles[0] != "system"
                     or roles[1] != "user" or roles.count("system") != 1

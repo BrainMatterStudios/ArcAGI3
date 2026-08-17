@@ -573,6 +573,12 @@ def test_registered_identity_config_serializes_only_an_exact_enabled_control() -
         "token_trace": "disabled",
         "prompt_reply_reserve_tokens": 512,
     }
+    assert config["request_schema_version"] == 2
+    assert config["max_output_tokens"] == 8192
+    assert config["request_payload_keys"] == [
+        "chat_template_kwargs", "max_tokens", "messages", "model", "seed",
+        "stream", "temperature", "tool_choice", "tools", "top_k", "top_p",
+    ]
 
 
 def test_stage1_registration_is_explicit_and_legacy_contract_is_unchanged() -> None:
@@ -1421,6 +1427,166 @@ def test_request_recorder_validates_every_request_before_send_and_hashes_log(
     serialized = log_path.read_text(encoding="utf-8")
     assert "hidden" not in serialized
     assert "private" not in serialized
+
+
+@pytest.mark.parametrize("mutation", [
+    None, "top_level_effort", "unexpected_nested_key", "high", "nested_subclass",
+    "cap_missing", "cap_wrong", "min_p", "presence_penalty", "repetition_penalty",
+])
+def test_request_recorder_schema_v2_attests_exact_manifest_controls_before_send(
+    tmp_path: Path, mutation: str | None,
+) -> None:
+    """Changing any attested v2 control must stop transport before HTTP."""
+    driver = load_pc_driver_module()
+    sent: list[object] = []
+    log_path = tmp_path / "request-attestation-v2.jsonl"
+    controls = {
+        "enabled": True,
+        "reasoning_effort": "medium",
+        "max_output_tokens": 8192,
+        "token_trace": "disabled",
+        "prompt_reply_reserve_tokens": 512,
+    }
+    expected = {
+        "request_schema_version": 2,
+        "endpoint": driver._pc_sanitized_endpoint(
+            "https://example.test/v1/chat/completions"),
+        "model": "effective-model", "temperature": 0.6, "top_p": 0.95,
+        "top_k": 20, "seed": 38101, "max_tokens": 8192,
+        "thinking": True, "request_timeout_s": 900.0, "stream": False,
+        "tool_choice": "auto", "stop_tokens": [],
+        "system_prompt_sha256": hashlib.sha256(b"immutable system prompt").hexdigest(),
+        "message_schema_version": 1, "image_schema_version": 1,
+        "image_count": 0, "tool_names": ["python"],
+        "tool_schema_sha256": "2fd93c88e6d80b641ea7f01ae67688b95449a8b03b1cae26d1317c18d52f448a",
+        "payload_keys": [
+            "chat_template_kwargs", "max_tokens", "messages", "model", "seed",
+            "stream", "temperature", "tool_choice", "tools", "top_k", "top_p",
+        ],
+        "request_controls_v1": controls,
+    }
+    sink = {"sample": None, "log_path": log_path, "expected": expected}
+
+    def real_post(*args, **kwargs):
+        sent.append((args, kwargs))
+        return SimpleNamespace(json=lambda: {"usage": {}})
+
+    module = SimpleNamespace(requests=SimpleNamespace(post=real_post))
+    driver._pc_install_request_recorder(module, sink)
+    payload = {
+        "model": "effective-model", "messages": [
+            {"role": "system", "content": "immutable system prompt"},
+            {"role": "user", "content": "private"},
+        ],
+        "temperature": 0.6, "top_p": 0.95, "top_k": 20, "seed": 38101,
+        "max_tokens": 8192, "stream": False,
+        "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "medium"},
+        "tools": [{"type": "function", "function": {
+            "name": "python", "description": "exact model-visible tool",
+            "parameters": {"type": "object", "properties": {"code": {
+                "type": "string", "description": "exact code description",
+            }}, "required": ["code"]},
+        }}],
+        "tool_choice": "auto",
+    }
+    wrong = copy.deepcopy(payload)
+    if mutation == "top_level_effort":
+        wrong["reasoning_effort"] = "medium"
+    elif mutation == "unexpected_nested_key":
+        wrong["chat_template_kwargs"]["unexpected"] = True
+    elif mutation == "high":
+        wrong["chat_template_kwargs"]["reasoning_effort"] = "high"
+    elif mutation == "nested_subclass":
+        wrong["chat_template_kwargs"] = type("DictSubclass", (dict,), {})(
+            wrong["chat_template_kwargs"])
+    elif mutation == "cap_missing":
+        wrong.pop("max_tokens")
+    elif mutation == "cap_wrong":
+        wrong["max_tokens"] = 4096
+    else:
+        wrong[mutation] = 0.1
+
+    if mutation is None:
+        module.requests.post(
+            "https://example.test/v1/chat/completions",
+            headers={"Authorization": "Bearer hidden", "Content-Type": "application/json"},
+            json=payload, timeout=900.0,
+        )
+        assert len(sent) == 1
+        return
+    with pytest.raises(RuntimeError, match="immutable request contract"):
+        module.requests.post(
+            "https://example.test/v1/chat/completions",
+            headers={"Authorization": "Bearer hidden", "Content-Type": "application/json"},
+            json=wrong, timeout=900.0,
+        )
+    assert sent == []
+
+
+def test_request_recorder_schema_v2_records_inherit_from_absence_and_preserved_controls(
+    tmp_path: Path,
+) -> None:
+    """Schema v2 records the control facts that v1 intentionally did not expose."""
+    driver = load_pc_driver_module()
+    log_path = tmp_path / "request-attestation-v2-inherit.jsonl"
+    controls = {
+        "enabled": True,
+        "reasoning_effort": "inherit",
+        "max_output_tokens": None,
+        "token_trace": "disabled",
+        "prompt_reply_reserve_tokens": 512,
+    }
+    expected = {
+        "request_schema_version": 2,
+        "endpoint": driver._pc_sanitized_endpoint(
+            "https://example.test/v1/chat/completions"),
+        "model": "effective-model", "temperature": 0.6, "top_p": 0.95,
+        "top_k": 20, "seed": 38101, "max_tokens": None,
+        "thinking": True, "request_timeout_s": 900.0, "stream": False,
+        "tool_choice": "auto", "stop_tokens": [],
+        "system_prompt_sha256": hashlib.sha256(b"immutable system prompt").hexdigest(),
+        "message_schema_version": 1, "image_schema_version": 1,
+        "image_count": 0, "tool_names": ["python"],
+        "tool_schema_sha256": "2fd93c88e6d80b641ea7f01ae67688b95449a8b03b1cae26d1317c18d52f448a",
+        "payload_keys": [
+            "chat_template_kwargs", "messages", "model", "seed", "stream",
+            "temperature", "tool_choice", "tools", "top_k", "top_p",
+        ],
+        "request_controls_v1": controls,
+    }
+    module = SimpleNamespace(requests=SimpleNamespace(
+        post=lambda *args, **kwargs: SimpleNamespace(json=lambda: {"usage": {}})))
+    sink = {"sample": None, "log_path": log_path, "expected": expected}
+    driver._pc_install_request_recorder(module, sink)
+    module.requests.post(
+        "https://example.test/v1/chat/completions",
+        headers={"Authorization": "Bearer hidden", "Content-Type": "application/json"},
+        json={
+            "model": "effective-model", "messages": [
+                {"role": "system", "content": "immutable system prompt"},
+                {"role": "user", "content": "private"},
+            ],
+            "temperature": 0.6, "top_p": 0.95, "top_k": 20, "seed": 38101,
+            "stream": False, "chat_template_kwargs": {"enable_thinking": True},
+            "tools": [{"type": "function", "function": {
+                "name": "python", "description": "exact model-visible tool",
+                "parameters": {"type": "object", "properties": {"code": {
+                    "type": "string", "description": "exact code description",
+                }}, "required": ["code"]},
+            }}], "tool_choice": "auto",
+        }, timeout=900.0,
+    )
+
+    recorded = json.loads(log_path.read_text(encoding="ascii"))["request"]["payload"]
+    assert recorded["reasoning_effort"] == "inherit"
+    assert recorded["max_tokens_present"] is False
+    assert recorded["max_tokens"] is None
+    assert recorded["enable_thinking"] is True
+    assert recorded["enable_thinking_source"] == "preserved_base_request"
+    assert recorded["prompt_reply_reserve_tokens"] == 512
+    assert recorded["omitted_sampling_controls"] == [
+        "min_p", "presence_penalty", "repetition_penalty",
+    ]
 
 
 def test_nested_message_evidence_accepts_exact_tool_history_without_content() -> None:

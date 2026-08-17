@@ -799,7 +799,18 @@ def registered_identity_config(
             "attestation_public_contract": contract,
         }
     if request_controls_v1 is not None:
-        config[_REQUEST_CONTROLS_V1_KEY] = request_controls_to_dict(request_controls_v1)
+        control = request_controls_to_dict(request_controls_v1)
+        config.update({
+            "request_schema_version": 2,
+            "max_output_tokens": request_controls_v1.max_output_tokens,
+            "request_payload_keys": [
+                "chat_template_kwargs",
+                *( ["max_tokens"] if request_controls_v1.max_output_tokens is not None else []),
+                "messages", "model", "seed", "stream", "temperature", "tool_choice",
+                "tools", "top_k", "top_p",
+            ],
+            _REQUEST_CONTROLS_V1_KEY: control,
+        })
     return config
 
 
