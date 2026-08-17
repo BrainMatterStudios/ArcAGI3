@@ -136,6 +136,7 @@ def _turn(
     session: str = "session-a",
     game: str = "game-a",
     accepted_attempt: int | None = 0,
+    action_attempt: int | None = -1,
     observed: int | None = None,
     update: dict[str, object] | None = None,
     receipt_ids: list[str] | None = None,
@@ -151,6 +152,12 @@ def _turn(
     executed = [_action()] if actions is None else actions
     first_action = (finalize + 1 if executed else None) if first_action_sequence is None else first_action_sequence
     completion = finalize + 5 if completion_sequence is None else completion_sequence
+    accepted_update_attempt = accepted_attempt if update is not None else None
+    bound_action_attempt = (
+        (accepted_attempt if executed else None)
+        if action_attempt == -1
+        else action_attempt
+    )
     result = {
         "schema_version": 1,
         "event_type": "finalized_turn",
@@ -158,7 +165,8 @@ def _turn(
         "game_id": game,
         "turn_id": turn_id,
         "terminal": terminal,
-        "accepted_attempt_index": accepted_attempt,
+        "accepted_attempt_index": accepted_update_attempt,
+        "action_attempt_index": bound_action_attempt,
         "observed_through_transition": 0 if observed is None else observed,
         "accepted_update": update,
         "receipt_ids": [] if receipt_ids is None else receipt_ids,
@@ -278,7 +286,7 @@ def _outcome(turn: dict[str, object], action_index: int) -> dict[str, object]:
         "session_id": turn["session_id"],
         "game_id": turn["game_id"],
         "turn_id": turn["turn_id"],
-        "attempt_index": turn["accepted_attempt_index"],
+        "attempt_index": turn["action_attempt_index"],
         "action_index": action_index,
         "issued_sequence": turn["first_action_sequence"] + action_index + 1,
         "result_digest": _digest(payload),
@@ -410,6 +418,138 @@ def test_attempts_are_distinct_from_finalized_turns_and_count_282_over_220() -> 
     assert report.finalized_turn_count == 220
     assert report.counters["raw_responses"] == 282
     assert report.counters["context_retries"] == 62
+
+
+@pytest.mark.parametrize("update_source", ["native", "markup"])
+def test_update_query_continuation_can_bind_a_later_action_attempt(
+    update_source: str,
+) -> None:
+    item = _item()
+    reuse = _update(1, [], used=["rule-1"])
+    receipt = _receipt(item, reuse, turn_id=2, issued_sequence=203)
+    attempts = [
+        _attempt(0),
+        _attempt(1),
+        _attempt(2, 0, source=update_source),
+        _attempt(2, 1, attempt_kind="tool_continuation"),
+    ]
+    turns = [
+        _turn(0),
+        _turn(1, update=_update(0, [_add(item)])),
+        _turn(
+            2,
+            accepted_attempt=0,
+            action_attempt=1,
+            update=reuse,
+            receipt_ids=["receipt-1"],
+        ),
+    ]
+    report = _evaluate(attempts, turns, [receipt])
+    assert report.valid
+    assert report.direct_useful_turn_ids == ("session-a:2",)
+    assert report.counters["raw_responses"] == 4
+    assert report.counters["markup_recoveries"] == (update_source == "markup")
+
+
+def test_update_query_continuation_can_finalize_without_an_action() -> None:
+    item = _item()
+    reuse = _update(1, [], used=["rule-1"])
+    receipt = _receipt(item, reuse, turn_id=2, issued_sequence=203)
+    report = _evaluate(
+        [
+            _attempt(0),
+            _attempt(1),
+            _attempt(2, 0),
+            _attempt(2, 1, attempt_kind="tool_continuation"),
+        ],
+        [
+            _turn(0),
+            _turn(1, update=_update(0, [_add(item)])),
+            _turn(
+                2,
+                accepted_attempt=0,
+                action_attempt=None,
+                update=reuse,
+                receipt_ids=["receipt-1"],
+                actions=[],
+            ),
+        ],
+        [receipt],
+    )
+    assert report.valid
+    assert report.counters["raw_responses"] == 4
+    assert report.counters["actionless_turns"] == 1
+
+
+def test_malformed_attempt_can_interleave_before_later_action_attempt() -> None:
+    turn = _turn(
+        0,
+        accepted_attempt=0,
+        action_attempt=2,
+        update=_update(0, []),
+    )
+    report = _evaluate(
+        [
+            _attempt(0, 0),
+            _attempt(0, 1, status="malformed_args", attempt_kind="tool_continuation"),
+            _attempt(0, 2, attempt_kind="tool_continuation"),
+        ],
+        [turn],
+    )
+    assert report.valid
+    assert report.counters["raw_responses"] == 3
+    assert report.counters["malformed_args"] == 1
+
+
+def test_update_after_action_bearing_attempt_and_wrong_outcome_attempt_are_rejected() -> None:
+    turn = _turn(
+        0,
+        accepted_attempt=2,
+        action_attempt=1,
+        update=_update(0, []),
+    )
+    attempts = [
+        _attempt(0, 0),
+        _attempt(0, 1, attempt_kind="tool_continuation"),
+        _attempt(0, 2, attempt_kind="tool_continuation"),
+    ]
+    assert not _evaluate(attempts, [turn]).valid
+
+    correctly_ordered = _turn(
+        0,
+        accepted_attempt=0,
+        action_attempt=1,
+        update=_update(0, []),
+    )
+    wrong_outcome = _outcome(correctly_ordered, 0)
+    wrong_outcome["attempt_index"] = 0
+    assert not _evaluate(
+        attempts[:2], [correctly_ordered], outcomes=[wrong_outcome]
+    ).valid
+
+
+@pytest.mark.parametrize("bad_authority", ["update", "action"])
+def test_update_and_action_attempt_authorities_require_valid_tool_responses(
+    bad_authority: str,
+) -> None:
+    turn = _turn(
+        0,
+        accepted_attempt=0,
+        action_attempt=1,
+        update=_update(0, []),
+    )
+    attempts = [
+        _attempt(0, 0),
+        _attempt(0, 1, attempt_kind="tool_continuation"),
+    ]
+    position = 0 if bad_authority == "update" else 1
+    attempts[position] = _attempt(
+        0,
+        position,
+        status="malformed_args",
+        attempt_kind="initial" if position == 0 else "tool_continuation",
+    )
+    assert not _evaluate(attempts, [turn]).valid
 
 
 def test_attempt_outcomes_are_separate_and_missing_is_a_successful_raw_completion() -> None:
@@ -812,7 +952,126 @@ def test_turn_terminal_is_derived_from_authenticated_terminal_flags() -> None:
     outcome["result_digest"] = _digest(outcome["result_payload"])
     report = _evaluate([_attempt(0)], [terminal_turn], outcomes=[outcome])
     assert report.valid
-    assert report.eligible_turns == 0
+    assert report.eligible_turns == 1
+
+
+def _game_over_reset_trace() -> tuple[
+    dict[str, object], dict[str, object], dict[str, object]
+]:
+    turn = _turn(0, terminal=True)
+    outcome = _outcome(turn, 0)
+    outcome["result_payload"]["terminal"]["game_over"] = True
+    outcome["result_digest"] = _digest(outcome["result_payload"])
+    event = _engine_auto_reset(turn)
+    turn["lifecycle_events"] = [
+        {
+            "event": "clear_level",
+            "reason": "engine_auto_reset",
+            "base_revision": 0,
+            "new_revision": 1,
+            "applied_sequence": event["issued_sequence"],
+            "authority_event_id": event["event_id"],
+        }
+    ]
+    return turn, outcome, event
+
+
+def test_game_over_auto_reset_trace_continues_and_terminal_decision_is_eligible() -> None:
+    game_over_turn, game_over_outcome, reset_event = _game_over_reset_trace()
+    continuation = _turn(1)
+    report = _evaluate(
+        [_attempt(0), _attempt(1)],
+        [game_over_turn, continuation],
+        outcomes=[game_over_outcome, _outcome(continuation, 0)],
+        engine_events=[reset_event],
+    )
+    assert report.valid
+    assert report.eligible_turns == 2
+
+
+def test_game_over_requires_immediate_authenticated_reset_before_analyzer_continuation() -> None:
+    game_over_turn, game_over_outcome, reset_event = _game_over_reset_trace()
+    omitted = copy.deepcopy(game_over_turn)
+    omitted["lifecycle_events"] = []
+    assert not _evaluate(
+        [_attempt(0)], [omitted], outcomes=[game_over_outcome]
+    ).valid
+
+    continuation = _turn(1)
+    assert not _evaluate(
+        [_attempt(0), _attempt(1)],
+        [omitted, continuation],
+        outcomes=[game_over_outcome, _outcome(continuation, 0)],
+        engine_events=[reset_event],
+    ).valid
+
+
+def test_game_over_reset_rejects_wrong_frontier_intervening_action_or_receipt() -> None:
+    game_over_turn, game_over_outcome, reset_event = _game_over_reset_trace()
+    wrong_event = copy.deepcopy(reset_event)
+    wrong_event["result_payload"]["after_turn_id"] = 1
+    wrong_event["result_digest"] = _digest(wrong_event["result_payload"])
+    assert not _evaluate(
+        [_attempt(0)],
+        [game_over_turn],
+        outcomes=[game_over_outcome],
+        engine_events=[wrong_event],
+    ).valid
+
+    two_actions = _turn(
+        0,
+        terminal=True,
+        actions=[_action("UP"), _action("LEFT")],
+    )
+    first = _outcome(two_actions, 0)
+    second = _outcome(two_actions, 1)
+    first["result_payload"]["terminal"]["game_over"] = True
+    first["result_digest"] = _digest(first["result_payload"])
+    assert not _evaluate(
+        [_attempt(0)], [two_actions], outcomes=[first, second]
+    ).valid
+
+    intervening_receipt_turn = copy.deepcopy(game_over_turn)
+    intervening_receipt_turn["receipt_ids"] = ["receipt-1"]
+    intervening_receipt = _receipt(
+        _item(),
+        _update(0, [], used=["rule-1"]),
+        turn_id=0,
+        issued_sequence=game_over_outcome["issued_sequence"] + 1,
+    )
+    delayed_event = copy.deepcopy(reset_event)
+    delayed_event["issued_sequence"] += 1
+    intervening_receipt_turn["lifecycle_events"][0]["applied_sequence"] = delayed_event[
+        "issued_sequence"
+    ]
+    assert not _evaluate(
+        [_attempt(0)],
+        [intervening_receipt_turn],
+        receipts=[intervening_receipt],
+        outcomes=[game_over_outcome],
+        engine_events=[delayed_event],
+    ).valid
+
+
+def test_game_over_engine_reset_authority_is_one_use() -> None:
+    game_over_turn, game_over_outcome, reset_event = _game_over_reset_trace()
+    replay_turn = _turn(1, actions=[])
+    replay_turn["lifecycle_events"] = [
+        {
+            "event": "clear_level",
+            "reason": "engine_auto_reset",
+            "base_revision": 1,
+            "new_revision": 2,
+            "applied_sequence": reset_event["issued_sequence"],
+            "authority_event_id": reset_event["event_id"],
+        }
+    ]
+    assert not _evaluate(
+        [_attempt(0), _attempt(1)],
+        [game_over_turn, replay_turn],
+        outcomes=[game_over_outcome],
+        engine_events=[reset_event],
+    ).valid
 
 
 @pytest.mark.parametrize(
@@ -1136,6 +1395,7 @@ def test_missing_rate_uses_raw_completions_not_turns_or_request_errors() -> None
         lambda a, t: t.update(extra=1),
         lambda a, t: t.update(turn_id=False),
         lambda a, t: t.update(first_action_sequence=True),
+        lambda a, t: t.update(action_attempt_index=True),
         lambda a, t: t["accepted_update"].update(schema_version=True),
         lambda a, t: t["accepted_update"]["operations"][0]["item"].update(extra=1),
     ],

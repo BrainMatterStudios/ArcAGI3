@@ -110,6 +110,7 @@ _TURN_KEYS: Final = frozenset(
         "turn_id",
         "terminal",
         "accepted_attempt_index",
+        "action_attempt_index",
         "observed_through_transition",
         "accepted_update",
         "receipt_ids",
@@ -368,6 +369,7 @@ class _Turn:
     turn_id: int
     terminal: bool
     accepted_attempt_index: int | None
+    action_attempt_index: int | None
     observed: int
     update: _Update | None
     receipt_ids: tuple[str, ...]
@@ -388,7 +390,7 @@ class _Turn:
 
     @property
     def eligible(self) -> bool:
-        return not self.terminal and bool(self.actions)
+        return bool(self.actions)
 
 
 @dataclass(frozen=True, slots=True)
@@ -801,6 +803,12 @@ def _parse_turn(value: object, path: str) -> _Turn:
         raise _InvalidEvidence(f"{path} has an unsupported envelope")
     accepted_raw = data["accepted_attempt_index"]
     accepted = None if accepted_raw is None else _integer(accepted_raw, f"{path}.accepted_attempt_index")
+    action_attempt_raw = data["action_attempt_index"]
+    action_attempt = (
+        None
+        if action_attempt_raw is None
+        else _integer(action_attempt_raw, f"{path}.action_attempt_index")
+    )
     update = None if data["accepted_update"] is None else _parse_update(data["accepted_update"], f"{path}.accepted_update")
     actions = _actions(data["executed_actions"], f"{path}.executed_actions")
     first_raw = data["first_action_sequence"]
@@ -825,6 +833,7 @@ def _parse_turn(value: object, path: str) -> _Turn:
         turn_id=_integer(data["turn_id"], f"{path}.turn_id"),
         terminal=_boolean(data["terminal"], f"{path}.terminal"),
         accepted_attempt_index=accepted,
+        action_attempt_index=action_attempt,
         observed=_integer(data["observed_through_transition"], f"{path}.observed_through_transition"),
         update=update,
         receipt_ids=_id_list(data["receipt_ids"], f"{path}.receipt_ids", MAX_RECEIPTS_PER_TURN),
@@ -1195,11 +1204,60 @@ def _validate_turn_attempt_binding(turns: tuple[_Turn, ...], attempts: Mapping[t
         last_sequence = final_attempt.response_sequence or final_attempt.request_sequence
         if turn.finalization_sequence <= last_sequence:
             raise _InvalidEvidence("turn finalized before its last attempt completed")
-        if turn.accepted_attempt_index is None:
-            if turn.update is not None or turn.receipt_ids or turn.actions:
-                raise _InvalidEvidence("nonvalid final attempt carries update, receipts, or actions")
-        elif turn.accepted_attempt_index != final_attempt.attempt_index or final_attempt.status != "valid_tool_call":
-            raise _InvalidEvidence("accepted attempt is not the final valid tool call")
+        # Task 4 rejects duplicate update-bearing responses before emitting a
+        # finalization. This exact index is therefore the authority for the
+        # sole retained update even when query/action continuations follow it.
+        if (turn.update is None) != (turn.accepted_attempt_index is None):
+            raise _InvalidEvidence(
+                "accepted update and its authoritative attempt must coexist"
+            )
+        update_attempt: _Attempt | None = None
+        if turn.accepted_attempt_index is not None:
+            if turn.accepted_attempt_index >= len(group):
+                raise _InvalidEvidence("accepted update attempt is out of range")
+            update_attempt = group[turn.accepted_attempt_index]
+            if (
+                update_attempt.status != "valid_tool_call"
+                or update_attempt.response_sequence is None
+            ):
+                raise _InvalidEvidence(
+                    "accepted update attempt is not a valid completed tool call"
+                )
+        if bool(turn.actions) != (turn.action_attempt_index is not None):
+            raise _InvalidEvidence(
+                "executed actions and their authoritative attempt must coexist"
+            )
+        action_attempt: _Attempt | None = None
+        if turn.action_attempt_index is not None:
+            if turn.action_attempt_index >= len(group):
+                raise _InvalidEvidence("action-bearing attempt is out of range")
+            action_attempt = group[turn.action_attempt_index]
+            if (
+                action_attempt.status != "valid_tool_call"
+                or action_attempt.response_sequence is None
+                or turn.first_action_sequence is None
+                or action_attempt.response_sequence >= turn.first_action_sequence
+            ):
+                raise _InvalidEvidence(
+                    "action-bearing attempt is not valid before execution"
+                )
+        if update_attempt is not None:
+            update_deadline = (
+                turn.first_action_sequence
+                if turn.first_action_sequence is not None
+                else turn.finalization_sequence
+            )
+            if (
+                update_attempt.response_sequence >= update_deadline
+                or (
+                    action_attempt is not None
+                    and update_attempt.request_sequence
+                    > action_attempt.request_sequence
+                )
+            ):
+                raise _InvalidEvidence(
+                    "accepted update was issued after the action-bearing frontier"
+                )
         if turn.update is not None and turn.update.observed != turn.observed:
             raise _InvalidEvidence("turn and accepted update observed transitions disagree")
         last_turn_end[turn.session_id] = turn.completion_sequence
@@ -1619,7 +1677,7 @@ def evaluate_adoption(
                     outcome.session_id != turn.session_id
                     or outcome.game_id != turn.game_id
                     or outcome.turn_id != turn.turn_id
-                    or outcome.attempt_index != turn.accepted_attempt_index
+                    or outcome.attempt_index != turn.action_attempt_index
                     or outcome.action_index != expected_index
                     or outcome.action != turn.actions[expected_index]
                     or turn.first_action_sequence is None
@@ -1666,7 +1724,14 @@ def evaluate_adoption(
                 raise _InvalidEvidence(
                     "turn terminal status disagrees with final authoritative outcome"
                 )
-            if derived_terminal:
+            session_terminal = bool(
+                bound_outcomes
+                and (bound_outcomes[-1].done or bound_outcomes[-1].run_complete)
+            )
+            game_over_observed = bool(
+                bound_outcomes and bound_outcomes[-1].game_over
+            )
+            if session_terminal:
                 final_outcome = bound_outcomes[-1]
                 terminal_frontiers[turn.session_id] = (
                     turn.turn_id,
@@ -1706,11 +1771,15 @@ def evaluate_adoption(
                     raise _InvalidEvidence(
                         "clear-level cleanup is not immediately after the final outcome"
                     )
+            elif game_over_observed and not auto_reset:
+                raise _InvalidEvidence(
+                    "game_over lacks its immediate authenticated engine reset"
+                )
             elif auto_reset:
                 lifecycle = turn.lifecycle[0]
                 event_id = lifecycle.authority_event_id
                 if (
-                    derived_terminal
+                    session_terminal
                     or event_id is None
                     or event_id in used_engine_events
                     or event_id not in engine_event_by_id
@@ -1729,9 +1798,15 @@ def evaluate_adoption(
                     or event.game_id != turn.game_id
                     or event.after_turn_id != turn.turn_id
                     or event.issued_sequence != lifecycle.applied_sequence
-                    or not lower_sequence
-                    < event.issued_sequence
-                    < turn.completion_sequence
+                    or event.issued_sequence >= turn.completion_sequence
+                    or (
+                        game_over_observed
+                        and event.issued_sequence != lower_sequence + 1
+                    )
+                    or (
+                        not game_over_observed
+                        and event.issued_sequence <= lower_sequence
+                    )
                 ):
                     raise _InvalidEvidence(
                         "engine auto-reset event disagrees with cleanup placement"
