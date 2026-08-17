@@ -1,0 +1,487 @@
+"""Fail-closed, content-free analysis of a complete signed Qwen3.8 R1 trace."""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+import random
+import statistics
+from typing import Callable, Sequence
+
+if __package__:
+    from .qwen38_replay_trace import (
+        ReplayContractError,
+        load_replay_manifest,
+        validate_complete_trace,
+    )
+else:
+    from qwen38_replay_trace import (
+        ReplayContractError,
+        load_replay_manifest,
+        validate_complete_trace,
+    )
+
+
+ANALYSIS_SCHEMA_VERSION = 1
+BOOTSTRAP_RESAMPLES = 10_000
+BOOTSTRAP_SEED = 38_120_260_817
+CONFIDENCE = 0.95
+ARMS = ("A", "B", "C", "D")
+CONTROL_ARM = "A"
+
+
+def _quantile(values: Sequence[float], probability: float) -> float:
+    if not values or not 0.0 <= probability <= 1.0:
+        raise ReplayContractError("replay analysis is invalid")
+    ordered = sorted(float(value) for value in values)
+    if any(not math.isfinite(value) for value in ordered):
+        raise ReplayContractError("replay analysis is invalid")
+    if len(ordered) == 1:
+        return ordered[0]
+    position = probability * (len(ordered) - 1)
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    fraction = position - lower
+    return ordered[lower] + fraction * (ordered[upper] - ordered[lower])
+
+
+def _summary(values: Sequence[float]) -> dict[str, float]:
+    if not values:
+        raise ReplayContractError("replay analysis is invalid")
+    return {
+        "median": float(statistics.median(values)),
+        "p95": _quantile(values, 0.95),
+    }
+
+
+def _rate(values: Sequence[bool]) -> dict[str, object]:
+    count = sum(values)
+    return {"available": True, "count": count, "rate": count / len(values)}
+
+
+def _unavailable(reason: str) -> dict[str, object]:
+    return {"available": False, "reason": reason}
+
+
+def _paired_bootstrap(
+    pairs: Sequence[tuple[float, float]],
+    statistic: Callable[[Sequence[tuple[float, float]]], float],
+    *, unit: str = "proportion",
+) -> dict[str, object]:
+    if not pairs:
+        raise ReplayContractError("replay analysis is invalid")
+    exact_pairs = tuple((float(control), float(candidate))
+                        for control, candidate in pairs)
+    estimate = float(statistic(exact_pairs))
+    if not math.isfinite(estimate):
+        raise ReplayContractError("replay analysis is invalid")
+    generator = random.Random(BOOTSTRAP_SEED)
+    size = len(exact_pairs)
+    samples: list[float] = []
+    for _ in range(BOOTSTRAP_RESAMPLES):
+        resample = tuple(exact_pairs[generator.randrange(size)] for _ in range(size))
+        value = float(statistic(resample))
+        if not math.isfinite(value):
+            raise ReplayContractError("replay analysis is invalid")
+        samples.append(value)
+    alpha = (1.0 - CONFIDENCE) / 2.0
+    return {
+        "estimate": estimate,
+        "ci95": {
+            "lower": _quantile(samples, alpha),
+            "upper": _quantile(samples, 1.0 - alpha),
+        },
+        "bootstrap": {
+            "method": "paired_percentile",
+            "resamples": BOOTSTRAP_RESAMPLES,
+            "seed": BOOTSTRAP_SEED,
+            "confidence": CONFIDENCE,
+        },
+        "unit": unit,
+    }
+
+
+def _mean_candidate_minus_control(
+    pairs: Sequence[tuple[float, float]],
+) -> float:
+    return statistics.fmean(candidate - control for control, candidate in pairs)
+
+
+def _mean_control_minus_candidate(
+    pairs: Sequence[tuple[float, float]],
+) -> float:
+    return statistics.fmean(control - candidate for control, candidate in pairs)
+
+
+def _relative_improvement(control: float, candidate: float) -> float | None:
+    if control <= 0.0:
+        return None
+    return (control - candidate) / control
+
+
+def _relative_change(control: float, candidate: float) -> float | None:
+    if control <= 0.0:
+        return None
+    return (candidate - control) / control
+
+
+def _paired_summary_change_bootstrap(
+    pairs: Sequence[tuple[float, float]], *, probability: float,
+    improvement: bool,
+) -> dict[str, object]:
+    control_values = [control for control, _ in pairs]
+    control_summary = _quantile(control_values, probability)
+    if control_summary <= 0.0:
+        return _unavailable("control summary is zero; relative change is undefined")
+
+    def statistic(sample: Sequence[tuple[float, float]]) -> float:
+        control = _quantile([item[0] for item in sample], probability)
+        candidate = _quantile([item[1] for item in sample], probability)
+        if control <= 0.0:
+            raise ReplayContractError("replay analysis is invalid")
+        return ((control - candidate) / control if improvement
+                else (candidate - control) / control)
+
+    return {
+        "available": True,
+        **_paired_bootstrap(pairs, statistic, unit="relative_change"),
+    }
+
+
+def _row_projection(record: dict[str, object]) -> dict[str, object]:
+    outcome = record["outcome_class"]
+    return {
+        "bad_response": outcome in {"parse_error", "empty_response"},
+        "parse_error": outcome == "parse_error",
+        "empty_response": outcome == "empty_response",
+        "native_python_tool_call": outcome == "success_tool_call",
+        "truncated": record["finish_reason"] == "length",
+        "completion_tokens": int(record["usage"]["completion_tokens"]),
+        "latency_seconds": float(record["latency_monotonic_seconds"]),
+    }
+
+
+def _arm_summary(rows: Sequence[dict[str, object]]) -> dict[str, object]:
+    return {
+        "response_count": len(rows),
+        "http_error": _unavailable(
+            "signed trace does not retain HTTP attempts or status codes"
+        ),
+        "parse_error": _rate([bool(row["parse_error"]) for row in rows]),
+        "empty_response": _rate([bool(row["empty_response"]) for row in rows]),
+        "http_parse_empty": _unavailable(
+            "HTTP component is unsigned; parse-or-empty remains diagnostic only"
+        ),
+        "native_python_tool_call": _rate([
+            bool(row["native_python_tool_call"]) for row in rows
+        ]),
+        "phase_appropriate_action": _unavailable(
+            "signed trace does not classify Python calls as inspect or game action"
+        ),
+        "markup_recovery": _unavailable(
+            "signed trace contains no markup-recovery outcome class"
+        ),
+        "truncation": _rate([bool(row["truncated"]) for row in rows]),
+        "completion_tokens": {
+            "available": True,
+            **_summary([float(row["completion_tokens"]) for row in rows]),
+        },
+        "latency_seconds": {
+            "available": True,
+            **_summary([float(row["latency_seconds"]) for row in rows]),
+        },
+        "reasoning_characters": _unavailable(
+            "content-minimized trace does not retain reasoning text or character count"
+        ),
+        "content_characters": _unavailable(
+            "content-minimized trace does not retain content text or character count"
+        ),
+    }
+
+
+def _stratification_counts(
+    manifest: dict[str, object],
+    pair_keys: Sequence[tuple[str, int]],
+) -> dict[str, object]:
+    strata_by_prompt = {
+        str(prompt["prompt_id"]): prompt["strata"]
+        for prompt in manifest["corpus"]["ordered_prompts"]
+    }
+    dimensions = ("game", "turn", "prompt_length_quartile", "phase")
+    counts: dict[str, dict[str, int]] = {dimension: {} for dimension in dimensions}
+    for prompt_id, _seed in pair_keys:
+        strata = strata_by_prompt.get(prompt_id)
+        if type(strata) is not dict:
+            raise ReplayContractError("replay analysis is invalid")
+        for dimension in dimensions:
+            value = str(strata[dimension])
+            counts[dimension][value] = counts[dimension].get(value, 0) + 1
+    return {
+        "unit": "prompt_seed_pair",
+        "pair_counts": {
+            dimension: dict(sorted(values.items()))
+            for dimension, values in counts.items()
+        },
+    }
+
+
+def _criterion_from_ucb(
+    result: dict[str, object], *, threshold: float,
+) -> dict[str, object]:
+    upper = float(result["ci95"]["upper"])
+    return {
+        "status": "kill" if upper > threshold else "pass",
+        "threshold": threshold,
+        "comparison": "paired_95_percent_upper_bound",
+        "observed_upper_bound": upper,
+    }
+
+
+def _compare_arm(
+    arm: str,
+    paired: dict[tuple[str, int], dict[str, dict[str, object]]],
+    summaries: dict[str, dict[str, object]],
+) -> dict[str, object]:
+    ordered = [paired[key] for key in sorted(paired)]
+    bad = _paired_bootstrap([
+        (float(row[CONTROL_ARM]["bad_response"]), float(row[arm]["bad_response"]))
+        for row in ordered
+    ], _mean_candidate_minus_control)
+    native = _paired_bootstrap([
+        (
+            float(row[CONTROL_ARM]["native_python_tool_call"]),
+            float(row[arm]["native_python_tool_call"]),
+        )
+        for row in ordered
+    ], _mean_control_minus_candidate)
+
+    control_summary = summaries[CONTROL_ARM]
+    arm_summary = summaries[arm]
+    token_improvement = _relative_improvement(
+        float(control_summary["completion_tokens"]["median"]),
+        float(arm_summary["completion_tokens"]["median"]),
+    )
+    latency_improvement = _relative_improvement(
+        float(control_summary["latency_seconds"]["median"]),
+        float(arm_summary["latency_seconds"]["median"]),
+    )
+    p95_latency_change = _relative_change(
+        float(control_summary["latency_seconds"]["p95"]),
+        float(arm_summary["latency_seconds"]["p95"]),
+    )
+    completion_pairs = [
+        (
+            float(row[CONTROL_ARM]["completion_tokens"]),
+            float(row[arm]["completion_tokens"]),
+        )
+        for row in ordered
+    ]
+    latency_pairs = [
+        (
+            float(row[CONTROL_ARM]["latency_seconds"]),
+            float(row[arm]["latency_seconds"]),
+        )
+        for row in ordered
+    ]
+    completion_improvement_ci = _paired_summary_change_bootstrap(
+        completion_pairs, probability=0.5, improvement=True,
+    )
+    latency_improvement_ci = _paired_summary_change_bootstrap(
+        latency_pairs, probability=0.5, improvement=True,
+    )
+    p95_latency_change_ci = _paired_summary_change_bootstrap(
+        latency_pairs, probability=0.95, improvement=False,
+    )
+
+    criteria: dict[str, dict[str, object]] = {
+        "http_parse_empty_regression": {
+            "status": "unavailable",
+            "threshold": 0.02,
+            "reason": "signed trace does not retain HTTP attempts or status codes",
+        },
+        "native_python_tool_call_regression": _criterion_from_ucb(
+            native, threshold=0.03
+        ),
+        "phase_appropriate_action_regression": {
+            "status": "unavailable",
+            "threshold": 0.05,
+            "reason": (
+                "signed trace does not distinguish inspect calls from game actions"
+            ),
+        },
+        "truncation": {
+            "status": (
+                "kill" if float(arm_summary["truncation"]["rate"]) > 0.02
+                else "pass"
+            ),
+            "threshold": 0.02,
+            "comparison": "candidate_absolute_rate",
+            "observed_rate": float(arm_summary["truncation"]["rate"]),
+        },
+        "median_completion_tokens_or_latency_improvement": {
+            "status": (
+                "pass"
+                if ((token_improvement is not None and token_improvement >= 0.20)
+                    or (latency_improvement is not None
+                        and latency_improvement >= 0.20))
+                else "fail"
+            ),
+            "threshold": 0.20,
+        },
+        "p95_latency_noninferiority": {
+            "status": (
+                "unavailable" if p95_latency_change is None
+                else "pass" if p95_latency_change <= 0.05
+                else "fail"
+            ),
+            "threshold": 0.05,
+            "observed_relative_change": p95_latency_change,
+        },
+    }
+    unavailable = [
+        name
+        for name, criterion in (
+            ("http_error", criteria["http_parse_empty_regression"]),
+            ("phase_appropriate_action",
+             criteria["phase_appropriate_action_regression"]),
+        )
+        if criterion["status"] == "unavailable"
+    ]
+    kill = any(item["status"] == "kill" for item in criteria.values())
+    efficiency_failed = any(
+        criteria[name]["status"] != "pass"
+        for name in (
+            "median_completion_tokens_or_latency_improvement",
+            "p95_latency_noninferiority",
+        )
+    )
+    if kill:
+        decision = "kill"
+    elif unavailable:
+        decision = "inconclusive_schema_gap"
+    elif efficiency_failed:
+        decision = "does_not_survive_efficiency_bar"
+    else:
+        decision = "eligible_for_r2"
+
+    return {
+        "candidate_arm": arm,
+        "control_arm": CONTROL_ARM,
+        "paired_units": len(ordered),
+        "parse_or_empty_regression_pp": bad,
+        "native_python_tool_call_regression_pp": native,
+        "phase_appropriate_action_regression_pp": _unavailable(
+            "signed trace does not classify Python call semantics"
+        ),
+        "completion_token_median_improvement": token_improvement,
+        "completion_token_median_improvement_ci95": completion_improvement_ci,
+        "latency_median_improvement": latency_improvement,
+        "latency_median_improvement_ci95": latency_improvement_ci,
+        "p95_latency_relative_change": p95_latency_change,
+        "p95_latency_relative_change_ci95": p95_latency_change_ci,
+        "criteria": criteria,
+        "unavailable_required_metrics": unavailable,
+        "decision": decision,
+    }
+
+
+def analyze_complete_trace(
+    *, manifest_path: Path | str, trace_dir: Path | str,
+    expected_final_commitment_sha256: object,
+) -> dict[str, object]:
+    """Validate all signatures/commitments before computing safe aggregates."""
+    manifest = load_replay_manifest(manifest_path)
+    envelopes = validate_complete_trace(
+        trace_dir,
+        manifest,
+        expected_final_commitment_sha256=expected_final_commitment_sha256,
+    )
+    if len(envelopes) != 120:
+        raise ReplayContractError("replay analysis is invalid")
+
+    paired: dict[tuple[str, int], dict[str, dict[str, object]]] = {}
+    rows_by_arm: dict[str, list[dict[str, object]]] = {arm: [] for arm in ARMS}
+    for sequence, (order, envelope) in enumerate(
+        zip(manifest["request_order"], envelopes, strict=True)
+    ):
+        if envelope["sequence"] != sequence:
+            raise ReplayContractError("replay analysis is invalid")
+        arm = order["arm_id"]
+        if arm not in ARMS:
+            raise ReplayContractError("replay analysis is invalid")
+        key = (str(order["prompt_id"]), int(order["seed"]))
+        projection = _row_projection(envelope["record"])
+        block = paired.setdefault(key, {})
+        if arm in block:
+            raise ReplayContractError("replay analysis is invalid")
+        block[arm] = projection
+        rows_by_arm[arm].append(projection)
+    if (len(paired) != 30
+            or any(tuple(sorted(block)) != ARMS for block in paired.values())
+            or any(len(rows_by_arm[arm]) != 30 for arm in ARMS)):
+        raise ReplayContractError("replay analysis is invalid")
+
+    summaries = {arm: _arm_summary(rows_by_arm[arm]) for arm in ARMS}
+    comparisons = {
+        f"{arm}_vs_A": _compare_arm(arm, paired, summaries)
+        for arm in ARMS if arm != CONTROL_ARM
+    }
+    survivors = [
+        arm for arm in ARMS if arm != CONTROL_ARM
+        and comparisons[f"{arm}_vs_A"]["decision"] == "eligible_for_r2"
+    ]
+    return {
+        "schema_version": ANALYSIS_SCHEMA_VERSION,
+        "analysis_protocol": "qwen38_r1_preregistered_v1",
+        "validation": {
+            "status": "complete_signed_trace_valid",
+            "record_count": len(envelopes),
+            "pair_count": len(paired),
+            "arms": list(ARMS),
+        },
+        "provenance": {
+            "manifest_sha256": manifest["manifest_sha256"],
+            "final_commitment_sha256": expected_final_commitment_sha256,
+            "model_id": manifest["model_identity"]["model_id"],
+        },
+        "stratification": _stratification_counts(manifest, tuple(paired)),
+        "arms": summaries,
+        "comparisons": comparisons,
+        "r2_survivors": survivors,
+        "interpretation_limit": (
+            "off-policy replay may eliminate broken arms but cannot select a "
+            "behavioral winner"
+        ),
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Analyze a complete signed Qwen3.8 R1 replay trace"
+    )
+    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--trace-dir", type=Path, required=True)
+    parser.add_argument("--expected-final-commitment-sha256", required=True)
+    args = parser.parse_args(argv)
+    try:
+        report = analyze_complete_trace(
+            manifest_path=args.manifest,
+            trace_dir=args.trace_dir,
+            expected_final_commitment_sha256=(
+                args.expected_final_commitment_sha256
+            ),
+        )
+    except ReplayContractError:
+        parser.error("complete signed replay trace is invalid")
+    print(json.dumps(
+        report, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+__all__ = ["analyze_complete_trace", "main"]
