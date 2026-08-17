@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import copy
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import importlib
 import json
 import os
@@ -711,6 +712,23 @@ def test_sandbox_seam_refreshes_readonly_agent_state_without_secret_fields(tmp_p
     assert 'runtime_globals["agent_state"]' in bootstrap
 
 
+def test_sandbox_bootstrap_exposes_distinct_evidence_query_protocol(tmp_path: Path) -> None:
+    module = _module()
+    holder = _transaction_modules()
+    module.install(
+        enabled=True,
+        tool_agent_module=holder["tool_agent"],
+        solver_module=holder["solver"],
+        sandbox_module=holder["sandbox"],
+        artifact_root=tmp_path,
+    )
+
+    bootstrap = holder["sandbox"]._SANDBOX_BOOTSTRAP
+    assert "def evidence_query(" in bootstrap
+    assert module._EVIDENCE_QUERY_SENTINEL in bootstrap
+    assert 'runtime_globals["evidence_query"]' in bootstrap
+
+
 def test_host_batch_cap_rejects_33_before_original_step_env(tmp_path: Path) -> None:
     module = _module()
     holder = _transaction_modules()
@@ -1282,6 +1300,823 @@ def test_pinned_child_sandbox_exposes_recursively_readonly_agent_state(monkeypat
     assert nested["error"]
     assert readable["error"] == ""
     assert readable["result"] == {"revision": 3, "item": "rule-1"}
+
+
+def test_pinned_child_evidence_query_roundtrips_all_seven_queries_without_engine_action(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source_root = (
+        Path(__file__).parents[2]
+        / "scratchpad"
+        / "taaf_scored_ref"
+        / "src"
+        / "ARC3-Inference"
+    )
+    monkeypatch.syspath_prepend(str(source_root))
+    sandbox = importlib.import_module("inference.agent.python_tool_sandbox")
+    tool_agent, solver, _ = _fake_modules()
+    tool_agent.run_sandboxed_python = sandbox.run_sandboxed_python
+    module = _module()
+    module.install(
+        enabled=True,
+        tool_agent_module=tool_agent,
+        solver_module=solver,
+        sandbox_module=sandbox,
+    )
+    context = module._Context(tmp_path)
+    state = context.session(tmp_path / "query-state.json")
+    state.evidence = module.EvidenceStore(tmp_path / "evidence", state.session_id)
+    assert state.evidence.record_initial_frame(
+        [[1]],
+        {
+            "level": 1,
+            "score": 0,
+            "valid_actions": ["UP", "DOWN", "RESET"],
+            "done": False,
+            "game_over": False,
+            "run_complete": False,
+        },
+    ).accepted
+    transition = {
+        "schema_version": 1,
+        "action": "UP",
+        "action_origin": "model",
+        "data": {},
+        "level": 1,
+        "score": 1,
+        "reward": 1.0,
+        "board_changed": True,
+        "valid_actions": ["UP", "DOWN", "RESET"],
+        "done": False,
+        "game_over": False,
+        "level_completed": False,
+        "run_complete": False,
+        "batch_position": {"index": 1, "size": 1},
+    }
+    assert state.evidence.append_transition(transition, [[2]]).accepted
+    state.initialized = True
+    state.transition_count = 1
+    state.current_transition = 0
+    engine_calls: list[object] = []
+    code = """
+queries = {
+    'frame': {'frame_indices': [0]},
+    'transition': {'transition_indices': [0]},
+    'repeated_states': {'frame_index': 0, 'limit': 1},
+    'prior_actions': {'before_transition': 1, 'limit': 1, 'action': None, 'before_state': None, 'role': None},
+    'changes': {'start_transition': 0, 'end_transition': 0, 'limit': 1},
+    'ineffective_loops': {'before_transition': 1, 'limit': 1, 'max_period': 1, 'min_repeats': 2, 'scan_limit': 2},
+    'contradictions': {'before_transition': 1, 'limit': 1},
+}
+result = {}
+for name, params in queries.items():
+    response = evidence_query(name, params)
+    result[name] = [response['ok'], response['request_id'], response['evidence_snapshot_revision']]
+"""
+    module._TLS.transaction = state
+    module._TLS.context = context
+    module._TLS.pending_update = None
+    module._TLS.attempt_index = 0
+    try:
+        output = sandbox.run_sandboxed_python(
+            code=code,
+            timeout_seconds=5,
+            initial_state={
+                "current_frame": {
+                    "ascii": "1",
+                    "step": 1,
+                    "level": 1,
+                    "shape": [1, 1],
+                    "grid": [[1]],
+                },
+                "history": [],
+                "valid_actions": ["UP"],
+                "last_action_result": {},
+            },
+            action_handler=lambda actions: engine_calls.append(actions),
+        )
+    finally:
+        module._TLS.transaction = None
+        module._TLS.context = None
+        module._TLS.pending_update = None
+        module._TLS.attempt_index = None
+
+    assert output["error"] == ""
+    assert set(output["result"]) == set(module._EVIDENCE_QUERY_NAMES)
+    assert all(value[0] is True for value in output["result"].values())
+    assert len({value[1] for value in output["result"].values()}) == 7
+    assert all(value[2] == state.evidence.revision for value in output["result"].values())
+    assert engine_calls == []
+
+    module._TLS.transaction = state
+    module._TLS.context = context
+    module._TLS.pending_update = None
+    module._TLS.attempt_index = 0
+    try:
+        same_attempt = sandbox.run_sandboxed_python(
+            code=(
+                "evidence_query('frame', {'frame_indices': [0]})\n"
+                "action('UP')"
+            ),
+            timeout_seconds=5,
+            initial_state={
+                "current_frame": {
+                    "ascii": "1",
+                    "step": 1,
+                    "level": 1,
+                    "shape": [1, 1],
+                    "grid": [[1]],
+                },
+                "history": [],
+                "valid_actions": ["UP"],
+                "last_action_result": {},
+            },
+            action_handler=lambda actions: engine_calls.append(actions),
+        )
+    finally:
+        module._TLS.transaction = None
+        module._TLS.context = None
+        module._TLS.pending_update = None
+        module._TLS.attempt_index = None
+
+    assert same_attempt["error"]
+    assert engine_calls == [], "query sentinels and blocked same-attempt actions must never reach the engine"
+
+    state.current_turn = module._new_turn(state)
+    module._TLS.transaction = state
+    module._TLS.context = context
+    module._TLS.pending_update = None
+    module._TLS.attempt_index = 0
+    try:
+        first_native_call = sandbox.run_sandboxed_python(
+            code="result = evidence_query('frame', {'frame_indices': [0]})['ok']",
+            timeout_seconds=5,
+            initial_state={
+                "current_frame": None,
+                "history": [],
+                "valid_actions": ["UP"],
+                "last_action_result": {},
+            },
+            action_handler=lambda actions: engine_calls.append(actions),
+        )
+        second_native_call = sandbox.run_sandboxed_python(
+            code="action('UP')",
+            timeout_seconds=5,
+            initial_state={
+                "current_frame": None,
+                "history": [],
+                "valid_actions": ["UP"],
+                "last_action_result": {},
+            },
+            action_handler=lambda actions: engine_calls.append(actions),
+        )
+    finally:
+        module._TLS.transaction = None
+        module._TLS.context = None
+        module._TLS.pending_update = None
+        module._TLS.attempt_index = None
+        state.current_turn = None
+
+    assert first_native_call["error"] == "" and first_native_call["result"] is True
+    assert second_native_call["error"]
+    assert engine_calls == [], "a second native tool call in the same response is still the same attempt"
+
+    def one_engine_action(actions):
+        engine_calls.append(actions)
+        return {
+            "action_result": {"executed": True, "action_name": "UP"},
+            "state": {
+                "current_frame": {
+                    "ascii": "1",
+                    "step": 2,
+                    "level": 1,
+                    "shape": [1, 1],
+                    "grid": [[1]],
+                },
+                "history": [],
+                "valid_actions": ["UP"],
+                "last_action_result": {"executed": True},
+            },
+        }
+
+    module._TLS.transaction = state
+    module._TLS.context = context
+    module._TLS.pending_update = None
+    module._TLS.attempt_index = 0
+    module._TLS.action_seen = False
+    try:
+        action_first = sandbox.run_sandboxed_python(
+            code=(
+                "action('UP')\n"
+                "query_result = evidence_query('frame', {'frame_indices': [0]})\n"
+                "result = [query_result['ok'], query_result['error']]"
+            ),
+            timeout_seconds=5,
+            initial_state={
+                "current_frame": {
+                    "ascii": "1",
+                    "step": 1,
+                    "level": 1,
+                    "shape": [1, 1],
+                    "grid": [[1]],
+                },
+                "history": [],
+                "valid_actions": ["UP"],
+                "last_action_result": {},
+            },
+            action_handler=one_engine_action,
+        )
+    finally:
+        module._TLS.transaction = None
+        module._TLS.context = None
+        module._TLS.pending_update = None
+        module._TLS.attempt_index = None
+        module._TLS.action_seen = False
+
+    assert action_first["error"] == ""
+    assert action_first["result"][0] is False
+    assert "before any action" in action_first["result"][1]
+    assert len(engine_calls) == 1
+
+
+def test_sandbox_payload_bounds_legacy_history_without_raw_grids() -> None:
+    module = _module()
+    giant_history = [
+        {
+            "action": "UP",
+            "frame": {
+                "ascii": "1" * 10_000,
+                "step": index,
+                "level": 1,
+                "shape": [64, 64],
+                "grid": [[1] * 64 for _ in range(64)],
+            },
+        }
+        for index in range(10_000)
+    ]
+
+    bounded = module._bounded_sandbox_state(
+        {
+            "current_frame": giant_history[-1]["frame"],
+            "history": giant_history,
+            "valid_actions": ["UP"],
+            "last_action_result": {"executed": True},
+        },
+        transaction=None,
+        nonce="n" * 32,
+    )
+
+    assert len(bounded["history"]) == module._MAX_COMPAT_HISTORY
+    assert all(entry["frame"]["grid"] == [] for entry in bounded["history"])
+    assert len(json.dumps(bounded, separators=(",", ":")).encode()) < 64 * 1024
+
+
+def test_evidence_query_validation_is_total_for_cycles_depth_replay_and_stale_snapshot(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    context = module._Context(tmp_path)
+    state = context.session(tmp_path / "state.json")
+    state.evidence = module.EvidenceStore(tmp_path / "evidence", state.session_id)
+    state.evidence.record_initial_frame(
+        [[1]],
+        {
+            "level": 1,
+            "score": 0,
+            "valid_actions": ["UP"],
+            "done": False,
+            "game_over": False,
+            "run_complete": False,
+        },
+    )
+    state.initialized = True
+    nonce = "a" * 32
+    base = {
+        "schema_version": 1,
+        "request_id": "request-1",
+        "nonce": nonce,
+        "evidence_snapshot_revision": 0,
+        "query": "frame",
+        "params": {"frame_indices": [0]},
+    }
+    seen: set[str] = set()
+    accepted = module._handle_evidence_query(
+        context, state, base, expected_nonce=nonce, seen_request_ids=seen
+    )
+    replay = module._handle_evidence_query(
+        context, state, base, expected_nonce=nonce, seen_request_ids=seen
+    )
+    cyclic = copy.deepcopy(base)
+    cyclic["request_id"] = "request-cycle"
+    cyclic["params"]["cycle"] = cyclic
+    cycle_result = module._handle_evidence_query(
+        context, state, cyclic, expected_nonce=nonce, seen_request_ids=seen
+    )
+    deep: object = []
+    for _ in range(12):
+        deep = [deep]
+    too_deep = copy.deepcopy(base)
+    too_deep["request_id"] = "request-deep"
+    too_deep["params"] = {"frame_indices": deep}
+    depth_result = module._handle_evidence_query(
+        context, state, too_deep, expected_nonce=nonce, seen_request_ids=seen
+    )
+    stale = copy.deepcopy(base)
+    stale["request_id"] = "request-stale"
+    stale["evidence_snapshot_revision"] = 999
+    stale_result = module._handle_evidence_query(
+        context, state, stale, expected_nonce=nonce, seen_request_ids=seen
+    )
+
+    assert accepted["ok"] is True
+    assert replay["ok"] is False and "already used" in replay["error"]
+    assert cycle_result["ok"] is False and "cycle" in cycle_result["error"]
+    assert depth_result["ok"] is False and "bounded tree" in depth_result["error"]
+    assert stale_result["ok"] is False and "stale" in stale_result["error"]
+    assert all(frozenset(item) == module._EVIDENCE_RESPONSE_KEYS for item in [accepted, replay, cycle_result, depth_result, stale_result])
+
+
+def test_host_grounded_precondition_query_earns_direct_and_retrospective_credit(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    context = module._Context(tmp_path)
+    state = context.session(tmp_path / "causal.json")
+    state.game_id = "game-a"
+    state.artifact_dir = tmp_path / "artifacts"
+    state.artifact_dir.mkdir()
+    state.registry_path = state.artifact_dir / "issued_receipt_registry.json"
+    state.verifier_key = hashlib.sha256(b"memory-only-test-key").digest()
+    state.evidence = module.EvidenceStore(tmp_path / "evidence", state.session_id)
+    state.evidence.record_initial_frame(
+        [[1]],
+        {
+            "level": 1,
+            "score": 0,
+            "valid_actions": ["UP"],
+            "done": False,
+            "game_over": False,
+            "run_complete": False,
+        },
+    )
+    unchanged = {
+        "schema_version": 1,
+        "action": "UP",
+        "action_origin": "model",
+        "data": {},
+        "level": 1,
+        "score": 0,
+        "reward": 0.0,
+        "board_changed": False,
+        "valid_actions": ["UP"],
+        "done": False,
+        "game_over": False,
+        "level_completed": False,
+        "run_complete": False,
+        "batch_position": {"index": 1, "size": 1},
+    }
+    assert state.evidence.append_transition(unchanged, [[1]]).accepted
+    assert state.evidence.bind_roles(
+        {
+            "schema_version": 1,
+            "snapshot_revision": 1,
+            "bindings": [
+                {"role": "avatar", "value": {"color": 1}, "evidence_indices": [0]}
+            ],
+        }
+    ).accepted
+    assert state.evidence.append_transition(unchanged, [[1]]).accepted
+    state.initialized = True
+    state.transition_count = 2
+    state.current_transition = 1
+    state.evidence_owners = {0: state.session_id, 1: state.session_id}
+    item = {
+        "item_id": "wall-up",
+        "item_kind": "confirmed_rule",
+        "scope": "level",
+        "statement": "up is blocked here",
+        "evidence_indices": [0],
+        "subject_role": "avatar",
+        "relation": "blocks",
+        "condition": "up",
+    }
+    create_update = {
+        "schema_version": 1,
+        "base_revision": 0,
+        "observed_through_transition": 0,
+        "operations": [{"operation": "add", "item": item}],
+        "used_item_ids": [],
+        "planned_action_prefix": [{"action": "UP"}],
+        "predicted_effect": "test the remembered blockage",
+    }
+    assert state.ledger.apply_update(
+        create_update,
+        current_transition=0,
+        evidence_owners=state.evidence_owners,
+    ).accepted
+    reuse_update = {
+        "schema_version": 1,
+        "base_revision": 1,
+        "observed_through_transition": 1,
+        "operations": [],
+        "used_item_ids": ["wall-up"],
+        "planned_action_prefix": [{"action": "UP"}],
+        "predicted_effect": "up remains blocked",
+    }
+    state.provisional = copy.deepcopy(state.ledger)
+    assert state.provisional.apply_update(
+        reuse_update,
+        current_transition=1,
+        evidence_owners=state.evidence_owners,
+    ).accepted
+    state.next_turn_id = 2
+    state.current_turn = module._new_turn(state)
+    context.sequence = 22
+    module._TLS.pending_update = reuse_update
+    module._TLS.attempt_index = 0
+    nonce = "b" * 32
+    seen: set[str] = set()
+    ritual = module._handle_evidence_query(
+        context,
+        state,
+        {
+            "schema_version": 1,
+            "request_id": "ritual-frame",
+            "nonce": nonce,
+            "evidence_snapshot_revision": 3,
+            "query": "frame",
+            "params": {"frame_indices": [0]},
+        },
+        expected_nonce=nonce,
+        seen_request_ids=seen,
+    )
+    wrong_condition_update = copy.deepcopy(reuse_update)
+    wrong_condition_update["planned_action_prefix"] = [{"action": "LEFT"}]
+    module._TLS.pending_update = wrong_condition_update
+    wrong_condition = module._handle_evidence_query(
+        context,
+        state,
+        {
+            "schema_version": 1,
+            "request_id": "wrong-condition",
+            "nonce": nonce,
+            "evidence_snapshot_revision": 3,
+            "query": "transition",
+            "params": {"transition_indices": [0]},
+        },
+        expected_nonce=nonce,
+        seen_request_ids=seen,
+    )
+    module._TLS.pending_update = reuse_update
+    causal = module._handle_evidence_query(
+        context,
+        state,
+        {
+            "schema_version": 1,
+            "request_id": "causal-transition",
+            "nonce": nonce,
+            "evidence_snapshot_revision": 3,
+            "query": "transition",
+            "params": {"transition_indices": [0]},
+        },
+        expected_nonce=nonce,
+        seen_request_ids=seen,
+    )
+    module._TLS.pending_update = None
+    module._TLS.attempt_index = None
+
+    assert ritual["ok"] is True and ritual["receipt_id"] is None
+    assert wrong_condition["ok"] is True and wrong_condition["receipt_id"] is None
+    assert causal["ok"] is True and causal["receipt_id"]
+    assert state.registry_path.exists(), "receipt must be durable before the action continuation"
+    receipt = state.query_receipts[0]
+    assert receipt["result_payload"]["effect"]["changed"] is False
+    assert receipt["result_payload"]["role"] == "avatar"
+    assert "verifier" not in json.dumps(causal).lower()
+    registry_bytes = state.registry_path.read_bytes()
+    assert state.verifier_key not in registry_bytes
+    assert state.verifier_key.hex().encode() not in registry_bytes
+
+    def attempt(turn_id, attempt_index, request, response):
+        return {
+            "schema_version": 1,
+            "event_type": "model_attempt",
+            "session_id": state.session_id,
+            "game_id": state.game_id,
+            "turn_id": turn_id,
+            "attempt_index": attempt_index,
+            "attempt_kind": "initial" if attempt_index == 0 else "tool_continuation",
+            "request_sequence": request,
+            "response_sequence": response,
+            "raw_response_present": True,
+            "status": "valid_tool_call",
+            "call_source": "native",
+        }
+
+    def turn(turn_id, *, update, accepted, action_attempt, actions, receipt_ids, final, first, complete):
+        return {
+            "schema_version": 1,
+            "event_type": "finalized_turn",
+            "session_id": state.session_id,
+            "game_id": state.game_id,
+            "turn_id": turn_id,
+            "terminal": False,
+            "accepted_attempt_index": accepted,
+            "action_attempt_index": action_attempt,
+            "observed_through_transition": 0,
+            "accepted_update": update,
+            "receipt_ids": receipt_ids,
+            "executed_actions": actions,
+            "finalization_sequence": final,
+            "first_action_sequence": first,
+            "completion_sequence": complete,
+            "lifecycle_events": [],
+            "action_outcome_ids": [f"outcome-{state.session_id}-{turn_id}-0"] if actions else [],
+        }
+
+    turn0 = turn(0, update=None, accepted=None, action_attempt=0, actions=[{"action": "UP"}], receipt_ids=[], final=3, first=4, complete=6)
+    turn1 = turn(1, update=create_update, accepted=0, action_attempt=0, actions=[{"action": "UP"}], receipt_ids=[], final=12, first=13, complete=15)
+    turn2 = turn(2, update=reuse_update, accepted=0, action_attempt=1, actions=[{"action": "UP"}], receipt_ids=[causal["receipt_id"]], final=26, first=27, complete=29)
+    turn2["observed_through_transition"] = 1
+
+    def outcome(bound_turn, transition_index, sequence):
+        payload = {
+            "action": {"action": "UP"},
+            "transition_index": transition_index,
+            "reset": False,
+            "level_completed": False,
+            "terminal": {"done": False, "game_over": False, "run_complete": False},
+        }
+        return {
+            "schema_version": 1,
+            "authority": "stage1_evidence_store",
+            "authority_version": 1,
+            "outcome_id": bound_turn["action_outcome_ids"][0],
+            "session_id": state.session_id,
+            "game_id": state.game_id,
+            "turn_id": bound_turn["turn_id"],
+            "attempt_index": bound_turn["action_attempt_index"],
+            "action_index": 0,
+            "issued_sequence": sequence,
+            "result_digest": module._digest(payload),
+            "result_payload": payload,
+        }
+
+    state.action_outcomes = [
+        outcome(turn0, 0, 5),
+        outcome(turn1, 1, 14),
+        outcome(turn2, 2, 28),
+    ]
+    registry = module._registry_value(state)
+    attempts = [
+        attempt(0, 0, 1, 2),
+        attempt(1, 0, 10, 11),
+        attempt(2, 0, 20, 21),
+        attempt(2, 1, 24, 25),
+    ]
+    owners = [
+        {"transition_index": 0, "session_id": state.session_id, "game_id": state.game_id},
+        {"transition_index": 1, "session_id": state.session_id, "game_id": state.game_id},
+        {"transition_index": 2, "session_id": state.session_id, "game_id": state.game_id},
+    ]
+    report = evaluate_adoption(
+        attempts,
+        [turn0, turn1, turn2],
+        registry,
+        owners,
+        attempts,
+        state.verifier_key,
+    )
+
+    assert report.valid, report.validation_errors
+    assert report.direct_useful_turn_ids == (f"{state.session_id}:2",)
+    assert report.retrospective_useful_turn_ids == (f"{state.session_id}:1",)
+
+
+def test_evidence_response_accepts_exact_256k_and_replaces_one_byte_overflow() -> None:
+    module = _module()
+    response = {
+        "schema_version": 1,
+        "request_id": "edge",
+        "nonce": "n" * 32,
+        "ok": True,
+        "evidence_snapshot_revision": 1,
+        "data": "",
+        "error": None,
+        "receipt_id": None,
+    }
+    response["data"] = "x" * (
+        module.MAX_RESPONSE_BYTES - len(module._json_bytes(response))
+    )
+    assert len(module._json_bytes(response)) == module.MAX_RESPONSE_BYTES
+    assert module._bounded_evidence_response(response) is response
+
+    oversized = copy.deepcopy(response)
+    oversized["data"] += "x"
+    rejected = module._bounded_evidence_response(oversized)
+    assert rejected["ok"] is False
+    assert rejected["data"] is None
+    assert "256 KiB" in rejected["error"]
+    assert len(module._json_bytes(rejected)) < module.MAX_RESPONSE_BYTES
+
+
+def test_evidence_bridge_allows_one_maximum_grid_below_response_ceiling(tmp_path: Path) -> None:
+    module = _module()
+    context = module._Context(tmp_path)
+    state = context.session(tmp_path / "large-frame.json")
+    state.evidence = module.EvidenceStore(tmp_path / "evidence", state.session_id)
+    grid = [[column % 16 for column in range(256)] for _ in range(256)]
+    assert state.evidence.record_initial_frame(
+        grid,
+        {
+            "level": 1,
+            "score": 0,
+            "valid_actions": ["UP"],
+            "done": False,
+            "game_over": False,
+            "run_complete": False,
+        },
+    ).accepted
+    state.initialized = True
+    nonce = "e" * 32
+    response = module._handle_evidence_query(
+        context,
+        state,
+        {
+            "schema_version": 1,
+            "request_id": "maximum-grid",
+            "nonce": nonce,
+            "evidence_snapshot_revision": 0,
+            "query": "frame",
+            "params": {"frame_indices": [0]},
+        },
+        expected_nonce=nonce,
+        seen_request_ids=set(),
+    )
+
+    assert response["ok"] is True
+    assert response["data"][0]["grid"] == grid
+    assert len(module._json_bytes(response)) <= module.MAX_RESPONSE_BYTES
+
+
+def test_concurrent_evidence_queries_remain_session_and_nonce_isolated(tmp_path: Path) -> None:
+    module = _module()
+
+    def query(spec):
+        name, cell, index = spec
+        context = module._Context(tmp_path / name)
+        state = context.session(tmp_path / f"{name}.json")
+        state.evidence = module.EvidenceStore(tmp_path / name / "evidence", state.session_id)
+        state.evidence.record_initial_frame(
+            [[cell]],
+            {
+                "level": 1,
+                "score": 0,
+                "valid_actions": ["UP"],
+                "done": False,
+                "game_over": False,
+                "run_complete": False,
+            },
+        )
+        state.initialized = True
+        nonce = str(index) * 32
+        return module._handle_evidence_query(
+            context,
+            state,
+            {
+                "schema_version": 1,
+                "request_id": "same-id",
+                "nonce": nonce,
+                "evidence_snapshot_revision": 0,
+                "query": "frame",
+                "params": {"frame_indices": [0]},
+            },
+            expected_nonce=nonce,
+            seen_request_ids=set(),
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        left, right = list(executor.map(query, [("left", 1, 0), ("right", 2, 1)]))
+
+    assert left["data"][0]["grid"] == [[1]]
+    assert right["data"][0]["grid"] == [[2]]
+    assert left["nonce"] != right["nonce"]
+
+
+def test_evidence_query_rejects_oversized_request_and_wrong_nonce_total(tmp_path: Path) -> None:
+    module = _module()
+    context = module._Context(tmp_path)
+    state = context.session(tmp_path / "oversized.json")
+    state.evidence = module.EvidenceStore(tmp_path / "evidence", state.session_id)
+    state.evidence.record_initial_frame(
+        [[1]],
+        {
+            "level": 1,
+            "score": 0,
+            "valid_actions": ["UP"],
+            "done": False,
+            "game_over": False,
+            "run_complete": False,
+        },
+    )
+    state.initialized = True
+    nonce = "c" * 32
+    request = {
+        "schema_version": 1,
+        "request_id": "oversized",
+        "nonce": nonce,
+        "evidence_snapshot_revision": 0,
+        "query": "frame",
+        "params": {"frame_indices": [0], "padding": ["x" * 8_000] * 3},
+    }
+    oversized = module._handle_evidence_query(
+        context, state, request, expected_nonce=nonce, seen_request_ids=set()
+    )
+    wrong_nonce = copy.deepcopy(request)
+    wrong_nonce["request_id"] = "wrong-nonce"
+    wrong_nonce["nonce"] = "d" * 32
+    wrong_nonce["params"] = {"frame_indices": [0]}
+    rejected_nonce = module._handle_evidence_query(
+        context, state, wrong_nonce, expected_nonce=nonce, seen_request_ids=set()
+    )
+
+    assert oversized["ok"] is False and "16 KiB" in oversized["error"]
+    assert rejected_nonce["ok"] is False and "nonce" in rejected_nonce["error"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("action_origin", "engine_auto_reset"),
+        ("after_level", 2),
+        ("after_score", 1),
+        ("reward", 1.0),
+        ("valid_actions", ["LEFT"]),
+        ("done", True),
+        ("game_over", True),
+        ("level_completed", True),
+        ("run_complete", True),
+    ],
+)
+def test_receipt_never_treats_nonvisual_or_engine_change_as_exactly_unchanged(
+    field: str, value: object
+) -> None:
+    module = _module()
+    transition = {
+        "action_origin": "model",
+        "board_changed": False,
+        "before_frame_hash": "a" * 64,
+        "after_frame_hash": "a" * 64,
+        "before_level": 1,
+        "after_level": 1,
+        "before_score": 0,
+        "after_score": 0,
+        "reward": 0.0,
+        "before_valid_actions": ["UP"],
+        "valid_actions": ["UP"],
+        "done": False,
+        "game_over": False,
+        "level_completed": False,
+        "run_complete": False,
+    }
+    assert module._is_exact_unchanged_transition(transition)
+    transition[field] = value
+    assert not module._is_exact_unchanged_transition(transition)
+
+
+def test_unexpected_host_query_failure_is_fixed_text_and_never_leaks_path(tmp_path: Path) -> None:
+    module = _module()
+
+    class FailingEvidence:
+        revision = 0
+
+        def query(self, request):
+            raise OSError("failed opening /private/host/issued_receipt_registry.json")
+
+    context = module._Context(tmp_path)
+    state = context.session(tmp_path / "failure.json")
+    state.evidence = FailingEvidence()
+    state.initialized = True
+    nonce = "f" * 32
+    response = module._handle_evidence_query(
+        context,
+        state,
+        {
+            "schema_version": 1,
+            "request_id": "host-failure",
+            "nonce": nonce,
+            "evidence_snapshot_revision": 0,
+            "query": "frame",
+            "params": {"frame_indices": [0]},
+        },
+        expected_nonce=nonce,
+        seen_request_ids=set(),
+    )
+
+    assert response["ok"] is False
+    assert response["error"] == "evidence query failed inside the host"
+    assert "/private/host" not in json.dumps(response)
+    assert state.invalid is True
 
 
 def test_real_pinned_frame_tuple_is_canonicalized_at_every_evidence_boundary(

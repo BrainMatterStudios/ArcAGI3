@@ -12,15 +12,21 @@ from dataclasses import dataclass, field
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
 import secrets
 import struct
 import threading
+import unicodedata
 from typing import Any
 
-from submission._qwen38_stage1.evidence_store import EvidenceStore
+from submission._qwen38_stage1.evidence_store import (
+    EvidenceStore,
+    MAX_INITIAL_PAYLOAD_BYTES,
+    MAX_RESPONSE_BYTES,
+)
 from submission._qwen38_stage1.typed_state import TypedStateLedger
 
 
@@ -35,6 +41,48 @@ _PARAMETER_RE = re.compile(
     flags=re.DOTALL | re.IGNORECASE,
 )
 _TLS = threading.local()
+
+_EVIDENCE_QUERY_SENTINEL = "__QWEN38_STAGE1_EVIDENCE_QUERY_V1__"
+_EVIDENCE_QUERY_NAMES = frozenset(
+    {
+        "frame",
+        "transition",
+        "repeated_states",
+        "prior_actions",
+        "changes",
+        "ineffective_loops",
+        "contradictions",
+    }
+)
+_EVIDENCE_REQUEST_KEYS = frozenset(
+    {
+        "schema_version",
+        "request_id",
+        "nonce",
+        "evidence_snapshot_revision",
+        "query",
+        "params",
+    }
+)
+_EVIDENCE_RESPONSE_KEYS = frozenset(
+    {
+        "schema_version",
+        "request_id",
+        "nonce",
+        "ok",
+        "evidence_snapshot_revision",
+        "data",
+        "error",
+        "receipt_id",
+    }
+)
+_MAX_EVIDENCE_REQUEST_BYTES = 16 * 1024
+_MAX_EVIDENCE_REQUESTS = 32
+_MAX_COMPAT_HISTORY = 8
+_MAX_COMPAT_ASCII = 4 * 1024
+_MAX_QUERY_TREE_DEPTH = 8
+_MAX_QUERY_TREE_NODES = 2_048
+_MAX_RESULT_TREE_NODES = 131_072
 
 
 _STATE_UPDATE_SCHEMA: dict[str, Any] = {
@@ -851,6 +899,8 @@ def _new_turn(state: _SessionState) -> dict[str, Any]:
         "lifecycle_events": [],
         "action_outcome_ids": [],
         "_candidate_receipts": [],
+        "_evidence_query_attempts": set(),
+        "_action_request_attempts": set(),
     }
 
 
@@ -900,6 +950,566 @@ def _public_state(ledger: TypedStateLedger) -> dict[str, Any]:
     }
 
 
+def _bounded_json_tree(
+    value: object,
+    *,
+    max_nodes: int = _MAX_QUERY_TREE_NODES,
+    max_depth: int = _MAX_QUERY_TREE_DEPTH,
+) -> None:
+    """Validate a small exact-built-in JSON tree without recursing."""
+
+    stack: list[tuple[object, int, bool]] = [(value, 0, False)]
+    active: set[int] = set()
+    nodes = 0
+    while stack:
+        node, depth, leaving = stack.pop()
+        if leaving:
+            active.remove(id(node))
+            continue
+        nodes += 1
+        if nodes > max_nodes or depth > max_depth:
+            raise ValueError("evidence request exceeds the bounded tree contract")
+        kind = type(node)
+        if kind in {type(None), bool, int, float, str}:
+            if kind is float and not math.isfinite(node):
+                raise ValueError("evidence request contains a non-finite number")
+            if kind is str and len(node) > 8_192:
+                raise ValueError("evidence request string is too long")
+            continue
+        if kind not in {list, dict}:
+            raise ValueError("evidence request contains a non-JSON built-in value")
+        marker = id(node)
+        if marker in active:
+            raise ValueError("evidence request contains a cycle")
+        active.add(marker)
+        stack.append((node, depth, True))
+        if kind is list:
+            children = list(node)
+        else:
+            children = []
+            for key, child in node.items():
+                if type(key) is not str:
+                    raise ValueError("evidence request keys must be built-in strings")
+                children.append(child)
+        stack.extend((child, depth + 1, False) for child in children)
+
+
+def _compact_frame(value: object, *, retain_grid: bool) -> dict[str, object] | None:
+    if type(value) is not dict:
+        return None
+    shape = value.get("shape")
+    if type(shape) not in {list, tuple} or len(shape) != 2:
+        shape = [0, 0]
+    else:
+        shape = [int(item) if type(item) is int and item >= 0 else 0 for item in shape]
+    grid = copy.deepcopy(value.get("grid", [])) if retain_grid else []
+    return {
+        "ascii": str(value.get("ascii", ""))[:_MAX_COMPAT_ASCII],
+        "step": int(value.get("step", 0)) if type(value.get("step", 0)) is int else 0,
+        "level": int(value.get("level", 0)) if type(value.get("level", 0)) is int else 0,
+        "shape": shape,
+        "grid": grid,
+    }
+
+
+def _bounded_sandbox_state(
+    initial_state: object,
+    *,
+    transaction: _SessionState | None,
+    nonce: str,
+) -> dict[str, object]:
+    """Build the only child-visible state and keep legacy history grid-free."""
+
+    source = initial_state if type(initial_state) is dict else {}
+    history: list[dict[str, object]] = []
+    raw_history = source.get("history")
+    if type(raw_history) is list:
+        for raw in raw_history[-_MAX_COMPAT_HISTORY:]:
+            if type(raw) is not dict:
+                continue
+            history.append(
+                {
+                    "action": str(raw.get("action", ""))[:128],
+                    "frame": _compact_frame(raw.get("frame"), retain_grid=False),
+                }
+            )
+    valid_actions = source.get("valid_actions")
+    if type(valid_actions) is not list:
+        valid_actions = []
+    state: dict[str, object] = {
+        "current_frame": _compact_frame(source.get("current_frame"), retain_grid=True),
+        "history": history,
+        "valid_actions": [str(item)[:32] for item in valid_actions[:32]],
+        "last_action_result": (
+            copy.deepcopy(source.get("last_action_result"))
+            if type(source.get("last_action_result")) is dict
+            else {}
+        ),
+        "_stage1_evidence_nonce": nonce,
+    }
+    if transaction is not None:
+        state["agent_state"] = _public_state(transaction.provisional or transaction.ledger)
+        if transaction.evidence is not None and transaction.initialized:
+            snapshot = transaction.evidence.initial_payload()
+            state["evidence_snapshot"] = {
+                key: copy.deepcopy(snapshot[key])
+                for key in (
+                    "schema_version",
+                    "snapshot_revision",
+                    "frame_count",
+                    "transition_count",
+                    "latest",
+                )
+            }
+            state["evidence_snapshot_revision"] = snapshot["snapshot_revision"]
+    elif type(source.get("agent_state")) is dict:
+        # Preserve the pinned seam's direct-call behavior used by its own
+        # validation tests; live Stage 1 transactions always replace this.
+        state["agent_state"] = copy.deepcopy(source["agent_state"])
+    encoded = _json_bytes(state)
+    if len(encoded) >= MAX_INITIAL_PAYLOAD_BYTES:
+        frame = state.get("current_frame")
+        if type(frame) is dict:
+            frame["grid"] = []
+            frame["ascii"] = ""
+        state["last_action_result"] = {}
+        encoded = _json_bytes(state)
+    if len(encoded) >= MAX_INITIAL_PAYLOAD_BYTES:
+        raise ValueError("sandbox initial payload exceeds the 64 KiB ceiling")
+    return state
+
+
+def _evidence_error_response(
+    request_id: str,
+    nonce: str,
+    revision: int,
+    message: object,
+) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "request_id": request_id[:128] or "invalid-request",
+        "nonce": nonce,
+        "ok": False,
+        "evidence_snapshot_revision": max(0, revision),
+        "data": None,
+        "error": str(message or "malformed evidence query")[:1024],
+        "receipt_id": None,
+    }
+
+
+def _bounded_evidence_response(response: dict[str, object]) -> dict[str, object]:
+    if frozenset(response) != _EVIDENCE_RESPONSE_KEYS:
+        raise ValueError("evidence response must match its exact schema")
+    if len(_json_bytes(response)) <= MAX_RESPONSE_BYTES:
+        return response
+    request_id = response.get("request_id")
+    nonce = response.get("nonce")
+    revision = response.get("evidence_snapshot_revision")
+    return _evidence_error_response(
+        request_id if type(request_id) is str else "invalid-request",
+        nonce if type(nonce) is str else "",
+        revision if type(revision) is int else 0,
+        "evidence response exceeds the 256 KiB ceiling",
+    )
+
+
+def _validate_evidence_request(request: object, expected_nonce: str) -> dict[str, object]:
+    _bounded_json_tree(request)
+    if type(request) is not dict or frozenset(request) != _EVIDENCE_REQUEST_KEYS:
+        raise ValueError("evidence query must match its exact request schema")
+    if len(_json_bytes(request)) > _MAX_EVIDENCE_REQUEST_BYTES:
+        raise ValueError("evidence query exceeds the 16 KiB request ceiling")
+    if type(request["schema_version"]) is not int or request["schema_version"] != 1:
+        raise ValueError("evidence query schema_version is unsupported")
+    request_id = request["request_id"]
+    if (
+        type(request_id) is not str
+        or not request_id
+        or len(request_id) > 128
+        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", request_id) is None
+    ):
+        raise ValueError("evidence query request_id is invalid")
+    if type(request["nonce"]) is not str or not hmac.compare_digest(request["nonce"], expected_nonce):
+        raise ValueError("evidence query nonce is invalid")
+    revision = request["evidence_snapshot_revision"]
+    if type(revision) is not int or revision < 0:
+        raise ValueError("evidence_snapshot_revision must be a nonnegative built-in integer")
+    if type(request["query"]) is not str or request["query"] not in _EVIDENCE_QUERY_NAMES:
+        raise ValueError("evidence query kind is unsupported")
+    if type(request["params"]) is not dict:
+        raise ValueError("evidence query params must be an exact object")
+    return request
+
+
+def _public_evidence_data(query: str, data: object) -> object:
+    """Copy only the fixed EvidenceStore result vocabulary to the child."""
+
+    schemas = {
+        "frame": frozenset({"frame_index", "content_hash", "rows", "columns", "cell_type", "grid"}),
+        "transition": frozenset(
+            {
+                "transition_index", "before_frame_index", "after_frame_index",
+                "before_frame_hash", "after_frame_hash", "action", "action_origin",
+                "before_level", "after_level", "before_score", "after_score", "reward",
+                "board_changed", "before_valid_actions", "valid_actions", "done",
+                "game_over", "level_completed", "run_complete", "batch_position",
+                "snapshot_revision",
+            }
+        ),
+        "changes": frozenset(
+            {"transition_index", "score_changed", "level_changed", "before_score", "after_score", "before_level", "after_level"}
+        ),
+        "ineffective_loops": frozenset({"period", "repeats", "start_transition", "end_transition"}),
+        "contradictions": frozenset({"left_transition", "right_transition"}),
+    }
+    if query == "repeated_states":
+        if type(data) is not dict or frozenset(data) != {"content_hash", "frame_indices"}:
+            raise ValueError("EvidenceStore returned a non-public repeated_states payload")
+        result = copy.deepcopy(data)
+    elif query == "prior_actions" and type(data) is dict:
+        allowed = frozenset({"status", "reason"})
+        if not frozenset(data) <= allowed or "status" not in data:
+            # Ambiguous role bindings contain caller-controlled values; expose
+            # only their status, never the underlying binding tree.
+            result = {"status": str(data.get("status", "unavailable"))}
+        else:
+            result = copy.deepcopy(data)
+    else:
+        if type(data) is not list:
+            raise ValueError("EvidenceStore returned a non-public list payload")
+        schema_name = "transition" if query == "prior_actions" else query
+        expected = schemas[schema_name]
+        if any(type(item) is not dict or frozenset(item) != expected for item in data):
+            raise ValueError("EvidenceStore returned fields outside the public query schema")
+        result = copy.deepcopy(data)
+    _bounded_json_tree(result, max_nodes=_MAX_RESULT_TREE_NODES)
+    return result
+
+
+def _canonical_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def _item_identity(item: Any) -> dict[str, object]:
+    return {
+        "item_kind": item.item_kind,
+        "scope": item.scope,
+        "statement": _canonical_text(item.statement) or "",
+        "subject_role": _canonical_text(item.subject_role),
+        "relation": _canonical_text(item.relation),
+        "condition": _canonical_text(item.condition),
+    }
+
+
+def _typed_action_from_transition(value: object) -> dict[str, object] | None:
+    if type(value) is not dict or frozenset(value) != {"action", "data"}:
+        return None
+    name = value.get("action")
+    data = value.get("data")
+    if type(name) is not str or type(data) is not dict:
+        return None
+    if name == "MOUSE":
+        if frozenset(data) != {"row", "col"}:
+            return None
+        return {"action": name, "row": data["row"], "col": data["col"]}
+    if data:
+        return None
+    return {"action": name}
+
+
+def _action_condition(action: dict[str, object]) -> str:
+    if action.get("action") == "MOUSE":
+        return f"mouse:{action.get('row')}:{action.get('col')}"
+    return str(action.get("action", "")).casefold()
+
+
+def _is_exact_unchanged_transition(transition: dict[str, object]) -> bool:
+    return bool(
+        transition.get("action_origin") == "model"
+        and transition.get("board_changed") is False
+        and transition.get("before_frame_hash") == transition.get("after_frame_hash")
+        and transition.get("before_level") == transition.get("after_level")
+        and transition.get("before_score") == transition.get("after_score")
+        and transition.get("reward") == 0.0
+        and transition.get("before_valid_actions") == transition.get("valid_actions")
+        and transition.get("done") is False
+        and transition.get("game_over") is False
+        and transition.get("level_completed") is False
+        and transition.get("run_complete") is False
+    )
+
+
+def _registry_value(state: _SessionState) -> dict[str, object]:
+    if state.verifier_key is None:
+        raise RuntimeError("Stage 1 verifier authority is unavailable")
+    body = {
+        "schema_version": 1,
+        "authority": "stage1_evidence_store",
+        "authority_version": 1,
+        "query_receipts": copy.deepcopy(state.query_receipts),
+        "action_outcomes": copy.deepcopy(state.action_outcomes),
+        "engine_events": copy.deepcopy(state.engine_events),
+    }
+    return {
+        **body,
+        "registry_mac": hmac.new(
+            state.verifier_key, _json_bytes(body), hashlib.sha256
+        ).hexdigest(),
+    }
+
+
+def _publish_registry(context: _Context | _ContextHolder, state: _SessionState) -> None:
+    if state.registry_path is None:
+        raise RuntimeError("Stage 1 registry path is unavailable")
+    with context.context.lock if isinstance(context, _ContextHolder) else context.lock:
+        _publish_json(state.registry_path, _registry_value(state))
+
+
+def _maybe_issue_causal_receipt(
+    context: _Context | _ContextHolder,
+    state: _SessionState,
+    *,
+    query: str,
+    params: dict[str, object],
+    snapshot_revision: int,
+    data: object,
+) -> str | None:
+    """Mint only a host-grounded unchanged-action precondition receipt."""
+
+    turn = state.current_turn
+    update = getattr(_TLS, "pending_update", None)
+    attempt_index = getattr(_TLS, "attempt_index", None)
+    if (
+        query != "transition"
+        or type(params.get("transition_indices")) is not list
+        or len(params["transition_indices"]) != 1
+        or type(data) is not list
+        or len(data) != 1
+        or type(turn) is not dict
+        or type(update) is not dict
+        or type(attempt_index) is not int
+        or len(turn["receipt_ids"]) >= 12
+        or update.get("base_revision") != state.ledger.revision
+    ):
+        return None
+    used = update.get("used_item_ids")
+    planned = update.get("planned_action_prefix")
+    if type(used) is not list or type(planned) is not list or not planned:
+        return None
+    first_action = planned[0]
+    if type(first_action) is not dict:
+        return None
+    transition = data[0]
+    if type(transition) is not dict:
+        return None
+    transition_index = transition.get("transition_index")
+    transition_action = _typed_action_from_transition(transition.get("action"))
+    if (
+        type(transition_index) is not int
+        or params["transition_indices"] != [transition_index]
+        or transition_action != first_action
+        or not _is_exact_unchanged_transition(transition)
+        or state.evidence is None
+    ):
+        return None
+    prior = {item.item_id: item for item in state.ledger.items}
+    active = {item.item_id: item for item in (state.provisional or state.ledger).items}
+    candidates = []
+    for item_id in used:
+        item = prior.get(item_id)
+        if (
+            item is not None
+            and active.get(item_id) == item
+            and item.item_kind in {"confirmed_rule", "recent_effect", "contradiction", "failed_plan", "level_geometry"}
+            and _canonical_text(item.relation) == "blocks"
+            and _canonical_text(item.condition) == _action_condition(first_action)
+            and _canonical_text(item.subject_role) is not None
+            and transition_index in item.evidence_indices
+            and tuple(sorted(item.evidence_indices)) == item.evidence_indices
+        ):
+            candidates.append(item)
+    if len(candidates) != 1:
+        return None
+    item = candidates[0]
+    role = _canonical_text(item.subject_role)
+    role_result = state.evidence.query(
+        {
+            "schema_version": 1,
+            "snapshot_revision": snapshot_revision,
+            "query": "same_role",
+            "params": {"role": role},
+        }
+    )
+    if not role_result.get("ok") or type(role_result.get("data")) is not dict:
+        return None
+    role_data = role_result["data"]
+    if role_data.get("status") != "available" or type(role_data.get("bindings")) is not list:
+        return None
+    bound_evidence = {
+        index
+        for binding in role_data["bindings"]
+        if type(binding) is dict and type(binding.get("evidence_indices")) is list
+        for index in binding["evidence_indices"]
+        if type(index) is int
+    }
+    if not set(item.evidence_indices) <= bound_evidence:
+        return None
+    receipt_key = (attempt_index, item.item_id, transition_index)
+    if receipt_key in turn["_candidate_receipts"]:
+        return None
+    identity = _item_identity(item)
+    predicted_signature = _digest(update.get("predicted_effect"))
+    effect = {
+        "transition_index": transition_index,
+        "action": copy.deepcopy(first_action),
+        "before_frame_digest": transition["before_frame_hash"],
+        "after_frame_digest": transition["after_frame_hash"],
+        "changed": False,
+    }
+    result_payload = {
+        "derivation": "host_typed_query_v1",
+        "item_id": item.item_id,
+        "item_identity": identity,
+        "evidence_indices": list(item.evidence_indices),
+        "action": copy.deepcopy(first_action),
+        "applicable_condition_action": copy.deepcopy(first_action),
+        "role": role,
+        "relation": "blocks",
+        "predicted_effect_signature": predicted_signature,
+        "effect": effect,
+        "effect_signature": _digest(effect),
+    }
+    canonical_args = {
+        "query_kind": "action_precondition",
+        "item_id": item.item_id,
+        "typed_state_revision": state.ledger.revision,
+        "evidence_snapshot_revision": snapshot_revision,
+        "evidence_indices": list(item.evidence_indices),
+        "action": copy.deepcopy(first_action),
+        "role": role,
+        "relation": "blocks",
+        "predicted_effect_signature": predicted_signature,
+    }
+    binding = {
+        "item_identity": identity,
+        "planned_action_prefix": copy.deepcopy(planned),
+        "predicted_effect": update.get("predicted_effect"),
+    }
+    sequence = context.reserve_sequence()
+    receipt_id = f"receipt-{state.session_id}-{turn['turn_id']}-{len(state.query_receipts)}"
+    receipt = {
+        "schema_version": 1,
+        "authority": "stage1_evidence_store",
+        "authority_version": 1,
+        "receipt_id": receipt_id,
+        "session_id": state.session_id,
+        "game_id": state.game_id,
+        "turn_id": turn["turn_id"],
+        "attempt_index": attempt_index,
+        "typed_state_revision": state.ledger.revision,
+        "evidence_snapshot_revision": snapshot_revision,
+        "query_kind": "action_precondition",
+        "canonical_args_digest": _digest(canonical_args),
+        "result_digest": _digest(result_payload),
+        "result_payload": result_payload,
+        "decision_binding_digest": _digest(binding),
+        "issued_sequence": sequence,
+        "item_id": item.item_id,
+        "item_identity": identity,
+        "evidence_indices": list(item.evidence_indices),
+    }
+    state.query_receipts.append(receipt)
+    turn["receipt_ids"].append(receipt_id)
+    turn["_candidate_receipts"].append(receipt_key)
+    try:
+        _publish_registry(context, state)
+    except Exception:
+        state.query_receipts.pop()
+        turn["receipt_ids"].pop()
+        turn["_candidate_receipts"].pop()
+        state.invalid = True
+        raise
+    return receipt_id
+
+
+def _handle_evidence_query(
+    context: _Context | _ContextHolder,
+    state: _SessionState,
+    request: object,
+    *,
+    expected_nonce: str,
+    seen_request_ids: set[str],
+) -> dict[str, object]:
+    request_id = request.get("request_id", "invalid-request") if type(request) is dict else "invalid-request"
+    safe_id = request_id if type(request_id) is str else "invalid-request"
+    revision = state.evidence.revision if state.evidence is not None else 0
+    try:
+        parsed = _validate_evidence_request(request, expected_nonce)
+        if parsed["request_id"] in seen_request_ids:
+            raise ValueError("evidence query request_id was already used")
+        if len(seen_request_ids) >= _MAX_EVIDENCE_REQUESTS:
+            raise ValueError("evidence query count exceeds the per-sandbox limit")
+        seen_request_ids.add(parsed["request_id"])
+        if state.evidence is None or not state.initialized or state.sealed:
+            raise ValueError("evidence store is unavailable")
+        store_response = state.evidence.query(
+            {
+                "schema_version": 1,
+                "snapshot_revision": parsed["evidence_snapshot_revision"],
+                "query": parsed["query"],
+                "params": copy.deepcopy(parsed["params"]),
+            }
+        )
+        revision = int(store_response.get("snapshot_revision", state.evidence.revision))
+        if store_response.get("ok") is not True:
+            raw_error = str(store_response.get("error") or "").casefold()
+            public_error = (
+                "evidence snapshot revision is stale"
+                if "stale" in raw_error
+                else "evidence store is sealed"
+                if "sealed" in raw_error
+                else "evidence response exceeds the 256 KiB ceiling"
+                if "response" in raw_error and "256" in raw_error
+                else "evidence query is malformed or out of range"
+            )
+            response = _evidence_error_response(
+                parsed["request_id"], expected_nonce, revision, public_error
+            )
+        else:
+            public_data = _public_evidence_data(parsed["query"], store_response.get("data"))
+            receipt_id = _maybe_issue_causal_receipt(
+                context,
+                state,
+                query=parsed["query"],
+                params=parsed["params"],
+                snapshot_revision=revision,
+                data=public_data,
+            )
+            response = {
+                "schema_version": 1,
+                "request_id": parsed["request_id"],
+                "nonce": expected_nonce,
+                "ok": True,
+                "evidence_snapshot_revision": revision,
+                "data": public_data,
+                "error": None,
+                "receipt_id": receipt_id,
+            }
+        return _bounded_evidence_response(response)
+    except ValueError as error:
+        return _evidence_error_response(safe_id, expected_nonce, revision, error)
+    except Exception:
+        state.invalid = True
+        return _evidence_error_response(
+            safe_id,
+            expected_nonce,
+            revision,
+            "evidence query failed inside the host",
+        )
+
+
 def _forward_markers(wrapper: Any, original: Any) -> None:
     for name, value in getattr(original, "__dict__", {}).items():
         if name not in {"__wrapped__"}:
@@ -908,34 +1518,88 @@ def _forward_markers(wrapper: Any, original: Any) -> None:
 
 def _patch_bootstrap(sandbox_module: Any) -> None:
     bootstrap = getattr(sandbox_module, "_SANDBOX_BOOTSTRAP", None)
-    if type(bootstrap) is not str or "qwen38_stage1_freeze_v1" in bootstrap:
+    if type(bootstrap) is not str or "qwen38_stage1_evidence_query_v1" in bootstrap:
         return
-    bootstrap = "from types import MappingProxyType\n" + bootstrap
+    if "qwen38_stage1_freeze_v1" not in bootstrap:
+        bootstrap = "from types import MappingProxyType\n" + bootstrap
     match = re.search(r'(?m)^(\s*)def _refresh_state\(state_payload\):', bootstrap)
     if match is None:
         raise RuntimeError("Stage 1 sandbox refresh anchor is unavailable")
     indent = match.group(1)
     body = indent + "    "
-    helper = (
-        f"{indent}# qwen38_stage1_freeze_v1\n"
-        f"{indent}def _stage1_freeze(value):\n"
-        f"{body}if type(value) is dict:\n"
-        f"{body}    return MappingProxyType({{str(k): _stage1_freeze(v) for k, v in value.items()}})\n"
-        f"{body}if type(value) is list:\n"
-        f"{body}    return tuple(_stage1_freeze(v) for v in value)\n"
-        f"{body}return value\n\n"
-    )
-    anchor = match.group(0)
-    bootstrap = bootstrap.replace(anchor, helper + anchor, 1)
+    if "qwen38_stage1_freeze_v1" not in bootstrap:
+        helper = (
+            f"{indent}# qwen38_stage1_freeze_v1\n"
+            f"{indent}def _stage1_freeze(value):\n"
+            f"{body}if type(value) is dict:\n"
+            f"{body}    return MappingProxyType({{str(k): _stage1_freeze(v) for k, v in value.items()}})\n"
+            f"{body}if type(value) is list:\n"
+            f"{body}    return tuple(_stage1_freeze(v) for v in value)\n"
+            f"{body}return value\n\n"
+        )
+        anchor = match.group(0)
+        bootstrap = bootstrap.replace(anchor, helper + anchor, 1)
     refresh = f'{body}runtime_globals["last_action_result"] = action_result'
     if refresh not in bootstrap:
         raise RuntimeError("Stage 1 sandbox result anchor is unavailable")
-    bootstrap = bootstrap.replace(
-        refresh,
-        refresh
-        + f'\n{body}runtime_globals["agent_state"] = _stage1_freeze(state_payload.get("agent_state") or {{}})',
-        1,
+    if 'runtime_globals["agent_state"] = _stage1_freeze' not in bootstrap:
+        bootstrap = bootstrap.replace(
+            refresh,
+            refresh
+            + f'\n{body}runtime_globals["agent_state"] = _stage1_freeze(state_payload.get("agent_state") or {{}})',
+            1,
+        )
+    snapshot_refresh = (
+        f'{body}runtime_globals["evidence_snapshot"] = _stage1_freeze(state_payload.get("evidence_snapshot") or {{}})\n'
+        f'{body}runtime_globals["evidence_snapshot_revision"] = int(state_payload.get("evidence_snapshot_revision", 0))'
     )
+    bootstrap = bootstrap.replace(refresh, refresh + "\n" + snapshot_refresh, 1)
+    action_anchor = f'{indent}runtime_globals["action"] = action'
+    if action_anchor in bootstrap:
+        evidence_helper = (
+            f"{indent}# qwen38_stage1_evidence_query_v1\n"
+            f"{indent}_stage1_evidence_request_count = 0\n"
+            f"{indent}def evidence_query(query, params):\n"
+            f"{body}nonlocal _stage1_evidence_request_count\n"
+            f"{body}if type(query) is not str or type(params) is not dict:\n"
+            f"{body}    raise TypeError('evidence_query expects a query string and params dictionary.')\n"
+            f"{body}_stage1_evidence_request_count += 1\n"
+            f"{body}request_id = 'evidence-' + str(_stage1_evidence_request_count)\n"
+            f"{body}nonce = str(initial.get('state', {{}}).get('_stage1_evidence_nonce', ''))\n"
+            f"{body}request = {{\n"
+            f"{body}    'schema_version': 1,\n"
+            f"{body}    'request_id': request_id,\n"
+            f"{body}    'nonce': nonce,\n"
+            f"{body}    'evidence_snapshot_revision': int(runtime_globals.get('evidence_snapshot_revision', 0)),\n"
+            f"{body}    'query': query,\n"
+            f"{body}    'params': params,\n"
+            f"{body}}}\n"
+            f"{body}_send({{'type': 'action', 'actions': [{{'action': '{_EVIDENCE_QUERY_SENTINEL}', 'request': request}}]}})\n"
+            f"{body}reply = _recv()\n"
+            f"{body}if reply.get('type') == 'action_error':\n"
+            f"{body}    raise RuntimeError('Evidence query failed in sandbox host.')\n"
+            f"{body}if reply.get('type') != 'action_result':\n"
+            f"{body}    raise RuntimeError('Invalid evidence response from sandbox host.')\n"
+            f"{body}response = (reply.get('state') or {{}}).get('_stage1_evidence_response')\n"
+            f"{body}expected = {{'schema_version','request_id','nonce','ok','evidence_snapshot_revision','data','error','receipt_id'}}\n"
+            f"{body}if type(response) is not dict or set(response) != expected:\n"
+            f"{body}    raise RuntimeError('Malformed evidence response from sandbox host.')\n"
+            f"{body}if response.get('request_id') != request_id or response.get('nonce') != nonce:\n"
+            f"{body}    raise RuntimeError('Mismatched evidence response from sandbox host.')\n"
+            f"{body}runtime_globals['evidence_snapshot_revision'] = int(response.get('evidence_snapshot_revision', 0))\n"
+            f"{body}return _stage1_freeze(response)\n\n"
+            f"{indent}runtime_globals[\"evidence_query\"] = evidence_query\n"
+        )
+        bootstrap = bootstrap.replace(action_anchor, evidence_helper + action_anchor, 1)
+    else:
+        # Minimal fake harnesses used by validation tests do not carry the
+        # action helper. Keep the patch observable without claiming execution.
+        bootstrap += (
+            f"\n# qwen38_stage1_evidence_query_v1 {_EVIDENCE_QUERY_SENTINEL}\n"
+            "def evidence_query(query, params):\n"
+            "    raise RuntimeError('evidence_query requires the pinned sandbox action channel')\n"
+            "runtime_globals[\"evidence_query\"] = evidence_query\n"
+        )
     sandbox_module._SANDBOX_BOOTSTRAP = bootstrap
 
 
@@ -946,21 +1610,93 @@ def _wrap_sandbox(tool_agent_module: Any, sandbox_module: Any) -> None:
         return
 
     def run_sandboxed_python(*, code: str, timeout_seconds: int, initial_state: dict[str, Any], action_handler: Any):
-        state = dict(initial_state or {})
         transaction = getattr(_TLS, "transaction", None)
-        if transaction is not None:
-            state["agent_state"] = _public_state(transaction.provisional or transaction.ledger)
+        context = getattr(_TLS, "context", None)
+        nonce = secrets.token_hex(16)
+        state = _bounded_sandbox_state(
+            initial_state,
+            transaction=transaction,
+            nonce=nonce,
+        )
+        seen_request_ids: set[str] = set()
+        evidence_query_seen = False
+        ordinary_action_seen = False
 
         def handler(actions: Any) -> Any:
+            nonlocal evidence_query_seen, ordinary_action_seen
+            turn = transaction.current_turn if transaction is not None else None
+            attempt_index = getattr(_TLS, "attempt_index", None)
+            if (
+                transaction is not None
+                and context is not None
+                and type(actions) is list
+                and len(actions) == 1
+                and type(actions[0]) is dict
+                and frozenset(actions[0]) == {"action", "request"}
+                and actions[0].get("action") == _EVIDENCE_QUERY_SENTINEL
+            ):
+                evidence_query_seen = True
+                action_already_requested = bool(
+                    type(turn) is dict
+                    and type(attempt_index) is int
+                    and attempt_index in turn["_action_request_attempts"]
+                )
+                if type(turn) is dict and type(attempt_index) is int:
+                    turn["_evidence_query_attempts"].add(attempt_index)
+                if ordinary_action_seen or action_already_requested or bool(getattr(_TLS, "action_seen", False)):
+                    request = actions[0].get("request")
+                    request_id = (
+                        request.get("request_id", "invalid-request")
+                        if type(request) is dict
+                        else "invalid-request"
+                    )
+                    revision = (
+                        transaction.evidence.revision
+                        if transaction.evidence is not None
+                        else 0
+                    )
+                    response = _evidence_error_response(
+                        request_id if type(request_id) is str else "invalid-request",
+                        nonce,
+                        revision,
+                        "evidence_query must run before any action and in an inspection-only tool call",
+                    )
+                else:
+                    response = _handle_evidence_query(
+                        context,
+                        transaction,
+                        actions[0].get("request"),
+                        expected_nonce=nonce,
+                        seen_request_ids=seen_request_ids,
+                    )
+                return {
+                    "action_result": {},
+                    "state": {"_stage1_evidence_response": response},
+                }
+            query_seen_this_attempt = bool(
+                type(turn) is dict
+                and type(attempt_index) is int
+                and attempt_index in turn["_evidence_query_attempts"]
+            )
+            if evidence_query_seen or query_seen_this_attempt:
+                raise RuntimeError(
+                    "action must be issued by a later tool-continuation attempt after evidence_query"
+                )
+            if type(turn) is dict and type(attempt_index) is int:
+                turn["_action_request_attempts"].add(attempt_index)
             output = action_handler(actions)
+            ordinary_action_seen = True
             if transaction is not None and type(output) is dict:
                 action_result = output.get("action_result")
                 if type(action_result) is dict and action_result.get("executed") is True:
                     _TLS.action_seen = True
                 refreshed = output.get("state")
                 if type(refreshed) is dict:
-                    refreshed["agent_state"] = _public_state(
-                        transaction.provisional or transaction.ledger
+                    output = dict(output)
+                    output["state"] = _bounded_sandbox_state(
+                        refreshed,
+                        transaction=transaction,
+                        nonce=nonce,
                     )
             return output
 
@@ -1131,21 +1867,7 @@ def _write_manifest(context: _Context, state: _SessionState) -> None:
             for transition in sorted(state.evidence_owners)
         ]
         _publish_json(state.owners_path, owners)
-        registry_body = {
-            "schema_version": 1,
-            "authority": "stage1_evidence_store",
-            "authority_version": 1,
-            "query_receipts": copy.deepcopy(state.query_receipts),
-            "action_outcomes": copy.deepcopy(state.action_outcomes),
-            "engine_events": copy.deepcopy(state.engine_events),
-        }
-        registry = {
-            **registry_body,
-            "registry_mac": hmac.new(
-                state.verifier_key, _json_bytes(registry_body), hashlib.sha256
-            ).hexdigest(),
-        }
-        _publish_json(state.registry_path, registry)
+        _publish_registry(context, state)
     except Exception:
         state.invalid = True
     if state.evidence is not None:
@@ -1917,7 +2639,7 @@ def install(
             lines = [
                 line.replace(
                     "`current_frame` and `action(actions)`",
-                    "`current_frame`, read-only `agent_state`, and `action(actions)`",
+                    "`current_frame`, read-only `agent_state`, `evidence_query(query, params)`, and `action(actions)`",
                 )
                 for line in lines
             ]
@@ -1932,6 +2654,15 @@ def install(
             lines.extend(
                 [
                     "Read-only `agent_state` is the authoritative compact memory available inside Python.",
+                    (
+                        "Use `evidence_query(query, params)` for bounded host evidence. Query/params: "
+                        "frame={frame_indices}; transition={transition_indices}; "
+                        "repeated_states={frame_index,limit}; "
+                        "prior_actions={before_transition,limit,action,before_state,role}; "
+                        "changes={start_transition,end_transition,limit}; "
+                        "ineffective_loops={before_transition,limit,max_period,min_repeats,scan_limit}; "
+                        "contradictions={before_transition,limit}. Read `evidence_snapshot_revision` in Python."
+                    ),
                     f"STAGE1_AGENT_STATE {block}",
                 ]
             )
@@ -1968,6 +2699,8 @@ def install(
                 state.provisional = shadow
 
             _TLS.transaction = state
+            _TLS.context = context
+            _TLS.pending_update = copy.deepcopy(update) if type(update) is dict else None
             _TLS.action_seen = False
             try:
                 try:
@@ -2027,6 +2760,8 @@ def install(
             finally:
                 state.provisional = None
                 _TLS.transaction = None
+                _TLS.context = None
+                _TLS.pending_update = None
                 _TLS.action_seen = False
 
     for method_name in (
