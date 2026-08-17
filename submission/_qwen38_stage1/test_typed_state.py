@@ -45,8 +45,8 @@ def _update(
         else operations,
         "used_item_ids": [] if used is None else used,
         "planned_action_prefix": [
-            {"action_id": "ACTION1", "data": {}},
-            {"action_id": "ACTION6", "data": {"x": 2, "y": 3}},
+            {"action": "UP"},
+            {"action": "MOUSE", "row": 2, "col": 3},
         ],
         "predicted_effect": "avatar shifts one cell left",
     }
@@ -94,17 +94,17 @@ def test_valid_add_produces_immutable_record_and_advances_revision() -> None:
         lambda u: u.update(observed_through_transition=True),
         lambda u: u.update(predicted_effect=math.nan),
         lambda u: u.update(predicted_effect=math.inf),
-        lambda u: u.update(predicted_effect="x" * 513),
+        lambda u: u.update(predicted_effect="x" * 241),
         lambda u: u.update(
             operations=[
                 {"operation": "add", "item": _item(f"item-{n}", statement=f"fact {n}")}
-                for n in range(17)
+                for n in range(7)
             ]
         ),
-        lambda u: u.update(used_item_ids=["x"] * 17),
-        lambda u: u.update(planned_action_prefix=[1] * 17),
-        lambda u: u["operations"][0]["item"].update(statement="x" * 513),
-        lambda u: u["operations"][0]["item"].update(evidence_indices=list(range(33))),
+        lambda u: u.update(used_item_ids=[f"x{n}" for n in range(7)]),
+        lambda u: u.update(planned_action_prefix=[{"action": "UP"}] * 9),
+        lambda u: u["operations"][0]["item"].update(statement="x" * 241),
+        lambda u: u["operations"][0]["item"].update(evidence_indices=list(range(9))),
         lambda u: u["operations"][0]["item"].update(item_id="x" * 65),
         lambda u: u.update(planned_action_prefix=[[[[[[[[["deep"]]]]]]]]]),
     ],
@@ -193,10 +193,12 @@ def test_total_active_item_bound_applies_across_revisions() -> None:
     ledger = TypedStateLedger("session-a")
     kinds = ["confirmed_rule", "recent_effect", "contradiction", "failed_plan"]
     owners: dict[int, str] = {}
-    for batch in range(2):
+    revision = 0
+    number = 0
+    while number < 32:
         operations = []
-        for offset in range(16):
-            number = batch * 16 + offset + 1
+        for _ in range(min(6, 32 - number)):
+            number += 1
             owners[number] = "session-a"
             operations.append(
                 {
@@ -211,16 +213,17 @@ def test_total_active_item_bound_applies_across_revisions() -> None:
             )
         assert _apply(
             ledger,
-            _update(batch, observed=(batch + 1) * 16, operations=operations),
-            current=(batch + 1) * 16,
+            _update(revision, observed=number, operations=operations),
+            current=number,
             owners=owners,
         ).accepted
+        revision += 1
     owners[33] = "session-a"
 
     result = _apply(
         ledger,
         _update(
-            2,
+            revision,
             observed=33,
             operations=[
                 {
@@ -245,7 +248,18 @@ def test_add_amend_and_retract_are_revisioned() -> None:
     amended = _item("rule-1", statement="ACTION1 moves the avatar one cell left", evidence=[1, 2])
     assert _apply(
         ledger,
-        _update(1, observed=2, operations=[{"operation": "amend", "item_id": "rule-1", "item": amended}]),
+        _update(
+            1,
+            observed=2,
+            operations=[
+                {
+                    "operation": "amend",
+                    "item_id": "rule-1",
+                    "item": amended,
+                    "supersedes_current": True,
+                }
+            ],
+        ),
         current=2,
         owners={1: "session-a", 2: "session-a"},
     ).accepted
@@ -524,7 +538,7 @@ def test_level_event_advances_revision_even_when_no_local_item_exists() -> None:
 def test_hidden_oversized_strings_in_action_prefix_are_rejected() -> None:
     ledger = TypedStateLedger("session-a")
     update = _update()
-    update["planned_action_prefix"] = [{"action": "x" * 513}]
+    update["planned_action_prefix"] = [{"action": "x" * 241}]
 
     result = _apply(ledger, update)
 
@@ -536,12 +550,13 @@ def test_hidden_oversized_strings_in_action_prefix_are_rejected() -> None:
     "prefix",
     [
         [1],
-        [{"action_id": "ACTION8", "data": {}}],
-        [{"action_id": "ACTION1", "data": {"x": 1}}],
-        [{"action_id": "ACTION6", "data": {"x": True, "y": 2}}],
-        [{"action_id": "ACTION6", "data": {"x": 64, "y": 2}}],
-        [{"action_id": "ACTION6", "data": {"x": 1}}],
-        [{"action_id": "RESET", "data": {}, "extra": 1}],
+        [{"action": "ACTION1"}],
+        [{"action": "UP", "row": 1}],
+        [{"action": "MOUSE", "row": True, "col": 2}],
+        [{"action": "MOUSE", "row": 64, "col": 2}],
+        [{"action": "MOUSE", "row": 1}],
+        [{"action": "MOUSE", "x": 1, "y": 2}],
+        [{"action": "RESET", "extra": 1}],
     ],
 )
 def test_action_prefix_requires_exact_normalized_actions(prefix: object) -> None:
@@ -553,6 +568,156 @@ def test_action_prefix_requires_exact_normalized_actions(prefix: object) -> None
 
     assert result.accepted is False
     assert ledger.revision == 0
+
+
+def test_retracted_item_id_is_permanently_tombstoned() -> None:
+    ledger = TypedStateLedger("session-a")
+    assert _apply(ledger, _update()).accepted
+    assert _apply(
+        ledger, _update(1, operations=[{"operation": "retract", "item_id": "rule-1"}])
+    ).accepted
+
+    resurrected = _apply(
+        ledger,
+        _update(
+            2,
+            operations=[
+                {"operation": "add", "item": _item("rule-1", statement="different fact")}
+            ],
+        ),
+    )
+
+    assert resurrected.accepted is False
+    assert ledger.items == ()
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["confirmed_rule", "recent_effect", "contradiction", "failed_plan", "level_geometry"],
+)
+def test_grounded_item_kinds_require_nonempty_evidence(kind: str) -> None:
+    ledger = TypedStateLedger("session-a")
+
+    result = _apply(
+        ledger,
+        _update(operations=[{"operation": "add", "item": _item(kind=kind, evidence=[])}]),
+    )
+
+    assert result.accepted is False
+    assert ledger.items == ()
+
+
+@pytest.mark.parametrize("kind", ["hypothesis", "goal", "subgoal"])
+def test_inferential_item_kinds_may_begin_without_evidence(kind: str) -> None:
+    ledger = TypedStateLedger("session-a")
+
+    result = _apply(
+        ledger,
+        _update(operations=[{"operation": "add", "item": _item(kind=kind, evidence=[])}]),
+    )
+
+    assert result.accepted is True
+
+
+def test_observed_transition_must_not_regress_after_an_accepted_update() -> None:
+    ledger = TypedStateLedger("session-a")
+    assert _apply(ledger, _update(observed=2), current=2, owners={1: "session-a"}).accepted
+
+    result = _apply(
+        ledger,
+        _update(1, observed=1, operations=[]),
+        current=2,
+        owners={1: "session-a", 2: "session-a"},
+    )
+
+    assert result.accepted is False
+    assert ledger.last_observed_transition == 2
+    assert ledger.revision == 1
+
+
+def test_identity_changing_amend_requires_explicit_current_supersession() -> None:
+    ledger = TypedStateLedger("session-a")
+    original = _item(subject_role="avatar", relation="moves", condition="floor")
+    assert _apply(ledger, _update(operations=[{"operation": "add", "item": original}])).accepted
+    amended = _item(
+        statement="ACTION1 moves right",
+        subject_role="avatar",
+        relation="moves",
+        condition="floor",
+    )
+
+    rejected = _apply(
+        ledger,
+        _update(1, operations=[{"operation": "amend", "item_id": "rule-1", "item": amended}]),
+    )
+    accepted = _apply(
+        ledger,
+        _update(
+            1,
+            operations=[
+                {
+                    "operation": "amend",
+                    "item_id": "rule-1",
+                    "item": amended,
+                    "supersedes_current": True,
+                }
+            ],
+        ),
+    )
+
+    assert rejected.accepted is False
+    assert accepted.accepted is True
+    assert ledger.items[0].statement == "ACTION1 moves right"
+
+
+def test_supersedes_current_is_not_an_ambiguous_bypass() -> None:
+    ledger = TypedStateLedger("session-a")
+    assert _apply(ledger, _update()).accepted
+    same_identity = _item(evidence=[1])
+
+    false_marker = _apply(
+        ledger,
+        _update(
+            1,
+            operations=[
+                {
+                    "operation": "amend",
+                    "item_id": "rule-1",
+                    "item": same_identity,
+                    "supersedes_current": False,
+                }
+            ],
+        ),
+    )
+    needless_marker = _apply(
+        ledger,
+        _update(
+            1,
+            operations=[
+                {
+                    "operation": "amend",
+                    "item_id": "rule-1",
+                    "item": same_identity,
+                    "supersedes_current": True,
+                }
+            ],
+        ),
+    )
+
+    assert false_marker.accepted is False
+    assert needless_marker.accepted is False
+    assert ledger.revision == 1
+
+
+def test_session_identity_is_private_read_only() -> None:
+    ledger = TypedStateLedger("session-a")
+
+    with pytest.raises(AttributeError):
+        ledger.session_id = "session-b"  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        ledger._session_id = "session-b"  # type: ignore[misc]
+
+    assert ledger.session_id == "session-a"
 
 
 @pytest.mark.parametrize(

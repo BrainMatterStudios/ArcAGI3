@@ -15,14 +15,14 @@ from typing import Final
 
 
 SCHEMA_VERSION: Final = 1
-MAX_OPERATIONS: Final = 16
+MAX_OPERATIONS: Final = 6
 MAX_ITEMS: Final = 32
-MAX_USED_ITEMS: Final = 16
-MAX_ACTION_PREFIX: Final = 16
-MAX_EVIDENCE_INDICES: Final = 32
+MAX_USED_ITEMS: Final = 6
+MAX_ACTION_PREFIX: Final = 8
+MAX_EVIDENCE_INDICES: Final = 8
 MAX_ITEM_ID_LENGTH: Final = 64
-MAX_STATEMENT_LENGTH: Final = 512
-MAX_PREDICTED_EFFECT_LENGTH: Final = 512
+MAX_STATEMENT_LENGTH: Final = 240
+MAX_PREDICTED_EFFECT_LENGTH: Final = 240
 MAX_CONTROLLED_FIELD_LENGTH: Final = 128
 MAX_TREE_DEPTH: Final = 6
 MAX_TREE_NODES: Final = 1_024
@@ -41,7 +41,10 @@ ITEM_KINDS: Final = frozenset(
 )
 SCOPES: Final = frozenset({"game", "level"})
 ACTION_IDS: Final = frozenset(
-    {"RESET", "ACTION1", "ACTION2", "ACTION3", "ACTION4", "ACTION5", "ACTION6", "ACTION7"}
+    {"UP", "DOWN", "LEFT", "RIGHT", "SPACE", "MOUSE", "RESET"}
+)
+GROUNDED_ITEM_KINDS: Final = frozenset(
+    {"confirmed_rule", "recent_effect", "contradiction", "failed_plan", "level_geometry"}
 )
 KIND_LIMITS: Final = {
     "confirmed_rule": 16,
@@ -143,7 +146,7 @@ def _check_bounded_tree(value: object) -> None:
         if node_type in (int, type(None)):
             continue
         if node_type is bool:
-            raise _InvalidUpdate("booleans are not integers in this schema")
+            continue
         if node_type is float:
             if not math.isfinite(node):
                 raise _InvalidUpdate("non-finite numbers are forbidden")
@@ -209,20 +212,19 @@ def _validate_action_prefix(value: object) -> None:
         raise _InvalidUpdate("planned_action_prefix must be a bounded list")
     for position, action in enumerate(value):
         path = f"planned_action_prefix[{position}]"
-        if type(action) is not dict or frozenset(action) != {"action_id", "data"}:
-            raise _InvalidUpdate(f"{path} must have the exact normalized action schema")
-        action_id = action["action_id"]
-        data = action["data"]
-        if type(action_id) is not str or action_id not in ACTION_IDS or type(data) is not dict:
+        if type(action) is not dict or "action" not in action:
+            raise _InvalidUpdate(f"{path} must have the exact model action schema")
+        action_id = action["action"]
+        if type(action_id) is not str or action_id not in ACTION_IDS:
             raise _InvalidUpdate(f"{path} is not a supported normalized action")
-        if action_id == "ACTION6":
-            if frozenset(data) != {"x", "y"} or any(
-                type(data[axis]) is not int or not 0 <= data[axis] <= 63
-                for axis in ("x", "y")
+        if action_id == "MOUSE":
+            if frozenset(action) != {"action", "row", "col"} or any(
+                type(action[axis]) is not int or not 0 <= action[axis] <= 63
+                for axis in ("row", "col")
             ):
-                raise _InvalidUpdate(f"{path}.data is invalid for ACTION6")
-        elif data:
-            raise _InvalidUpdate(f"{path}.data must be empty")
+                raise _InvalidUpdate(f"{path} has invalid MOUSE coordinates")
+        elif frozenset(action) != {"action"}:
+            raise _InvalidUpdate(f"{path} has unexpected fields")
 
 
 def _parse_item(
@@ -258,6 +260,8 @@ def _parse_item(
     )
     if len(set(evidence)) != len(evidence):
         raise _InvalidUpdate(f"{path}.evidence_indices contains duplicates")
+    if item_kind in GROUNDED_ITEM_KINDS and not evidence:
+        raise _InvalidUpdate(f"{path}.evidence_indices must ground this item kind")
     for index in evidence:
         if index > observed_through:
             raise _InvalidUpdate(f"{path} cites forward evidence")
@@ -299,13 +303,31 @@ def _validate_counts(items: dict[str, StateItem]) -> None:
 class TypedStateLedger:
     """Session-local, revisioned ledger with atomic model delta application."""
 
-    __slots__ = ("_identity_owners", "_items", "_revision", "session_id")
+    __slots__ = (
+        "_identity_owners",
+        "_items",
+        "_last_observed_transition",
+        "_retired_ids",
+        "_revision",
+        "_session_id",
+    )
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "_session_id" and hasattr(self, "_session_id"):
+            raise AttributeError("session identity is immutable")
+        object.__setattr__(self, name, value)
 
     def __init__(self, session_id: str):
-        self.session_id = _require_string(session_id, "session_id", maximum=128)
+        self._session_id = _require_string(session_id, "session_id", maximum=128)
         self._revision = 0
+        self._last_observed_transition = -1
         self._items: dict[str, StateItem] = {}
         self._identity_owners: dict[tuple[str, ...], str] = {}
+        self._retired_ids: frozenset[str] = frozenset()
+
+    @property
+    def session_id(self) -> str:
+        return self._session_id
 
     @property
     def revision(self) -> int:
@@ -314,6 +336,10 @@ class TypedStateLedger:
     @property
     def items(self) -> tuple[StateItem, ...]:
         return tuple(self._items.values())
+
+    @property
+    def last_observed_transition(self) -> int:
+        return self._last_observed_transition
 
     def _rejected(self, message: str) -> ApplyResult:
         return ApplyResult(False, self._revision, (message,))
@@ -353,6 +379,8 @@ class TypedStateLedger:
             )
             if observed > authoritative_transition:
                 raise _InvalidUpdate("observed transition is in the future")
+            if observed < self._last_observed_transition:
+                raise _InvalidUpdate("observed transition regresses")
             used_ids = _parse_id_list(
                 update["used_item_ids"], "used_item_ids", MAX_USED_ITEMS
             )
@@ -371,10 +399,12 @@ class TypedStateLedger:
 
             candidate = dict(self._items)
             candidate_identity_owners = dict(self._identity_owners)
+            candidate_retired_ids = set(self._retired_ids)
             for position, operation in enumerate(operations):
                 self._apply_operation(
                     candidate,
                     candidate_identity_owners,
+                    candidate_retired_ids,
                     operation,
                     position=position,
                     observed=observed,
@@ -387,6 +417,8 @@ class TypedStateLedger:
 
         self._items = candidate
         self._identity_owners = candidate_identity_owners
+        self._retired_ids = frozenset(candidate_retired_ids)
+        self._last_observed_transition = observed
         self._revision += 1
         return ApplyResult(True, self._revision)
 
@@ -394,6 +426,7 @@ class TypedStateLedger:
         self,
         candidate: dict[str, StateItem],
         identity_owners: dict[tuple[str, ...], str],
+        retired_ids: set[str],
         operation: object,
         *,
         position: int,
@@ -411,6 +444,7 @@ class TypedStateLedger:
             if item_id not in candidate:
                 raise _InvalidUpdate(f"{path} retracts an inactive item")
             del candidate[item_id]
+            retired_ids.add(item_id)
             return
         if verb not in {"add", "amend"}:
             raise _InvalidUpdate(f"{path}.operation is unknown")
@@ -418,6 +452,7 @@ class TypedStateLedger:
         required = {"operation", "item"}
         if verb == "amend":
             allowed.add("item_id")
+            allowed.add("supersedes_current")
             required.add("item_id")
         if not required <= frozenset(operation) or not frozenset(operation) <= allowed:
             raise _InvalidUpdate(f"{path} has missing or unknown keys")
@@ -441,10 +476,21 @@ class TypedStateLedger:
         if verb == "add":
             if item.item_id in candidate:
                 raise _InvalidUpdate(f"{path} reuses an active item ID")
+            if item.item_id in retired_ids:
+                raise _InvalidUpdate(f"{path} resurrects a retracted item ID")
         else:
             target_id = _parse_id(operation["item_id"], f"{path}.item_id")
             if target_id not in candidate or item.item_id != target_id:
                 raise _InvalidUpdate(f"{path} amendment target does not match")
+            current_identity = _canonical_identity(candidate[target_id])
+            identity_changed = current_identity != _canonical_identity(item)
+            marker_present = "supersedes_current" in operation
+            if marker_present and type(operation["supersedes_current"]) is not bool:
+                raise _InvalidUpdate(f"{path}.supersedes_current must be a built-in boolean")
+            if marker_present and operation["supersedes_current"] is not True:
+                raise _InvalidUpdate(f"{path}.supersedes_current may only be true")
+            if identity_changed != marker_present:
+                raise _InvalidUpdate(f"{path} must explicitly supersede an identity change")
 
         duplicate_comparison = {
             key: value
