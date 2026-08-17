@@ -130,3 +130,67 @@ that file, so those active Task 6 RED cases are not attributed to this change.
 Task 7 gate 5 remains **open / NO-GO** until a separately approved real Modal
 one-shot invocation returns this stricter receipt.  This remediation did not
 invoke Modal, a GPU, network, deployment, or a secret.
+
+## Review round 2 remediation
+
+Commit `5bb8bbc` was reviewed as **NEEDS FIXES**.  This local-only follow-up
+closes the four specified offline false-GO paths:
+
+- Each semantic rejection now requires exactly the pinned vLLM wrapper
+  `{"error": {"message", "type", "param", "code"}}`, HTTP 400,
+  `BadRequestError`, null `param`, and code 400.  The nested `high` and
+  top-level `xhigh` controls additionally require distinct preregistered
+  messages and independently frozen SHA-256 digests.  The receipt retains
+  only the approved digest, never the raw error text.  Correct status/type
+  responses for `model does not exist` and `invalid media` now fail closed.
+- The gate reads its Python-tool declaration from
+  `run_wave.registered_tool_schema()` and verifies the exact canonical hash
+  `259b74e297c3ac5bf018d43c8f14dc217807a3e4423468ea4d318f0528b035a7`
+  before building payloads.  The projection test independently uses that
+  scored source rather than the gate fixture.
+- The no-image vision twin remains a list of the original text part, with only
+  the `image_url` part removed.  A representation-sensitive fake that ignores
+  image parts now fails the gate, so differing IDs establish image contribution
+  rather than a string/list rendering difference.
+- Process cleanup gives the process group a short SIGTERM grace period, probes
+  group liveness independently of the leader, and sends SIGKILL to surviving
+  members.  The regression worker publishes `READY` only after installing
+  `SIG_IGN` for SIGTERM; it is gone after the production helper returns.
+
+TDD evidence:
+
+```text
+Initial focused RED: 6 failed, 15 passed
+  - arbitrary 400/BadRequestError reasons "model does not exist" and
+    "invalid media" were accepted
+  - list-form vision control was a string and a representation-only fake
+    falsely passed
+  - the gate fixture differed from the shipped schema and scored projection
+
+python3 -m pytest -q \
+  offkaggle/test_qwen38_transport_gate.py \
+  offkaggle/test_qwen38_server_identity.py
+.............................................................            [100%]
+61 passed in 3.33s
+
+python3 -m py_compile offkaggle/qwen38_transport_gate.py \
+  offkaggle/modal_vllm_serve_qwen38.py
+git diff --check
+```
+
+No Modal command, GPU invocation, deployment, network request, model download,
+or secret read occurred in this round.  Gate 5 remains open pending separate
+approval for the real one-shot run and independent receipt inspection.
+
+Combined local check (including the concurrently modified Task 6 replay suite):
+
+```text
+python3 -m pytest -q offkaggle/test_qwen38_transport_gate.py \
+  offkaggle/test_qwen38_server_identity.py offkaggle/test_qwen38_replay_trace.py
+235 passed, 2 failed in 22.93s
+```
+
+Both failures are pre-existing concurrent Task 6 work in
+`test_qwen38_replay_trace.py`: public-synthetic authority validation and the
+public-synthetic data-image schema acceptance fixture.  This round did not
+edit the replay-trace production or test files.

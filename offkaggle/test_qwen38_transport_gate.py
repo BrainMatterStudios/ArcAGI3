@@ -15,7 +15,20 @@ import pytest
 from PIL import Image
 
 from offkaggle import qwen38_transport_gate as gate
+from offkaggle import run_wave
 from offkaggle.qwen38_replay_trace import extract_exact_vllm_token_ids
+
+
+NESTED_HIGH_MESSAGE = (
+    "Unexpected reasoning effort high. Supported types are xhigh (default), medium, and low."
+)
+TOP_LEVEL_XHIGH_MESSAGE = (
+    "1 validation error for ChatCompletionRequest\nreasoning_effort\n"
+    "  Input should be 'none', 'low', 'medium' or 'high' [type=literal_error, "
+    "input_value='xhigh', input_type=str]\n"
+    "    For further information visit https://errors.pydantic.dev/2.13/v/literal_error"
+)
+SCORED_TOOL_SCHEMA_SHA256 = "259b74e297c3ac5bf018d43c8f14dc217807a3e4423468ea4d318f0528b035a7"
 
 
 def _native_response(prompt_ids: list[int]) -> dict[str, object]:
@@ -30,13 +43,15 @@ def _native_response(prompt_ids: list[int]) -> dict[str, object]:
 
 class _FakeLoopback:
     def __init__(self, identity: dict[str, object], *, rejection_status: int = 400,
-                 rejection_body: object | None = None, empty_prompt_ids: bool = False) -> None:
+                 rejection_body: object | None = None, empty_prompt_ids: bool = False,
+                 image_processing: bool = True,
+                 representation_sensitive_ignores_images: bool = False) -> None:
         self.identity = identity
         self.rejection_status = rejection_status
-        self.rejection_body = rejection_body or {
-            "error": {"type": "BadRequestError", "message": "invalid request"},
-        }
+        self.rejection_body = rejection_body
         self.empty_prompt_ids = empty_prompt_ids
+        self.image_processing = image_processing
+        self.representation_sensitive_ignores_images = representation_sensitive_ignores_images
         self.calls: list[tuple[str, str, object, str]] = []
 
     def request(self, method: str, path: str, payload: object, *,
@@ -49,15 +64,30 @@ class _FakeLoopback:
             return 401, {"error": {"type": "AuthenticationError", "message": "denied"}}
         assert method == "POST" and path == "/v1/chat/completions" and isinstance(payload, dict)
         if "reasoning_effort" in payload:
-            return self.rejection_status, copy.deepcopy(self.rejection_body)
+            body = self.rejection_body or {"error": {
+                "message": TOP_LEVEL_XHIGH_MESSAGE, "type": "BadRequestError",
+                "param": None, "code": 400,
+            }}
+            return self.rejection_status, copy.deepcopy(body)
         effort = payload.get("chat_template_kwargs", {}).get("reasoning_effort")
         if effort == "high":
-            return self.rejection_status, copy.deepcopy(self.rejection_body)
+            body = self.rejection_body or {"error": {
+                "message": NESTED_HIGH_MESSAGE, "type": "BadRequestError",
+                "param": None, "code": 400,
+            }}
+            return self.rejection_status, copy.deepcopy(body)
         assert effort in (None, "xhigh", "medium", "low")
         history = payload["messages"][-1]["content"]
-        index = 2 if isinstance(history, list) else {
+        if isinstance(history, list):
+            has_image = any(part.get("type") == "image_url" for part in history)
+            if self.representation_sensitive_ignores_images:
+                index = 2
+            else:
+                index = 2 if has_image and self.image_processing else 22
+        else:
+            index = {
             "first-text": 1, "vision-png": 22, "continuation": 3, "tool-history": 4,
-        }[history]
+            }[history]
         ids = [] if self.empty_prompt_ids and effort in (None, "xhigh") else [10, index]
         if effort == "medium":
             ids += [20]
@@ -98,16 +128,16 @@ def test_gate_requires_expected_400_schema_error_body() -> None:
         gate.run_transport_gate(client, extract_exact_vllm_token_ids)
 
 
-def test_gate_accepts_vllm_openai_top_level_bad_request_envelope() -> None:
+@pytest.mark.parametrize("message", ["model does not exist", "invalid media"])
+def test_gate_rejects_unrelated_bad_request_reason(message: str) -> None:
     client = _FakeLoopback(
         copy.deepcopy(gate.EXPECTED_SERVER_IDENTITY_V1),
         rejection_body={
-            "object": "error", "message": "invalid request",
-            "type": "BadRequestError", "param": None, "code": 400,
+            "error": {"message": message, "type": "BadRequestError", "param": None, "code": 400},
         },
     )
-    receipt = gate.run_transport_gate(client, extract_exact_vllm_token_ids)
-    assert receipt["top_level_xhigh"]["status"] == 400
+    with pytest.raises(RuntimeError, match="semantic schema rejection"):
+        gate.run_transport_gate(client, extract_exact_vllm_token_ids)
 
 
 def test_gate_rejects_empty_native_prompt_ids() -> None:
@@ -134,7 +164,18 @@ def test_payloads_match_scored_vllm_envelope_and_cover_rgb_vision_control() -> N
     with Image.open(io.BytesIO(raw)) as image:
         assert image.mode == "RGB" and image.size == (2, 2)
     text_twin = gate.vision_text_only_payload()
-    assert text_twin["messages"][-1]["content"] == vision[0]["text"]
+    twin_content = text_twin["messages"][-1]["content"]
+    assert type(twin_content) is list and twin_content == [vision[0]]
+    assert all(part["type"] != "image_url" for part in twin_content)
+
+
+def test_gate_rejects_vision_response_that_only_depends_on_content_representation() -> None:
+    client = _FakeLoopback(
+        copy.deepcopy(gate.EXPECTED_SERVER_IDENTITY_V1),
+        representation_sensitive_ignores_images=True,
+    )
+    with pytest.raises(RuntimeError, match="vision request did not prove multimodal token processing"):
+        gate.run_transport_gate(client, extract_exact_vllm_token_ids)
 
 
 def test_omit_payload_is_scored_build_chat_payload_projection_with_trace_opt_in() -> None:
@@ -149,10 +190,16 @@ def test_omit_payload_is_scored_build_chat_payload_projection_with_trace_opt_in(
     expected = scored.build_chat_payload(
         provider="vllm", model=gate.SERVED_MODEL_NAME, messages=payload["messages"],
         max_tokens=1, temperature=0.6, top_p=0.95, top_k=20, thinking=True,
-        tools=gate.scored_tools_fixture(), tool_choice="auto", seed=-1,
+        tools=run_wave.registered_tool_schema(), tool_choice="auto", seed=-1,
     )
     expected["return_token_ids"] = True
     assert payload == expected
+
+
+def test_gate_tool_fixture_is_exact_shipped_schema_with_frozen_digest() -> None:
+    assert run_wave.registered_tool_schema_sha256() == SCORED_TOOL_SCHEMA_SHA256
+    assert gate.scored_tools_fixture() == run_wave.registered_tool_schema()
+    assert gate.scored_tools_fixture_sha256() == SCORED_TOOL_SCHEMA_SHA256
 
 
 def _load_server(name: str):
@@ -214,6 +261,36 @@ def test_transport_cleanup_kills_workers_after_parent_exits() -> None:
         serve._terminate_transport_process(process)
         assert not _pid_is_live(child_pid)
     finally:
+        try:
+            import os
+            os.kill(child_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def test_transport_cleanup_kills_sigterm_ignoring_worker_after_leader_exits() -> None:
+    serve = _load_server("qwen38_transport_stubborn_worker")
+    child_code = (
+        "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "print('READY', flush=True); time.sleep(60)"
+    )
+    parent_code = (
+        "import subprocess,sys,time; "
+        f"child=subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
+        "print(child.pid, flush=True); time.sleep(60)"
+    )
+    process = subprocess.Popen([sys.executable, "-c", parent_code], start_new_session=True,
+                               stdout=subprocess.PIPE, text=True)
+    assert process.stdout is not None
+    child_pid = int(process.stdout.readline().strip())
+    assert process.stdout.readline().strip() == "READY"
+    try:
+        serve._terminate_transport_process(process)
+        assert process.poll() is not None
+        assert not _pid_is_live(child_pid)
+    finally:
+        if process.poll() is None:
+            process.kill()
         try:
             import os
             os.kill(child_pid, signal.SIGKILL)

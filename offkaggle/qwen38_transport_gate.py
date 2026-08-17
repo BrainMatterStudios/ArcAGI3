@@ -48,6 +48,24 @@ RGB_GRID_PNG_DATA_URL = (
 )
 _EFFORTS = ("omit", "xhigh", "medium", "low")
 _HISTORY_NAMES = ("first_text", "first_vision_png", "continuation", "tool_history")
+_SCORED_TOOL_SCHEMA_SHA256 = "259b74e297c3ac5bf018d43c8f14dc217807a3e4423468ea4d318f0528b035a7"
+_EXPECTED_SCHEMA_REJECTIONS = {
+    "nested_high": {
+        "message": (
+            "Unexpected reasoning effort high. Supported types are xhigh (default), medium, and low."
+        ),
+        "message_sha256": "cffc8093ad71bc8597dadcdaf30c7e89c925000434366a36d95ec1608afa6b31",
+    },
+    "top_level_xhigh": {
+        "message": (
+            "1 validation error for ChatCompletionRequest\nreasoning_effort\n"
+            "  Input should be 'none', 'low', 'medium' or 'high' [type=literal_error, "
+            "input_value='xhigh', input_type=str]\n"
+            "    For further information visit https://errors.pydantic.dev/2.13/v/literal_error"
+        ),
+        "message_sha256": "655ff92f24d14bda07306518b2bb127b319b42ea221bd111b002b1b2699762c8",
+    },
+}
 
 
 class LoopbackClient(Protocol):
@@ -74,26 +92,20 @@ def expected_identity_sha256() -> str:
 
 
 def scored_tools_fixture() -> list[dict[str, object]]:
-    """Safe copy of the scored client's sole Python-tool declaration."""
-    return [{
-        "type": "function",
-        "function": {
-            "name": "python",
-            "description": (
-                "Run one ephemeral Python snippet against preloaded ASCII game state. "
-                "Available globals: `current_frame`, `previous_frame`, `history`, "
-                "`transitions`, `last_transition`, `valid_actions`, `last_action_result`, "
-                "and `action(actions)` for executing one or more real environment actions."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {"code": {"type": "string", "description": (
-                    "Python code to run. The snippet is ephemeral and is not saved across tool calls."
-                )}},
-                "required": ["code"],
-            },
-        },
-    }]
+    """Safe copy of the exact scored client's Python-tool declaration."""
+    try:
+        from run_wave import registered_tool_schema
+    except ModuleNotFoundError:
+        from offkaggle.run_wave import registered_tool_schema
+    schema = registered_tool_schema()
+    if hashlib.sha256(_canonical_bytes(schema)).hexdigest() != _SCORED_TOOL_SCHEMA_SHA256:
+        raise RuntimeError("shipped tool schema no longer matches frozen digest")
+    return copy.deepcopy(schema)
+
+
+def scored_tools_fixture_sha256() -> str:
+    """Frozen independently checked digest for the scored tool declaration."""
+    return _SCORED_TOOL_SCHEMA_SHA256
 
 
 def _base_payload(messages: list[dict[str, object]]) -> dict[str, object]:
@@ -146,7 +158,7 @@ def vision_text_only_payload() -> dict[str, object]:
     payload = copy.deepcopy(_history_payloads()["first_vision_png"])
     content = payload["messages"][-1]["content"]
     assert type(content) is list and type(content[0]) is dict
-    payload["messages"][-1]["content"] = content[0]["text"]
+    payload["messages"][-1]["content"] = [content[0]]
     return payload
 
 
@@ -197,31 +209,29 @@ def _require_nonempty_identity(value: object) -> dict[str, object]:
     return copy.deepcopy(value)
 
 
-def _semantic_schema_rejection(status: int, body: object) -> dict[str, object]:
-    """Accept only the expected vLLM bad-request schema, never infrastructure errors."""
+def _semantic_schema_rejection(
+    expected_rejection: str, status: int, body: object,
+) -> dict[str, object]:
+    """Require the pinned vLLM envelope and control-specific safe reason."""
+    expected = _EXPECTED_SCHEMA_REJECTIONS[expected_rejection]
     if status != 400 or _contains_token_fields(body) or type(body) is not dict:
         raise RuntimeError("semantic schema rejection was not returned")
     error = body.get("error")
-    if type(error) is dict:
-        error_type = error.get("type")
-        valid = error_type == "BadRequestError" and type(error.get("message")) is str
-    else:
-        error_type = body.get("type")
-        valid = (
-            set(body) == {"object", "message", "type", "param", "code"}
-            and body.get("object") == "error"
-            and error_type == "BadRequestError"
-            and body.get("code") == 400
-            and type(body.get("message")) is str
-            and body.get("param") is None
-        )
-    if not valid:
+    if (
+        set(body) != {"error"}
+        or type(error) is not dict
+        or set(error) != {"message", "type", "param", "code"}
+        or error.get("type") != "BadRequestError"
+        or error.get("param") is not None
+        or error.get("code") != 400
+        or error.get("message") != expected["message"]
+        or hashlib.sha256(error["message"].encode("utf-8")).hexdigest()
+        != expected["message_sha256"]
+    ):
         raise RuntimeError("semantic schema rejection was not returned")
     return {
         "status": status,
-        "schema_error_sha256": hashlib.sha256(_canonical_bytes({
-            "status": status, "type": error_type,
-        })).hexdigest(),
+        "schema_error_sha256": expected["message_sha256"],
     }
 
 
@@ -285,7 +295,7 @@ def run_transport_gate(client: LoopbackClient, extractor: TokenExtractor) -> dic
         high_status, high_body = client.request(
             "POST", "/v1/chat/completions", payload_sets[history]["high"], auth_mode="valid",
         )
-        high_rejection = _semantic_schema_rejection(high_status, high_body)
+        high_rejection = _semantic_schema_rejection("nested_high", high_status, high_body)
         if traces["omit"] != traces["xhigh"]:
             raise RuntimeError("omitted effort does not equal nested xhigh")
         if traces["omit"] == traces["medium"] or traces["omit"] == traces["low"]:
@@ -302,7 +312,9 @@ def run_transport_gate(client: LoopbackClient, extractor: TokenExtractor) -> dic
     top_level_status, top_level_body = client.request(
         "POST", "/v1/chat/completions", top_level, auth_mode="valid",
     )
-    top_level_rejection = _semantic_schema_rejection(top_level_status, top_level_body)
+    top_level_rejection = _semantic_schema_rejection(
+        "top_level_xhigh", top_level_status, top_level_body,
+    )
     vision_payload = payload_sets["first_vision_png"]["omit"]
     vision_text_payload = vision_text_only_payload()
     vision_status, vision_response = client.request(
@@ -334,6 +346,6 @@ __all__ = [
     "CHAT_TEMPLATE_SHA256", "EXPECTED_SERVER_IDENTITY_V1", "FLASHINFER_VERSION",
     "LoopbackClient", "MODEL_REVISION", "SERVED_MODEL_NAME", "TOKENIZER_SHA256",
     "RGB_GRID_PNG_DATA_URL", "TORCH_VERSION", "VLLM_VERSION", "expected_identity_sha256", "gate_payloads",
-    "scored_tools_fixture", "vision_text_only_payload",
+    "scored_tools_fixture", "scored_tools_fixture_sha256", "vision_text_only_payload",
     "run_transport_gate",
 ]

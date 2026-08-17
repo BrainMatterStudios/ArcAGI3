@@ -148,6 +148,7 @@ PROXY_UPSTREAM_TIMEOUT_S = 3600  # per-request read timeout proxy -> vLLM
 TRANSPORT_GATE_FUNCTION_TIMEOUT_S = 1500
 TRANSPORT_GATE_STARTUP_TIMEOUT_S = 900
 TRANSPORT_GATE_INTERNAL_DEADLINE_S = 1420
+TRANSPORT_PROCESS_GROUP_GRACE_S = 1.0
 
 # --- cost guards (deploy-time env overrides; defaults are the contract) -----
 IDLE_TIMEOUT_S = int(os.environ.get("ARC3_IDLE_TIMEOUT_S", "600"))       # 10 min
@@ -294,20 +295,25 @@ def _terminate_transport_process(process: "subprocess.Popen | None") -> None:
     try:
         os.killpg(process_group, signal.SIGTERM)
     except ProcessLookupError:
+        return
+    # A prompt leader exit does not mean that all vLLM workers honored TERM.
+    # Keep the group as the authority and escalate independently of leader state.
+    time.sleep(TRANSPORT_PROCESS_GROUP_GRACE_S)
+    try:
+        os.killpg(process_group, 0)
+    except (ProcessLookupError, PermissionError):
         pass
+    else:
+        try:
+            os.killpg(process_group, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
     if process.poll() is None:
         try:
             process.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process_group, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                # The Modal function timeout remains the final hard backstop.
-                pass
+            # The Modal function timeout remains the final hard backstop.
+            pass
 
 
 def _auth_proxy_handler(
