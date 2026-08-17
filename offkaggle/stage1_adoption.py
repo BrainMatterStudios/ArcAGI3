@@ -1515,10 +1515,24 @@ def evaluate_adoption(
         retrospective: set[str] = set()
         eligible_by_game: dict[str, list[str]] = {}
         terminal_frontiers: dict[str, tuple[int, int, int]] = {}
+        action_transition_frontiers: dict[str, int] = {}
         for turn in turns:
             if turn.session_id in terminal_frontiers:
                 raise _InvalidEvidence(
                     "a finalized turn exists after the authenticated session terminal"
+                )
+            prior_action_transition = action_transition_frontiers.get(
+                turn.session_id, -1
+            )
+            # Task 1 accepts only nonnegative observed transitions, so 0 is
+            # the frozen bootstrap value before the first executed action.
+            # Once action transition 0 exists, the field is the exact prior
+            # completed action frontier. Actionless turns and engine cleanup
+            # never advance it.
+            expected_observed = max(0, prior_action_transition)
+            if turn.observed != expected_observed:
+                raise _InvalidEvidence(
+                    "turn observed transition disagrees with the prior action frontier"
                 )
             projection = projections.setdefault(
                 turn.session_id, _Projection(TypedStateLedger(turn.session_id))
@@ -1602,7 +1616,14 @@ def evaluate_adoption(
                         "one transition is bound to multiple executed actions"
                     )
                 used_action_transitions.add(transition_key)
+                expected_transition = prior_action_transition + 1
+                if outcome.transition_index != expected_transition:
+                    raise _InvalidEvidence(
+                        "action transition frontier has a gap, regression, or reorder"
+                    )
+                prior_action_transition = outcome.transition_index
                 bound_outcomes.append(outcome)
+            action_transition_frontiers[turn.session_id] = prior_action_transition
             if any(
                 first.issued_sequence >= second.issued_sequence
                 or first.transition_index >= second.transition_index

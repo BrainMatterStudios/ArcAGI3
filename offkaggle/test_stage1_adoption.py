@@ -136,7 +136,7 @@ def _turn(
     session: str = "session-a",
     game: str = "game-a",
     accepted_attempt: int | None = 0,
-    observed: int = 0,
+    observed: int | None = None,
     update: dict[str, object] | None = None,
     receipt_ids: list[str] | None = None,
     actions: list[dict[str, object]] | None = None,
@@ -151,7 +151,7 @@ def _turn(
     executed = [_action()] if actions is None else actions
     first_action = (finalize + 1 if executed else None) if first_action_sequence is None else first_action_sequence
     completion = finalize + 5 if completion_sequence is None else completion_sequence
-    return {
+    result = {
         "schema_version": 1,
         "event_type": "finalized_turn",
         "session_id": session,
@@ -159,7 +159,7 @@ def _turn(
         "turn_id": turn_id,
         "terminal": terminal,
         "accepted_attempt_index": accepted_attempt,
-        "observed_through_transition": observed,
+        "observed_through_transition": 0 if observed is None else observed,
         "accepted_update": update,
         "receipt_ids": [] if receipt_ids is None else receipt_ids,
         "executed_actions": executed,
@@ -173,6 +173,9 @@ def _turn(
             else action_outcome_ids
         ),
     }
+    if observed is None:
+        result["_auto_observed"] = True
+    return result
 
 
 def _owner(session: str = "session-a", game: str = "game-a") -> list[dict[str, object]]:
@@ -262,7 +265,7 @@ def _outcome(turn: dict[str, object], action_index: int) -> dict[str, object]:
     reset = action == {"action": "RESET"}
     payload = {
         "action": action,
-        "transition_index": turn["turn_id"] * 32 + action_index,
+        "transition_index": turn["turn_id"] + action_index,
         "reset": reset,
         "level_completed": False,
         "terminal": {"done": False, "game_over": False, "run_complete": False},
@@ -332,12 +335,32 @@ def _evaluate(
     outcomes: object | None = None,
     engine_events: object | None = None,
 ):
+    prepared_turns = copy.deepcopy(turns)
+    if type(prepared_turns) is list:
+        completed_by_session: dict[str, int] = {}
+        for turn in prepared_turns:
+            if turn.pop("_auto_observed", False):
+                observed = max(0, completed_by_session.get(turn["session_id"], -1))
+                turn["observed_through_transition"] = observed
+                if turn["accepted_update"] is not None:
+                    turn["accepted_update"]["observed_through_transition"] = observed
+            completed_by_session[turn["session_id"]] = completed_by_session.get(
+                turn["session_id"], -1
+            ) + len(turn["executed_actions"])
     generated_outcomes = [
         _outcome(turn, action_index)
-        for turn in turns
+        for turn in prepared_turns
         for action_index in range(len(turn["executed_actions"]))
     ] if outcomes is None and type(turns) is list else outcomes
-    if owners is None and type(turns) is list:
+    if outcomes is None and type(generated_outcomes) is list:
+        next_transition: dict[str, int] = {}
+        for outcome in generated_outcomes:
+            session = outcome["session_id"]
+            transition = next_transition.get(session, 0)
+            outcome["result_payload"]["transition_index"] = transition
+            outcome["result_digest"] = _digest(outcome["result_payload"])
+            next_transition[session] = transition + 1
+    if owners is None and type(prepared_turns) is list:
         owner_records = {
             (
                 outcome["result_payload"]["transition_index"],
@@ -355,7 +378,7 @@ def _evaluate(
         ]
     return evaluate_adoption(
         attempts,
-        turns,
+        prepared_turns,
         _registry(
             [] if receipts is None else receipts,
             generated_outcomes,
@@ -995,7 +1018,7 @@ def test_reset_or_completion_must_be_final_and_cleanup_immediately_follows() -> 
 
 def test_authenticated_artifacts_and_owner_records_survive_json_roundtrip() -> None:
     attempts = [_attempt(0)]
-    turns = [_turn(0)]
+    turns = [_turn(0, observed=0)]
     outcomes = [_outcome(turns[0], 0)]
     owners = _owner()
     registry = _registry([], outcomes)
@@ -1085,6 +1108,86 @@ def test_attempt_indices_must_be_contiguous_and_request_order_authoritative() ->
     turns = [_turn(0, accepted_attempt=1)]
     assert not _evaluate([_attempt(0, 1)], turns).valid
     assert not _evaluate([_attempt(0, 0, request_sequence=5), _attempt(0, 1, request_sequence=4)], turns).valid
+
+
+@pytest.mark.parametrize("mutation", ["gap", "duplicate", "reorder"])
+def test_cross_turn_action_transition_frontier_rejects_gap_duplicate_and_reorder(
+    mutation: str,
+) -> None:
+    if mutation == "reorder":
+        turns = [_turn(0, actions=[_action("UP"), _action("LEFT")])]
+        attempts = [_attempt(0)]
+        outcomes = [_outcome(turns[0], 0), _outcome(turns[0], 1)]
+        transitions = [1, 0]
+    else:
+        turns = [_turn(0), _turn(1)]
+        attempts = [_attempt(0), _attempt(1)]
+        outcomes = [_outcome(turns[0], 0), _outcome(turns[1], 0)]
+        transitions = [0, 2 if mutation == "gap" else 0]
+    for outcome, transition in zip(outcomes, transitions):
+        outcome["result_payload"]["transition_index"] = transition
+        outcome["result_digest"] = _digest(outcome["result_payload"])
+    assert not _evaluate(attempts, turns, outcomes=outcomes).valid
+
+
+def test_actionless_turn_and_engine_auto_reset_do_not_advance_action_frontier() -> None:
+    first = _turn(0)
+    event = _engine_auto_reset(first)
+    first["lifecycle_events"] = [
+        {
+            "event": "clear_level",
+            "reason": "engine_auto_reset",
+            "base_revision": 0,
+            "new_revision": 1,
+            "applied_sequence": event["issued_sequence"],
+            "authority_event_id": event["event_id"],
+        }
+    ]
+    actionless = _turn(1, accepted_attempt=0, actions=[])
+    final = _turn(2)
+    report = _evaluate(
+        [_attempt(0), _attempt(1), _attempt(2)],
+        [first, actionless, final],
+        engine_events=[event],
+    )
+    assert report.valid
+
+    mismatched = copy.deepcopy([first, actionless, final])
+    mismatched[1].pop("_auto_observed")
+    mismatched[1]["observed_through_transition"] = 1
+    assert not _evaluate(
+        [_attempt(0), _attempt(1), _attempt(2)],
+        mismatched,
+        engine_events=[event],
+    ).valid
+
+
+def test_randomized_cross_turn_transition_frontier_is_exact() -> None:
+    rng = random.Random(20260818)
+    for case in range(40):
+        turns = []
+        attempts = []
+        outcomes = []
+        transition = 0
+        for turn_id in range(12):
+            action_count = rng.randrange(3)
+            actions = [_action("UP" if index % 2 == 0 else "LEFT") for index in range(action_count)]
+            turn = _turn(turn_id, actions=actions)
+            turns.append(turn)
+            attempts.append(_attempt(turn_id))
+            for action_index in range(action_count):
+                outcome = _outcome(turn, action_index)
+                outcome["result_payload"]["transition_index"] = transition
+                outcome["result_digest"] = _digest(outcome["result_payload"])
+                outcomes.append(outcome)
+                transition += 1
+        assert _evaluate(attempts, turns, outcomes=outcomes).valid, case
+        if outcomes:
+            mutated = copy.deepcopy(outcomes)
+            position = rng.randrange(len(mutated))
+            mutated[position]["result_payload"]["transition_index"] += 1
+            mutated[position]["result_digest"] = _digest(mutated[position]["result_payload"])
+            assert not _evaluate(attempts, turns, outcomes=mutated).valid
 
 
 def test_control_attempt_sessions_are_also_bound_to_one_game() -> None:
