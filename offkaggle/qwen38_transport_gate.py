@@ -56,16 +56,8 @@ _EXPECTED_SCHEMA_REJECTIONS = {
         ),
         "message_sha256": "cffc8093ad71bc8597dadcdaf30c7e89c925000434366a36d95ec1608afa6b31",
     },
-    "top_level_xhigh": {
-        "message": (
-            "1 validation error for ChatCompletionRequest\nreasoning_effort\n"
-            "  Input should be 'none', 'low', 'medium' or 'high' [type=literal_error, "
-            "input_value='xhigh', input_type=str]\n"
-            "    For further information visit https://errors.pydantic.dev/2.13/v/literal_error"
-        ),
-        "message_sha256": "655ff92f24d14bda07306518b2bb127b319b42ea221bd111b002b1b2699762c8",
-    },
 }
+_TOP_LEVEL_XHIGH_SCHEMA_SHA256 = "5524fdb3b73aebb85b1bfe5fd55b003e88c3632260dce2a1eb802cbf6136a57b"
 
 
 class LoopbackClient(Protocol):
@@ -213,7 +205,6 @@ def _semantic_schema_rejection(
     expected_rejection: str, status: int, body: object,
 ) -> dict[str, object]:
     """Require the pinned vLLM envelope and control-specific safe reason."""
-    expected = _EXPECTED_SCHEMA_REJECTIONS[expected_rejection]
     if status != 400 or _contains_token_fields(body) or type(body) is not dict:
         raise RuntimeError("semantic schema rejection was not returned")
     error = body.get("error")
@@ -224,14 +215,39 @@ def _semantic_schema_rejection(
         or error.get("type") != "BadRequestError"
         or error.get("param") is not None
         or error.get("code") != 400
-        or error.get("message") != expected["message"]
-        or hashlib.sha256(error["message"].encode("utf-8")).hexdigest()
-        != expected["message_sha256"]
     ):
+        raise RuntimeError("semantic schema rejection was not returned")
+    message = error.get("message")
+    if expected_rejection == "nested_high":
+        expected = _EXPECTED_SCHEMA_REJECTIONS[expected_rejection]
+        if (
+            message != expected["message"]
+            or hashlib.sha256(message.encode("utf-8")).hexdigest()
+            != expected["message_sha256"]
+        ):
+            raise RuntimeError("semantic schema rejection was not returned")
+        digest = expected["message_sha256"]
+    elif expected_rejection == "top_level_xhigh":
+        # vLLM serializes Pydantic's details as English text.  Pin the stable
+        # validation semantics, not its version-specific prose or help URL:
+        # the request model and FastAPI probe establish this as the sole
+        # ``reasoning_effort`` / ``literal_error`` case for top-level xhigh.
+        lines = message.splitlines() if type(message) is str else []
+        if not (
+            len(lines) >= 3
+            and lines[0] == "1 validation error for ChatCompletionRequest"
+            and lines[1].strip() == "reasoning_effort"
+            and "xhigh" in message
+            and "'none', 'low', 'medium' or 'high'" in message
+            and "[type=literal_error" in message
+        ):
+            raise RuntimeError("semantic schema rejection was not returned")
+        digest = _TOP_LEVEL_XHIGH_SCHEMA_SHA256
+    else:
         raise RuntimeError("semantic schema rejection was not returned")
     return {
         "status": status,
-        "schema_error_sha256": expected["message_sha256"],
+        "schema_error_sha256": digest,
     }
 
 

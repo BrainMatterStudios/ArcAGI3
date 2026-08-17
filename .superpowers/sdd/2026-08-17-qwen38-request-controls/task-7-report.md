@@ -236,3 +236,62 @@ The first CPU probe build surfaced the source-mount ordering error before any
 container execution; it was corrected and the second CPU-only probe returned
 the import receipt above.  No second GPU attempt was made.  Gate 5 remains
 open pending separate authorization for the corrected one-shot transport run.
+
+## Live attempt 2 and CPU schema diagnosis
+
+The second approved one-shot transport attempt reached the exact pinned
+snapshot and vLLM 0.19 server successfully.  It completed all 16 accepted
+effort requests and all four nested-`high` 400 rejections, then stopped at the
+top-level `reasoning_effort="xhigh"` semantic discriminator.  It produced no
+receipt and is therefore **INCONCLUSIVE / not GO**.  The Modal app was stopped
+with no live tasks after the failure.  The partial accepted/nested evidence is
+not a substitute for a completed gate receipt.
+
+The failure was the brittle full-English Pydantic message pin.  An exact-image,
+CPU-only probe now imports vLLM 0.19's actual
+`vllm.entrypoints.openai.chat_completion.protocol.ChatCompletionRequest` and
+tests both direct model validation and a FastAPI-bound route for the same
+top-level `xhigh` request.  It returns no request body or raw message:
+
+```text
+modal run offkaggle/modal_vllm_serve_qwen38.py::top_level_schema_probe_run
+{
+  "direct_errors": [{"loc": ["reasoning_effort"], "type": "literal_error",
+                     "message_sha256": "65cd060153226d9d4ff081cebe52ff613fc55534d7296324c4c24c43663ee846"}],
+  "fastapi_errors": [{"loc": ["body", "reasoning_effort"], "type": "literal_error",
+                      "message_sha256": "65cd060153226d9d4ff081cebe52ff613fc55534d7296324c4c24c43663ee846"}],
+  "fastapi_status": 422,
+  "schema_version": 1,
+  "vllm_version": "0.19.0"
+}
+```
+
+The probe function requests no GPU, volume, secret, or application network
+access; its CUDA base image reported that no driver was available.  No model
+was loaded and no deployment occurred.
+
+Top-level rejection handling now keeps the exact response shape/status
+requirements (only `{"error": {"message", "type", "param", "code"}}`,
+400, `BadRequestError`, null `param`, code 400), but pins stable validation
+semantics rather than the Pydantic help-URL prose.  The bounded message must
+identify `ChatCompletionRequest`, an isolated `reasoning_effort` field, the
+submitted `xhigh`, `literal_error`, and exactly the allowed enum `none`, `low`,
+`medium`, `high`.  The receipt commits only a fixed digest of that structured
+classification.  Arbitrary model/media 400s, a wrong Pydantic type, and a
+literal-error message lacking the allowed enum all fail closed.
+
+TDD evidence:
+
+```text
+Top-level structural RED: 1 failed, 3 passed
+  - a reasoning_effort/xhigh/literal_error message lacking the allowed enum
+    was previously accepted
+
+python3 -m pytest -q offkaggle/test_qwen38_transport_gate.py \
+  offkaggle/test_qwen38_server_identity.py
+...................................................................      [100%]
+67 passed in 3.37s
+```
+
+No further GPU attempt was made.  A completed remote gate receipt remains
+required before any GO decision.

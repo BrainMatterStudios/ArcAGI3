@@ -855,6 +855,78 @@ if modal is not None:
         """Invoke the CPU import probe and print its safe, fixed receipt."""
         print(json.dumps(package_import_probe.remote(), sort_keys=True))
 
+    @app.function(image=image, timeout=120)
+    def top_level_schema_probe() -> dict[str, object]:
+        """CPU-only vLLM/FastAPI validation receipt for top-level xhigh."""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from pydantic import ValidationError
+        from vllm.entrypoints.openai.chat_completion.protocol import (
+            ChatCompletionRequest,
+        )
+
+        payload = {
+            "model": "validation-probe",
+            "messages": [{"role": "user", "content": "validation probe"}],
+            "reasoning_effort": "xhigh",
+        }
+
+        def summarize(errors: object) -> list[dict[str, object]]:
+            if type(errors) is not list:
+                raise RuntimeError("vLLM validation errors were unavailable")
+            summarized: list[dict[str, object]] = []
+            for error in errors:
+                if (type(error) is not dict
+                        or type(error.get("loc")) not in {list, tuple}
+                        or any(type(part) not in {str, int} for part in error["loc"])
+                        or type(error.get("type")) is not str
+                        or type(error.get("msg")) is not str):
+                    raise RuntimeError("vLLM validation error schema changed")
+                summarized.append({
+                    "loc": list(error["loc"]),
+                    "type": error["type"],
+                    "message_sha256": hashlib.sha256(
+                        error["msg"].encode("utf-8")).hexdigest(),
+                })
+            return summarized
+
+        try:
+            ChatCompletionRequest.model_validate(payload)
+        except ValidationError as error:
+            direct = summarize(error.errors())
+        else:
+            raise RuntimeError("vLLM accepted top-level xhigh")
+
+        app = FastAPI()
+
+        def validate(request) -> dict[str, bool]:
+            del request
+            return {"accepted": True}
+
+        # The probe is nested under a future-annotations module, so bind the
+        # concrete vLLM model before FastAPI inspects this route.
+        validate.__annotations__["request"] = ChatCompletionRequest
+        app.post("/v1/chat/completions")(validate)
+
+        with TestClient(app) as client:
+            response = client.post("/v1/chat/completions", json=payload)
+        body = response.json()
+        if type(body) is not dict or set(body) != {"detail"}:
+            raise RuntimeError("FastAPI validation envelope changed")
+        fastapi = summarize(body["detail"])
+        return {
+            "schema_version": 1,
+            "vllm_version": importlib.metadata.version("vllm"),
+            "fastapi_status": response.status_code,
+            "direct_errors": direct,
+            "fastapi_errors": fastapi,
+        }
+
+    @app.local_entrypoint()
+    def top_level_schema_probe_run() -> None:
+        """Run the exact-image CPU schema probe and print only its safe receipt."""
+        print(json.dumps(top_level_schema_probe.remote(), sort_keys=True))
+
     @app.function(image=image, volumes={CACHE_DIR: hf_cache_vol},
                   timeout=3600)
     def warm() -> str:
