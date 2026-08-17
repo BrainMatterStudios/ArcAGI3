@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import copy
+from concurrent.futures import ThreadPoolExecutor
 import importlib
 import json
 import os
@@ -83,9 +86,10 @@ def _empty_update(revision: int = 0) -> dict[str, object]:
 
 
 def _pinned_image_part(payload: str = "frame") -> dict[str, object]:
+    encoded = base64.b64encode(payload.encode("utf-8")).decode("ascii")
     return {
         "type": "image_url",
-        "image_url": {"url": f"data:image/png;base64,{payload}"},
+        "image_url": {"url": f"data:image/png;base64,{encoded}"},
     }
 
 
@@ -177,28 +181,23 @@ def _transaction_modules(behavior: str = "clean"):
         def _persistent_history_messages(self, messages, **kwargs):
             return list(messages[1:])
 
-        def analyze(self, state_path, *args, **kwargs):
-            self._ensure_session(state_path)
+        def _build_user_message(self, user_prompt, current_frame):
             image_payload = str(holder.get("image_payload", "pinned-frame"))
             active_content = holder.get(
                 "active_content",
                 [
                     {"type": "text", "text": "turn text\n\nCurrent grid image:"},
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:image/png;base64,{image_payload}",
-                        },
-                    },
+                    _pinned_image_part(image_payload),
                 ],
             )
+            return {"role": "user", "content": active_content}
+
+        def analyze(self, state_path, *args, **kwargs):
+            self._ensure_session(state_path)
             messages = [
                 {"role": "system", "content": "system"},
                 *self._history_messages,
-                {
-                    "role": "user",
-                    "content": active_content,
-                },
+                self._build_user_message("turn text", None),
             ]
             response = self._chat_completion(messages, tools=[{"type": "function"}])
             for additions in holder.get("same_turn_continuations", []):
@@ -235,6 +234,7 @@ def _transaction_modules(behavior: str = "clean"):
         ToolAgent=BaseAgent,
         run_sandboxed_python=sandbox,
         _ToolDispatchResult=_Dispatch,
+        current_grid_image_enabled=lambda: holder.get("multimodal_enabled", True),
     )
     solver = SimpleNamespace(ToolAgent=BaseAgent, _HarnessGameSession=Session)
     sandbox_module = SimpleNamespace(
@@ -2102,6 +2102,7 @@ def test_outbound_image_guard_preserves_real_pinned_message_pairings(continuatio
             _pinned_image_part("active-frame"),
         ],
     }
+    marked_active = module._ActiveUserMessage(active, "turn-token")
     assistant = {
         "role": "assistant",
         "content": None,
@@ -2112,7 +2113,7 @@ def test_outbound_image_guard_preserves_real_pinned_message_pairings(continuatio
         }],
     }
     tool = {"role": "tool", "tool_call_id": "call-1", "content": "result"}
-    messages = [{"role": "system", "content": "system"}, historical, active]
+    messages = [{"role": "system", "content": "system"}, historical, marked_active]
     if continuation == "native_tool":
         messages.extend([assistant, tool])
     elif continuation == "markup_recovery":
@@ -2123,34 +2124,45 @@ def test_outbound_image_guard_preserves_real_pinned_message_pairings(continuatio
         }
         messages.extend([assistant, {"role": "user", "content": "retry exactly"}])
 
-    historical_content = historical["content"]
-    active_before = json.dumps(active, separators=(",", ":"))
-    module._prepare_single_active_image(messages, [historical])
+    before = json.loads(json.dumps(messages))
+    outbound = module._canonical_outbound_messages(
+        messages, active_turn_token="turn-token", expected_images=1
+    )
     if continuation == "context_retry":
-        module._prepare_single_active_image(messages, [historical])
+        outbound = module._canonical_outbound_messages(
+            messages, active_turn_token="turn-token", expected_images=1
+        )
 
-    assert _image_count(messages) == 1
-    assert historical["content"] is historical_content
-    assert historical["content"] == [old_text]
-    assert json.dumps(active, separators=(",", ":")) == active_before
+    assert json.loads(json.dumps(messages)) == before
+    assert _image_count(outbound) == 1
+    assert historical["content"] == [old_text, old_image]
+    assert outbound[1]["content"] == [old_text]
+    assert outbound[2] == active
+    assert all(type(message) is dict for message in outbound)
     if continuation == "native_tool":
-        assert messages[-2] is assistant
-        assert messages[-1] is tool
+        assert outbound[-2] == assistant
+        assert outbound[-1] == tool
 
 
 @pytest.mark.parametrize(
-    ("messages", "history"),
+    "active_content",
     [
-        ([{"role": "user", "content": "no image"}], []),
-        ([{"role": "user", "content": [_pinned_image_part("a"), _pinned_image_part("b")]}], []),
-        ([{"role": "user", "content": {"type": "image_url"}}], []),
+        "no image",
+        [_pinned_image_part("a"), _pinned_image_part("b")],
+        {"type": "image_url"},
     ],
 )
 def test_outbound_image_guard_fails_closed_on_zero_multiple_or_malformed_content(
-    messages, history
+    active_content,
 ) -> None:
+    module = _module()
+    active = module._ActiveUserMessage(
+        {"role": "user", "content": active_content}, "turn-token"
+    )
     with pytest.raises(ValueError, match="image|content"):
-        _module()._prepare_single_active_image(messages, history)
+        module._canonical_outbound_messages(
+            [active], active_turn_token="turn-token", expected_images=1
+        )
 
 
 def test_history_image_strip_accepts_non_list_text_but_rejects_malformed_content() -> None:
@@ -2160,14 +2172,192 @@ def test_history_image_strip_accepts_non_list_text_but_rejects_malformed_content
         "role": "user",
         "content": [{"type": "text", "text": "now"}, _pinned_image_part()],
     }
-    module._prepare_single_active_image([string_history, active], [string_history])
+    marked_active = module._ActiveUserMessage(active, "turn-token")
+    outbound = module._canonical_outbound_messages(
+        [string_history, marked_active],
+        active_turn_token="turn-token",
+        expected_images=1,
+    )
     assert string_history["content"] == "unchanged historical text"
+    assert outbound[0] == string_history
 
     malformed_history = {"role": "user", "content": {"text": "ambiguous"}}
     with pytest.raises(ValueError, match="content"):
-        module._prepare_single_active_image(
-            [malformed_history, active], [malformed_history]
+        module._canonical_outbound_messages(
+            [malformed_history, marked_active],
+            active_turn_token="turn-token",
+            expected_images=1,
         )
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        42,
+        {"role": "user", "content": [{"type": "vendor_blob", "data": "x"}]},
+        {"role": "user", "content": [{"type": "text", "text": 7}]},
+        {"role": "user", "content": [{"type": "input_image", "image_url": "x"}]},
+        {
+            "role": "user",
+            "content": [{
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": "eA=="},
+            }],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "old"},
+                {"type": "image_url", "image_url": {"url": "data:image/"}},
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "old"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,/x=="},
+                },
+            ],
+        },
+        {"role": "user", "content": [{"type": "text", "text": "x", "extra": 1}]},
+        {"role": "unknown", "content": "x"},
+        {"role": "tool", "tool_call_id": "call", "content": "x", "extra": 1},
+    ],
+)
+def test_noncanonical_message_tree_fails_before_outbound_build(malformed) -> None:
+    module = _module()
+    active = module._ActiveUserMessage(
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "now"}, _pinned_image_part()],
+        },
+        "turn-token",
+    )
+    messages = [malformed, active]
+
+    with pytest.raises(ValueError):
+        module._canonical_outbound_messages(
+            messages, active_turn_token="turn-token", expected_images=1
+        )
+
+
+def test_noncanonical_messages_never_reach_underlying_http_seam(tmp_path: Path) -> None:
+    module = _module()
+    holder = _transaction_modules()
+    tool_agent = holder["tool_agent"]
+    module.install(
+        enabled=True,
+        tool_agent_module=tool_agent,
+        solver_module=holder["solver"],
+        sandbox_module=holder["sandbox"],
+        artifact_root=tmp_path,
+    )
+    agent = tool_agent.ToolAgent()
+    agent._ensure_session(tmp_path / "preflight.json")
+    agent._stage1_session_state.initialized = True
+    agent._stage1_session_state.current_turn = {}
+    agent._stage1_active_user_token = "turn-token"
+    active = agent._build_user_message("turn", None)
+    malformed_messages = [
+        42,
+        {"role": "user", "content": [{"type": "vendor_blob", "data": "x"}]},
+        {"role": "user", "content": [{"type": "text", "text": 7}]},
+        {"role": "user", "content": [{"type": "input_image", "image_url": "x"}]},
+        {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "data:image/"}}],
+        },
+    ]
+
+    for malformed in malformed_messages:
+        with pytest.raises(ValueError):
+            agent._chat_completion(
+                [malformed, active], tools=[{"type": "function"}]
+            )
+
+    assert holder.get("request_messages", []) == []
+
+
+def test_private_active_marker_survives_deepcopy_and_lost_marker_fails_closed() -> None:
+    module = _module()
+    old_visual = {
+        "role": "user",
+        "content": [{"type": "text", "text": "old"}, _pinned_image_part("old")],
+    }
+    active = module._ActiveUserMessage(
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "now"}, _pinned_image_part("now")],
+        },
+        "turn-token",
+    )
+    copied_messages = copy.deepcopy([old_visual, active])
+    assert "turn-token" not in json.dumps(copied_messages)
+
+    outbound = module._canonical_outbound_messages(
+        copied_messages, active_turn_token="turn-token", expected_images=1
+    )
+
+    assert _image_count(outbound) == 1
+    assert _image_count(copied_messages) == 2
+    assert type(outbound[0]) is dict and type(outbound[1]) is dict
+    assert outbound[0] is not copied_messages[0]
+    assert outbound[1] is not copied_messages[1]
+    stale_plus_recovery = [copy.deepcopy(old_visual), {"role": "user", "content": "retry"}]
+    with pytest.raises(ValueError, match="marked current user"):
+        module._canonical_outbound_messages(
+            stale_plus_recovery,
+            active_turn_token="turn-token",
+            expected_images=1,
+        )
+
+    text_only_active = module._ActiveUserMessage(
+        {"role": "user", "content": "current text only"}, "turn-token"
+    )
+    image_bearing_retry = {
+        "role": "user",
+        "content": [{"type": "text", "text": "retry"}, _pinned_image_part("late")],
+    }
+    with pytest.raises(ValueError, match="non-active|expected 1 images"):
+        module._canonical_outbound_messages(
+            [text_only_active, image_bearing_retry],
+            active_turn_token="turn-token",
+            expected_images=1,
+        )
+
+
+def test_outbound_build_is_nonmutating_under_concurrent_shared_aliases() -> None:
+    module = _module()
+    old_visual = {
+        "role": "user",
+        "content": [{"type": "text", "text": "shared"}, _pinned_image_part("old")],
+    }
+    before = copy.deepcopy(old_visual)
+
+    def build(index: int):
+        token = f"turn-{index}"
+        active = module._ActiveUserMessage(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"current-{index}"},
+                    _pinned_image_part(f"frame-{index}"),
+                ],
+            },
+            token,
+        )
+        return module._canonical_outbound_messages(
+            [old_visual, active], active_turn_token=token, expected_images=1
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        outputs = list(executor.map(build, range(16)))
+
+    assert old_visual == before
+    assert all(_image_count(output) == 1 for output in outputs)
+    assert all(output[0]["content"] == [{"type": "text", "text": "shared"}] for output in outputs)
 
 
 @pytest.mark.parametrize(
@@ -2281,8 +2471,105 @@ def test_active_stage1_request_fails_before_http_when_image_is_missing(
         artifact_root=tmp_path / "artifacts",
     )
 
-    with pytest.raises(ValueError, match="exactly one image"):
+    with pytest.raises(ValueError, match="expected 1 images"):
         Session(tmp_path / "missing-image.json").play()
+
+    assert holder.get("request_messages", []) == []
+
+
+def test_image_disabled_stage1_two_turns_and_retries_send_zero_images(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    holder = _transaction_modules()
+    holder["multimodal_enabled"] = False
+    holder["active_content"] = "text-only current turn"
+    holder["same_turn_continuations"] = [[
+        {"role": "assistant", "content": "no action yet"},
+        {"role": "user", "content": "retry exactly"},
+    ]]
+    tool_agent = holder["tool_agent"]
+
+    class Session:
+        def __init__(self, state_path: Path) -> None:
+            self.state_path = state_path
+            self.grid = [[0]]
+            self.analyzer = tool_agent.ToolAgent()
+
+        def current_frame(self):
+            return SimpleNamespace(grid=self.grid, level=1)
+
+        def play(self):
+            self.analyzer.analyze(self.state_path, 0)
+            self.analyzer.analyze(self.state_path, 1)
+
+        def _execute_action(self, action, **kwargs):
+            raise AssertionError("this test is actionless")
+
+        def _execute_auto_reset(self):
+            return None
+
+        def step_env(self, arguments):
+            return {}
+
+    holder["solver"]._HarnessGameSession = Session
+    module.install(
+        enabled=True,
+        tool_agent_module=tool_agent,
+        solver_module=holder["solver"],
+        sandbox_module=holder["sandbox"],
+        artifact_root=tmp_path / "artifacts",
+    )
+    session = Session(tmp_path / "text-only-stage1.json")
+
+    session.play()
+
+    assert len(holder["request_messages"]) == 4
+    assert [_image_count(request) for request in holder["request_messages"]] == [0] * 4
+    assert _image_count(session.analyzer._history_messages) == 0
+    assert session.analyzer._history_messages[0]["content"] == "text-only current turn"
+
+
+def test_image_disabled_stage1_rejects_unexpected_image_before_http(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    holder = _transaction_modules()
+    holder["multimodal_enabled"] = False
+    tool_agent = holder["tool_agent"]
+
+    class Session:
+        def __init__(self, state_path: Path) -> None:
+            self.state_path = state_path
+            self.grid = [[0]]
+            self.analyzer = tool_agent.ToolAgent()
+
+        def current_frame(self):
+            return SimpleNamespace(grid=self.grid, level=1)
+
+        def play(self):
+            self.analyzer.analyze(self.state_path, 0)
+
+        def _execute_action(self, action, **kwargs):
+            raise AssertionError("this test is actionless")
+
+        def _execute_auto_reset(self):
+            return None
+
+        def step_env(self, arguments):
+            return {}
+
+    holder["solver"]._HarnessGameSession = Session
+    module.install(
+        enabled=True,
+        tool_agent_module=tool_agent,
+        solver_module=holder["solver"],
+        sandbox_module=holder["sandbox"],
+        artifact_root=tmp_path / "artifacts",
+    )
+
+    with pytest.raises(ValueError, match="expected 0 images"):
+        Session(tmp_path / "unexpected-image.json").play()
 
     assert holder.get("request_messages", []) == []
 
@@ -2349,7 +2636,19 @@ def test_disabled_control_does_not_strip_or_validate_images() -> None:
         "role": "user",
         "content": [{"type": "text", "text": "old"}, _pinned_image_part("old")],
     }]
+    expected_request = [
+        {"role": "system", "content": "system"},
+        *json.loads(json.dumps(agent._history_messages)),
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "turn text\n\nCurrent grid image:"},
+                _pinned_image_part("pinned-frame"),
+            ],
+        },
+    ]
 
     agent.analyze(Path("control.json"), 0)
 
-    assert _image_count(holder["request_messages"][0]) == 2
+    assert holder["request_messages"][0] == expected_request
+    assert _image_count(expected_request) == 2

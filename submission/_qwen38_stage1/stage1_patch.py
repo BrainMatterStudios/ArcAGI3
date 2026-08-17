@@ -6,6 +6,7 @@ when explicitly enabled, so the scored control arm never observes the patch.
 
 from __future__ import annotations
 
+import base64
 import copy
 from dataclasses import dataclass, field
 import hashlib
@@ -184,79 +185,189 @@ def _message_text(value: object) -> str:
     return ""
 
 
-def _validated_image_part(part: object) -> bool:
-    """Return whether an exact pinned multimodal part is an image, or reject it."""
+class _ActiveUserMessage(dict[str, Any]):
+    """Private turn marker retained by deepcopy but absent from JSON payloads."""
 
-    if type(part) is not dict:
-        raise ValueError("user content parts must be exact objects")
-    if part.get("type") != "image_url":
-        return False
-    image_url = part.get("image_url")
-    if type(image_url) is not dict:
-        raise ValueError("image_url content must be an exact object")
-    url = image_url.get("url")
-    if type(url) is not str or not url.startswith("data:image/"):
-        raise ValueError("image_url must contain a pinned data image URL")
-    return True
+    def __init__(self, payload: dict[str, Any], turn_token: str) -> None:
+        super().__init__(payload)
+        self.turn_token = turn_token
 
 
-def _strip_user_message_images(message: dict[str, Any]) -> None:
-    """Remove image parts in place while preserving text objects and list identity."""
-
-    content = message.get("content")
-    if type(content) is str:
-        return
-    if type(content) is not list:
-        raise ValueError("historical user content must be text or an exact parts list")
-    retained = [part for part in content if not _validated_image_part(part)]
-    content[:] = retained
+_DATA_IMAGE_RE = re.compile(
+    r"^data:image/(?:png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$"
+)
 
 
-def _strip_all_user_images(messages: object) -> None:
-    if type(messages) is not list:
-        raise ValueError("messages must be an exact list")
-    for message in messages:
-        if type(message) is dict and message.get("role") == "user":
-            _strip_user_message_images(message)
+def _canonical_image_part(part: object) -> dict[str, Any]:
+    if type(part) is not dict or set(part) != {"type", "image_url"}:
+        raise ValueError("image parts must use the exact pinned image_url schema")
+    if part.get("type") != "image_url" or type(part.get("image_url")) is not dict:
+        raise ValueError("image parts must use the exact pinned image_url schema")
+    image_url = part["image_url"]
+    if set(image_url) != {"url"} or type(image_url.get("url")) is not str:
+        raise ValueError("image_url must contain exactly one string URL")
+    match = _DATA_IMAGE_RE.fullmatch(image_url["url"])
+    if match is None:
+        raise ValueError("image_url must be a canonical PNG, JPEG, or WebP data URL")
+    try:
+        decoded = base64.b64decode(match.group(1), validate=True)
+        if not decoded:
+            raise ValueError("empty image payload")
+        canonical = base64.b64encode(decoded).decode("ascii")
+        if canonical != match.group(1):
+            raise ValueError("noncanonical base64 image payload")
+    except Exception as exc:
+        raise ValueError("image_url contains malformed base64 image data") from exc
+    return {"type": "image_url", "image_url": {"url": image_url["url"]}}
 
 
-def _prepare_single_active_image(
-    messages: object, historical_messages: object
-) -> None:
-    """Sanitize persisted users, then enforce one image in the actual request.
-
-    The harness keeps the same message dictionaries when it shallow-trims its
-    context.  Object identity therefore distinguishes persisted history from
-    same-turn recovery users without copying assistant/tool call pairs.
-    """
-
-    if type(messages) is not list or type(historical_messages) is not list:
-        raise ValueError("messages and historical messages must be exact lists")
-    historical_ids = {
-        id(message) for message in historical_messages if type(message) is dict
+def _canonical_tool_call(value: object) -> dict[str, Any]:
+    if type(value) is not dict or set(value) != {"id", "type", "function"}:
+        raise ValueError("assistant tool calls must use the exact pinned schema")
+    function = value.get("function")
+    if (
+        type(value.get("id")) is not str
+        or value.get("type") != "function"
+        or type(function) is not dict
+        or set(function) != {"name", "arguments"}
+        or type(function.get("name")) is not str
+        or type(function.get("arguments")) is not str
+    ):
+        raise ValueError("assistant tool calls must use the exact pinned schema")
+    return {
+        "id": value["id"],
+        "type": "function",
+        "function": {
+            "name": function["name"],
+            "arguments": function["arguments"],
+        },
     }
-    for message in messages:
-        if (
-            type(message) is dict
-            and message.get("role") == "user"
-            and id(message) in historical_ids
-        ):
-            _strip_user_message_images(message)
 
-    image_count = 0
-    for message in messages:
-        if type(message) is not dict or message.get("role") != "user":
-            continue
+
+def _canonical_message(
+    message: object, *, strip_images: bool
+) -> tuple[dict[str, Any], int]:
+    if not isinstance(message, dict):
+        raise ValueError("every message must be a dictionary")
+    role = message.get("role")
+    if role == "system":
+        if (
+            type(message) is not dict
+            or set(message) != {"role", "content"}
+            or type(message.get("content")) is not str
+        ):
+            raise ValueError("system messages must use the exact pinned schema")
+        return {"role": "system", "content": message["content"]}, 0
+    if role == "user":
+        if set(message) != {"role", "content"}:
+            raise ValueError("user messages must use the exact pinned schema")
         content = message.get("content")
         if type(content) is str:
-            continue
-        if type(content) is not list:
-            raise ValueError("outbound user content must be text or an exact parts list")
-        image_count += sum(_validated_image_part(part) for part in content)
-    if image_count != 1:
-        raise ValueError(
-            f"Stage 1 outbound request requires exactly one image; found {image_count}"
+            return {"role": "user", "content": content}, 0
+        if type(content) is not list or not content:
+            raise ValueError("user content must be text or a nonempty exact parts list")
+        parts: list[dict[str, Any]] = []
+        images = 0
+        for part in content:
+            if type(part) is not dict:
+                raise ValueError("user content parts must be exact dictionaries")
+            if part.get("type") == "text":
+                if set(part) != {"type", "text"} or type(part.get("text")) is not str:
+                    raise ValueError("text parts must use the exact pinned schema")
+                parts.append({"type": "text", "text": part["text"]})
+            elif part.get("type") == "image_url":
+                image = _canonical_image_part(part)
+                images += 1
+                if not strip_images:
+                    parts.append(image)
+            else:
+                raise ValueError("unknown or alternative user content part type")
+        if not parts:
+            raise ValueError("user content cannot become empty after image stripping")
+        return {"role": "user", "content": parts}, images
+    if role == "assistant":
+        allowed = {"role", "content", "reasoning", "tool_calls"}
+        if type(message) is not dict or not set(message) <= allowed or set(message) == {"role"}:
+            raise ValueError("assistant messages must use the exact pinned schema")
+        result: dict[str, Any] = {"role": "assistant"}
+        if "reasoning" in message:
+            if type(message["reasoning"]) is not str:
+                raise ValueError("assistant reasoning must be exact text")
+            result["reasoning"] = message["reasoning"]
+        if "content" in message:
+            if message["content"] is not None and type(message["content"]) is not str:
+                raise ValueError("assistant content must be text or null")
+            result["content"] = message["content"]
+        if "tool_calls" in message:
+            if type(message["tool_calls"]) is not list or not message["tool_calls"]:
+                raise ValueError("assistant tool_calls must be a nonempty exact list")
+            result["tool_calls"] = [
+                _canonical_tool_call(call) for call in message["tool_calls"]
+            ]
+        return result, 0
+    if role == "tool":
+        if (
+            type(message) is not dict
+            or set(message) != {"role", "tool_call_id", "content"}
+            or type(message.get("tool_call_id")) is not str
+            or type(message.get("content")) is not str
+        ):
+            raise ValueError("tool messages must use the exact pinned schema")
+        return {
+            "role": "tool",
+            "tool_call_id": message["tool_call_id"],
+            "content": message["content"],
+        }, 0
+    raise ValueError("message role is not part of the pinned schema")
+
+
+def _canonical_outbound_messages(
+    messages: object,
+    *,
+    active_turn_token: str,
+    expected_images: int,
+) -> list[dict[str, Any]]:
+    if type(messages) is not list:
+        raise ValueError("messages must be an exact list")
+    if type(active_turn_token) is not str or not active_turn_token:
+        raise ValueError("active user marker is unavailable")
+    if type(expected_images) is not int or expected_images not in {0, 1}:
+        raise ValueError("expected image count must be exactly zero or one")
+    active_indexes = [
+        index
+        for index, message in enumerate(messages)
+        if isinstance(message, _ActiveUserMessage)
+        and getattr(message, "turn_token", None) == active_turn_token
+    ]
+    if len(active_indexes) != 1:
+        raise ValueError("exactly one marked current user message is required")
+    active_index = active_indexes[0]
+    outbound: list[dict[str, Any]] = []
+    active_image_count = 0
+    for index, message in enumerate(messages):
+        canonical, images = _canonical_message(
+            message,
+            strip_images=index < active_index,
         )
+        outbound.append(canonical)
+        if index == active_index:
+            active_image_count = images
+        elif index > active_index and images:
+            raise ValueError("non-active current-turn messages cannot contain images")
+    if active_image_count != expected_images:
+        raise ValueError(
+            "Stage 1 outbound request image count mismatch: "
+            f"expected {expected_images} images; found {active_image_count}"
+        )
+    return outbound
+
+
+def _canonical_persistent_history(messages: object) -> list[dict[str, Any]]:
+    if type(messages) is not list:
+        raise ValueError("messages must be an exact list")
+    return [
+        _canonical_message(message, strip_images=True)[0] for message in messages
+    ]
 
 
 def prepare_tool_calls(
@@ -1415,6 +1526,19 @@ def install(
     else:
         context.context = replacement
     dispatch_type = getattr(tool_agent_module, "_ToolDispatchResult")
+    image_mode_probe = getattr(
+        tool_agent_module, "current_grid_image_enabled", None
+    )
+
+    def expected_request_images() -> int:
+        if not callable(image_mode_probe):
+            raise RuntimeError("pinned current_grid_image_enabled() is unavailable")
+        enabled = image_mode_probe()
+        if type(enabled) is not bool:
+            raise RuntimeError(
+                "pinned current_grid_image_enabled() must return an exact boolean"
+            )
+        return 1 if enabled else 0
 
     def dispatch_error(message: str) -> Any:
         return dispatch_type(
@@ -1477,17 +1601,19 @@ def install(
             # This virtual seam is called by the pinned harness immediately
             # before it assigns `_history_messages`.  Strip the now-finished
             # active image here, not after the next request has been built.
-            _strip_all_user_images(messages)
-            history = super()._persistent_history_messages(messages, **kwargs)
-            _strip_all_user_images(history)
-            return history
+            canonical = _canonical_persistent_history(messages)
+            history = super()._persistent_history_messages(canonical, **kwargs)
+            return _canonical_persistent_history(history)
 
         def _chat_completion(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
             state = getattr(self, "_stage1_session_state", None)
             if state is not None and state.initialized and state.current_turn is not None:
-                _prepare_single_active_image(
+                messages = _canonical_outbound_messages(
                     messages,
-                    getattr(self, "_history_messages", []),
+                    active_turn_token=getattr(
+                        self, "_stage1_active_user_token", ""
+                    ),
+                    expected_images=expected_request_images(),
                 )
             if kwargs.get("tools") is None:
                 return super()._chat_completion(messages, **kwargs)
@@ -1634,6 +1760,7 @@ def install(
             self._stage1_pending_attempt = None
             self._stage1_pending_status = None
             self._stage1_active_attempt_index = None
+            self._stage1_active_user_token = secrets.token_hex(16)
             state.current_turn = _new_turn(state)
             context.append_event(
                 state,
@@ -1688,12 +1815,27 @@ def install(
                 raise
             finally:
                 try:
-                    _strip_all_user_images(getattr(self, "_history_messages", []))
+                    self._history_messages = _canonical_persistent_history(
+                        getattr(self, "_history_messages", [])
+                    )
                 except Exception:
                     _mark_invalid(context, state, "history_image_persistence")
                     raise
                 finally:
+                    self._stage1_active_user_token = None
                     state.current_turn = None
+
+        def _build_user_message(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            message = super()._build_user_message(*args, **kwargs)
+            state = getattr(self, "_stage1_session_state", None)
+            if state is None or state.current_turn is None:
+                return message
+            token = getattr(self, "_stage1_active_user_token", None)
+            if type(token) is not str or not token:
+                raise RuntimeError("Stage 1 active user marker is unavailable")
+            if type(message) is not dict:
+                raise ValueError("pinned user message must be an exact dictionary")
+            return _ActiveUserMessage(message, token)
 
         def _build_user_prompt(self, *args: Any, **kwargs: Any) -> str:
             # Clear before the base renderer runs: filtering after rendering is
