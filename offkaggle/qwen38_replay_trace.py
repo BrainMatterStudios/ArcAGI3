@@ -1331,65 +1331,438 @@ def validate_response_diagnostics_v1(value: object) -> dict[str, object]:
     return json.loads(_canonical_json_bytes(value))
 
 
-def _action_name_is_bound(trees: list[ast.AST]) -> bool:
-    """Conservatively reject any syntax that can shadow the harness action."""
-    for tree in trees:
-        for node in ast.walk(tree):
-            if (isinstance(node, ast.Name) and node.id == "action"
-                    and isinstance(node.ctx, (ast.Store, ast.Del))):
-                return True
-            if isinstance(node, ast.arg) and node.arg == "action":
-                return True
-            if (type(node).__name__ in {"TypeVar", "ParamSpec", "TypeVarTuple"}
-                    and getattr(node, "name", None) == "action"):
-                return True
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if node.name == "action":
-                    return True
-            if isinstance(node, ast.alias):
-                if node.name == "*":
-                    return True
-                bound = node.asname or node.name.split(".", 1)[0]
-                if bound == "action":
-                    return True
-            if isinstance(node, ast.ExceptHandler) and node.name == "action":
-                return True
-            if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == "action":
-                return True
-            if isinstance(node, ast.MatchMapping) and node.rest == "action":
-                return True
-    return False
-
-
 def _module_scope_action_call_present(trees: list[ast.AST]) -> bool:
-    """Find bare action calls while excluding locally executed code scopes."""
-    class Visitor(ast.NodeVisitor):
-        found = False
+    """Find an unshadowed bare action call in module execution order."""
+    def eager_comprehension_binds_action(
+        node: ast.AST, *, consume_generator: bool = False,
+    ) -> bool:
+        class EscapeVisitor(ast.NodeVisitor):
+            found = False
 
-        def visit_Call(self, node: ast.Call) -> None:  # noqa: N802
-            if (isinstance(node.func, ast.Name)
-                    and node.func.id == "action"):
-                self.found = True
-            self.generic_visit(node)
+            def visit_NamedExpr(self, current: ast.NamedExpr) -> None:  # noqa: N802
+                if isinstance(current.target, ast.Name) and current.target.id == "action":
+                    self.found = True
+                self.visit(current.value)
 
-        def visit_FunctionDef(self, _node: ast.FunctionDef) -> None:  # noqa: N802
-            return
+            def visit_Lambda(self, current: ast.Lambda) -> None:  # noqa: N802
+                for default in current.args.defaults:
+                    self.visit(default)
+                for default in current.args.kw_defaults:
+                    if default is not None:
+                        self.visit(default)
 
-        def visit_AsyncFunctionDef(  # noqa: N802
-            self, _node: ast.AsyncFunctionDef,
-        ) -> None:
-            return
+            def visit_GeneratorExp(self, current: ast.GeneratorExp) -> None:  # noqa: N802
+                if current.generators:
+                    self.visit(current.generators[0].iter)
 
-        def visit_Lambda(self, _node: ast.Lambda) -> None:  # noqa: N802
-            return
+        visitor = EscapeVisitor()
+        if isinstance(node, ast.GeneratorExp) and consume_generator:
+            visitor.visit(node.elt)
+            for generator in node.generators:
+                visitor.visit(generator.iter)
+                for condition in generator.ifs:
+                    visitor.visit(condition)
+        else:
+            visitor.visit(node)
+        return visitor.found
 
-        def visit_ClassDef(self, _node: ast.ClassDef) -> None:  # noqa: N802
-            return
+    def class_body_binds_module_action(
+        node: ast.ClassDef, *, postponed_annotations: bool,
+    ) -> bool:
+        class ClassVisitor(ast.NodeVisitor):
+            global_declared = False
+            binding_present = False
+            nested_escape = False
 
-    visitor = Visitor()
+            def visit_Global(self, current: ast.Global) -> None:  # noqa: N802
+                if "action" in current.names:
+                    self.global_declared = True
+
+            def visit_Name(self, current: ast.Name) -> None:  # noqa: N802
+                if (current.id == "action"
+                        and isinstance(current.ctx, (ast.Store, ast.Del))):
+                    self.binding_present = True
+
+            def visit_alias(self, current: ast.alias) -> None:
+                bound = current.asname or current.name.split(".", 1)[0]
+                if current.name == "*" or bound == "action":
+                    self.binding_present = True
+
+            def visit_FunctionDef(self, current: ast.FunctionDef) -> None:  # noqa: N802
+                if current.name == "action":
+                    self.binding_present = True
+                for decorator in current.decorator_list:
+                    self.visit(decorator)
+                for default in current.args.defaults:
+                    self.visit(default)
+                for default in current.args.kw_defaults:
+                    if default is not None:
+                        self.visit(default)
+                if not postponed_annotations:
+                    for argument in (
+                        *current.args.posonlyargs, *current.args.args,
+                        *current.args.kwonlyargs,
+                    ):
+                        if argument.annotation is not None:
+                            self.visit(argument.annotation)
+                    if (current.args.vararg is not None
+                            and current.args.vararg.annotation is not None):
+                        self.visit(current.args.vararg.annotation)
+                    if (current.args.kwarg is not None
+                            and current.args.kwarg.annotation is not None):
+                        self.visit(current.args.kwarg.annotation)
+                    if current.returns is not None:
+                        self.visit(current.returns)
+
+            visit_AsyncFunctionDef = visit_FunctionDef  # noqa: N815
+
+            def visit_ClassDef(self, current: ast.ClassDef) -> None:  # noqa: N802
+                if current.name == "action":
+                    self.binding_present = True
+                for decorator in current.decorator_list:
+                    self.visit(decorator)
+                for base in current.bases:
+                    self.visit(base)
+                for keyword in current.keywords:
+                    self.visit(keyword.value)
+                if class_body_binds_module_action(
+                    current, postponed_annotations=postponed_annotations,
+                ):
+                    self.nested_escape = True
+
+            def visit_Lambda(self, current: ast.Lambda) -> None:  # noqa: N802
+                for default in current.args.defaults:
+                    self.visit(default)
+                for default in current.args.kw_defaults:
+                    if default is not None:
+                        self.visit(default)
+
+            def visit_AnnAssign(self, current: ast.AnnAssign) -> None:  # noqa: N802
+                if current.value is None:
+                    if not isinstance(current.target, ast.Name):
+                        self.visit(current.target)
+                else:
+                    self.visit(current.value)
+                    self.visit(current.target)
+                if not postponed_annotations:
+                    self.visit(current.annotation)
+
+            def visit_ExceptHandler(self, current: ast.ExceptHandler) -> None:  # noqa: N802
+                if current.name == "action":
+                    self.binding_present = True
+                self.generic_visit(current)
+
+            def visit_MatchAs(self, current: ast.MatchAs) -> None:  # noqa: N802
+                if current.name == "action":
+                    self.binding_present = True
+                self.generic_visit(current)
+
+            def visit_MatchStar(self, current: ast.MatchStar) -> None:  # noqa: N802
+                if current.name == "action":
+                    self.binding_present = True
+
+            def visit_MatchMapping(self, current: ast.MatchMapping) -> None:  # noqa: N802
+                if current.rest == "action":
+                    self.binding_present = True
+                self.generic_visit(current)
+
+            def visit_ListComp(self, _current: ast.ListComp) -> None:  # noqa: N802
+                return
+
+            visit_SetComp = visit_ListComp  # noqa: N815
+            visit_DictComp = visit_ListComp  # noqa: N815
+            visit_GeneratorExp = visit_ListComp  # noqa: N815
+
+        visitor = ClassVisitor()
+        for statement in node.body:
+            visitor.visit(statement)
+        return visitor.nested_escape or (
+            visitor.global_declared and visitor.binding_present)
+
+    class Analyzer:
+        def __init__(self) -> None:
+            self.bound = False
+            self.found = False
+            self.postponed_annotations = False
+
+        def bind_target(self, node: ast.AST | None) -> None:
+            if node is None:
+                return
+            if isinstance(node, ast.Name):
+                if node.id == "action":
+                    self.bound = True
+                return
+            if isinstance(node, (ast.Tuple, ast.List)):
+                for element in node.elts:
+                    self.bind_target(element)
+                return
+            if isinstance(node, ast.Starred):
+                self.bind_target(node.value)
+                return
+            if isinstance(node, ast.Attribute):
+                self.scan_expr(node.value)
+                return
+            if isinstance(node, ast.Subscript):
+                self.scan_expr(node.value)
+                self.scan_expr(node.slice)
+
+        def scan_arguments(self, arguments: ast.arguments) -> None:
+            for default in arguments.defaults:
+                self.scan_expr(default)
+            for default in arguments.kw_defaults:
+                self.scan_expr(default)
+
+        def scan_expr(self, node: ast.AST | None) -> None:
+            if node is None:
+                return
+            if isinstance(node, ast.Call):
+                direct = (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id == "action"
+                    and not self.bound)
+                self.scan_expr(node.func)
+                for argument in node.args:
+                    self.scan_expr(argument)
+                for keyword in node.keywords:
+                    self.scan_expr(keyword.value)
+                if any(
+                    isinstance(argument, ast.GeneratorExp)
+                    and eager_comprehension_binds_action(
+                        argument, consume_generator=True)
+                    for argument in (
+                        *node.args, *(keyword.value for keyword in node.keywords))
+                ):
+                    # An arbitrary callee can synchronously consume a generator.
+                    # Fail closed instead of claiming native action evidence.
+                    self.bound = True
+                if direct:
+                    self.found = True
+                return
+            if isinstance(node, ast.Compare):
+                self.scan_expr(node.left)
+                for operator, comparator in zip(node.ops, node.comparators):
+                    if isinstance(operator, (ast.In, ast.NotIn)):
+                        self.scan_consumed_iterable(comparator)
+                    else:
+                        self.scan_expr(comparator)
+                return
+            if isinstance(node, ast.Starred):
+                self.scan_consumed_iterable(node.value)
+                return
+            if isinstance(node, ast.NamedExpr):
+                self.scan_expr(node.value)
+                self.bind_target(node.target)
+                return
+            if isinstance(node, ast.Lambda):
+                self.scan_arguments(node.args)
+                return
+            if isinstance(node, ast.IfExp):
+                self.scan_expr(node.test)
+                incoming = self.bound
+                body_bound = self.scan_expr_branch(node.body, incoming)
+                else_bound = self.scan_expr_branch(node.orelse, incoming)
+                self.bound = body_bound or else_bound
+                return
+            if isinstance(node, ast.Dict):
+                for key, value in zip(node.keys, node.values):
+                    self.scan_expr(key)
+                    self.scan_expr(value)
+                return
+            if isinstance(node, (ast.ListComp, ast.SetComp)):
+                if node.generators:
+                    self.scan_consumed_iterable(node.generators[0].iter)
+                if eager_comprehension_binds_action(node):
+                    self.bound = True
+                return
+            if isinstance(node, ast.DictComp):
+                if node.generators:
+                    self.scan_consumed_iterable(node.generators[0].iter)
+                if eager_comprehension_binds_action(node):
+                    self.bound = True
+                return
+            if isinstance(node, ast.GeneratorExp):
+                if node.generators:
+                    self.scan_expr(node.generators[0].iter)
+                return
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.expr):
+                    self.scan_expr(child)
+
+        def scan_consumed_iterable(self, node: ast.AST | None) -> None:
+            """Scan syntax that necessarily or possibly consumes a generator."""
+            self.scan_expr(node)
+            if (isinstance(node, ast.GeneratorExp)
+                    and eager_comprehension_binds_action(
+                        node, consume_generator=True)):
+                self.bound = True
+
+        def scan_expr_branch(self, node: ast.expr, incoming: bool) -> bool:
+            saved = self.bound
+            self.bound = incoming
+            self.scan_expr(node)
+            result = self.bound
+            self.bound = saved
+            return result
+
+        def scan_block_branch(self, body: list[ast.stmt], incoming: bool) -> bool:
+            saved = self.bound
+            self.bound = incoming
+            self.scan_block(body)
+            result = self.bound
+            self.bound = saved
+            return result
+
+        def bind_pattern(self, node: ast.AST | None) -> None:
+            if node is None:
+                return
+            if isinstance(node, (ast.MatchAs, ast.MatchStar)):
+                if node.name == "action":
+                    self.bound = True
+            elif isinstance(node, ast.MatchMapping) and node.rest == "action":
+                self.bound = True
+            for child in ast.iter_child_nodes(node):
+                self.bind_pattern(child)
+
+        def scan_definition(self, node) -> None:
+            for decorator in node.decorator_list:
+                self.scan_expr(decorator)
+            self.scan_arguments(node.args)
+            if not self.postponed_annotations:
+                for argument in (
+                    *node.args.posonlyargs, *node.args.args,
+                    *node.args.kwonlyargs,
+                ):
+                    self.scan_expr(argument.annotation)
+                if node.args.vararg is not None:
+                    self.scan_expr(node.args.vararg.annotation)
+                if node.args.kwarg is not None:
+                    self.scan_expr(node.args.kwarg.annotation)
+                self.scan_expr(node.returns)
+            if node.name == "action":
+                self.bound = True
+
+        def scan_stmt(self, node: ast.stmt) -> None:
+            if isinstance(node, ast.Expr):
+                self.scan_expr(node.value)
+            elif isinstance(node, ast.Assign):
+                if (isinstance(node.value, ast.GeneratorExp)
+                        and any(isinstance(target, (ast.Tuple, ast.List))
+                                for target in node.targets)):
+                    self.scan_consumed_iterable(node.value)
+                else:
+                    self.scan_expr(node.value)
+                for target in node.targets:
+                    self.bind_target(target)
+            elif isinstance(node, ast.AnnAssign):
+                if node.value is None:
+                    if not isinstance(node.target, ast.Name):
+                        self.bind_target(node.target)
+                else:
+                    self.scan_expr(node.value)
+                    self.bind_target(node.target)
+                if not self.postponed_annotations:
+                    self.scan_expr(node.annotation)
+            elif isinstance(node, ast.AugAssign):
+                self.scan_expr(node.target)
+                self.scan_expr(node.value)
+                self.bind_target(node.target)
+            elif isinstance(node, ast.Delete):
+                for target in node.targets:
+                    self.bind_target(target)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.scan_definition(node)
+            elif isinstance(node, ast.ClassDef):
+                for decorator in node.decorator_list:
+                    self.scan_expr(decorator)
+                for base in node.bases:
+                    self.scan_expr(base)
+                for keyword in node.keywords:
+                    self.scan_expr(keyword.value)
+                if class_body_binds_module_action(
+                    node, postponed_annotations=self.postponed_annotations,
+                ):
+                    self.bound = True
+                if node.name == "action":
+                    self.bound = True
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    name = alias.asname or alias.name.split(".", 1)[0]
+                    if alias.name == "*" or name == "action":
+                        self.bound = True
+                if (isinstance(node, ast.ImportFrom)
+                        and node.module == "__future__"
+                        and any(alias.name == "annotations" for alias in node.names)):
+                    self.postponed_annotations = True
+            elif isinstance(node, ast.If):
+                self.scan_expr(node.test)
+                incoming = self.bound
+                body_bound = self.scan_block_branch(node.body, incoming)
+                else_bound = self.scan_block_branch(node.orelse, incoming)
+                self.bound = body_bound or else_bound
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                self.scan_consumed_iterable(node.iter)
+                incoming = self.bound
+                self.bind_target(node.target)
+                self.scan_block(node.body)
+                loop_bound = self.bound
+                self.bound = incoming or loop_bound
+                self.scan_block(node.orelse)
+            elif isinstance(node, ast.While):
+                self.scan_expr(node.test)
+                incoming = self.bound
+                loop_bound = self.scan_block_branch(node.body, incoming)
+                self.bound = incoming or loop_bound
+                self.scan_block(node.orelse)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    self.scan_expr(item.context_expr)
+                    self.bind_target(item.optional_vars)
+                self.scan_block(node.body)
+            elif isinstance(node, (ast.Try, ast.TryStar)):
+                incoming = self.bound
+                body_bound = self.scan_block_branch(node.body, incoming)
+                merged = body_bound
+                for handler in node.handlers:
+                    self.bound = incoming or body_bound
+                    self.scan_expr(handler.type)
+                    if handler.name == "action":
+                        self.bound = True
+                    self.scan_block(handler.body)
+                    merged = merged or self.bound
+                self.bound = body_bound
+                self.scan_block(node.orelse)
+                merged = merged or self.bound
+                self.bound = merged
+                self.scan_block(node.finalbody)
+            elif isinstance(node, ast.Match):
+                self.scan_expr(node.subject)
+                incoming = self.bound
+                merged = incoming
+                for case in node.cases:
+                    self.bound = incoming
+                    self.bind_pattern(case.pattern)
+                    self.scan_expr(case.guard)
+                    self.scan_block(case.body)
+                    merged = merged or self.bound
+                self.bound = merged
+            elif type(node).__name__ == "TypeAlias":
+                self.bind_target(node.name)
+            else:
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, ast.expr):
+                        self.scan_expr(child)
+
+        def scan_block(self, body: list[ast.stmt]) -> None:
+            for statement in body:
+                self.scan_stmt(statement)
+
+    analyzer = Analyzer()
     for tree in trees:
-        visitor.visit(tree)
-    return visitor.found
+        if not isinstance(tree, ast.Module):
+            return False
+        analyzer.postponed_annotations = False
+        analyzer.scan_block(tree.body)
+    return analyzer.found
 
 
 def response_diagnostics_v1(
@@ -1441,9 +1814,7 @@ def response_diagnostics_v1(
                 trees = []
             if trees and len(trees) == call_count:
                 ast_valid = True
-                direct_action = (
-                    not _action_name_is_bound(trees)
-                    and _module_scope_action_call_present(trees))
+                direct_action = _module_scope_action_call_present(trees)
     diagnostics = {
         "schema_version": 1,
         "text_fields_valid": text_valid,

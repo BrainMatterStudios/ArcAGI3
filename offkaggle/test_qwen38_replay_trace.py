@@ -1166,7 +1166,7 @@ def test_real_process_capture_all_uses_one_signed_session_for_all_120_rows(
     assert len({row["record"]["session_id"] for row in records}) == 1
     assert {row["record"]["outcome_class"] for row in records} == {"parse_error"}
     assert response_count == 120
-    assert persistence_count == 242
+    assert persistence_count == 243
 
 
 def _request_for_order(manifest: dict[str, object], order_index: int) -> dict[str, object]:

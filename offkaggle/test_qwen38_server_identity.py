@@ -414,6 +414,225 @@ def test_server_finalizes_only_exact_attempt_ledger_once(
     assert denied == [(409, b'{"error":"replay rejected"}', "application/json")]
 
 
+@pytest.mark.parametrize(
+    ("method", "body", "content_lengths", "transfer_encoding", "challenge"),
+    [
+        ("GET", b"", ["0"], None, None),
+        ("PUT", b"", ["0"], None, None),
+        ("DELETE", b"", ["0"], None, None),
+        ("PATCH", b"", ["0"], None, None),
+        ("HEAD", b"", ["0"], None, None),
+        ("OPTIONS", b"", ["0"], None, None),
+        ("BREW", b"", ["0"], None, None),
+        ("POST", b"not-empty", [str(len(b"not-empty"))], None, None),
+        ("POST", b"", ["malformed"], None, None),
+        ("POST", b"", [], None, None),
+        ("POST", b"", ["+0"], None, None),
+        ("POST", b"", ["00"], None, None),
+        ("POST", b"", [" 0"], None, None),
+        ("POST", b"", ["0", "0"], None, None),
+        ("POST", b"chunked", [], "chunked", None),
+        ("POST", b"", ["0"], None, "x"),
+    ],
+    ids=[
+        "get", "put", "delete", "patch", "head", "options", "extension-method",
+        "nonempty-body", "bad-content-length", "missing-content-length",
+        "plus-zero-content-length", "double-zero-content-length",
+        "space-content-length", "duplicate-content-length", "chunked-body",
+        "unrelated-malformed-challenge",
+    ],
+)
+def test_attributable_malformed_finalize_durably_poisons_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    method: str, body: bytes, content_lengths: list[str],
+    transfer_encoding: str | None, challenge: str | None,
+) -> None:
+    serve = _load(
+        f"qwen38_malformed_finalize_{method}_{len(body)}_"
+        f"{len(content_lengths)}_{transfer_encoding}_{challenge}",
+        "modal_vllm_serve_qwen38.py")
+    ledger = tmp_path / "ledger"
+    monkeypatch.setenv("ARC3_REPLAY_CHALLENGE_LEDGER", str(ledger))
+    identity = _identity()
+    raw_challenge = "a" * 64
+    challenge_sha256 = hashlib.sha256(bytes.fromhex(raw_challenge)).hexdigest()
+    identity_handler, replies = _handler(
+        serve, "token", identity, authorization="Bearer token",
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=lambda: None,
+    )
+    identity_handler.headers.update({
+        "X-ARC3-Run-Challenge": raw_challenge,
+        "X-ARC3-Manifest-SHA256": "b" * 64,
+        "X-ARC3-Server-Identity-SHA256": canonical_json_sha256(identity),
+    })
+    identity_handler._handle()
+    session_encoded = replies[0][4]
+    state_path = ledger / f"challenge-{challenge_sha256}.json"
+    state = json.loads(state_path.read_text())
+    state.update(attempts=120, successes=120, errors=0, next_sequence=120)
+    state_path.write_bytes(receipt_crypto.canonical_bytes(state))
+
+    malformed, first_output = _handler(
+        serve, "token", identity, authorization="Bearer token",
+        path="/v1/replay/finalize", method=method, body=body,
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=lambda: None,
+    )
+    malformed.headers["X-ARC3-Replay-Session"] = session_encoded
+    if content_lengths:
+        malformed.headers["Content-Length"] = content_lengths[0]
+    else:
+        malformed.headers.pop("Content-Length", None)
+    if transfer_encoding is not None:
+        malformed.headers["Transfer-Encoding"] = transfer_encoding
+    if challenge is not None:
+        malformed.headers["X-ARC3-Replay-Challenge"] = challenge
+
+    class Headers(dict):
+        def get_all(self, name, failobj=None):
+            if name.casefold() == "content-length":
+                return content_lengths or failobj
+            value = self.get(name)
+            return [value] if value is not None else failobj
+
+    malformed.headers = Headers(malformed.headers)
+    getattr(malformed, f"do_{method}")()
+    assert first_output == [
+        (400, b'{"error":"invalid request"}', "application/json")]
+
+    retry, retry_output = _handler(
+        serve, "token", identity, authorization="Bearer token",
+        path="/v1/replay/finalize", method="POST", body=b"",
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=lambda: None,
+    )
+    retry.headers["X-ARC3-Replay-Session"] = session_encoded
+    retry._handle()
+    assert retry_output == [
+        (409, b'{"error":"replay rejected"}', "application/json")]
+    poisoned = json.loads(state_path.read_text())
+    assert poisoned["finalize_attempted"] is True
+    assert poisoned["finalized"] is False
+
+
+def test_finalize_attempt_persistence_failure_quarantines_handler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve = _load("qwen38_finalize_persistence", "modal_vllm_serve_qwen38.py")
+    ledger = tmp_path / "ledger"
+    monkeypatch.setenv("ARC3_REPLAY_CHALLENGE_LEDGER", str(ledger))
+    identity = _identity()
+    persistence_calls = 0
+
+    def persist() -> None:
+        nonlocal persistence_calls
+        persistence_calls += 1
+        if persistence_calls > 1:
+            raise RuntimeError("volume unavailable")
+
+    raw_challenge = "c" * 64
+    challenge_sha256 = hashlib.sha256(bytes.fromhex(raw_challenge)).hexdigest()
+    identity_handler, replies = _handler(
+        serve, "token", identity, authorization="Bearer token",
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=persist,
+    )
+    identity_handler.headers.update({
+        "X-ARC3-Run-Challenge": raw_challenge,
+        "X-ARC3-Manifest-SHA256": "d" * 64,
+        "X-ARC3-Server-Identity-SHA256": canonical_json_sha256(identity),
+    })
+    identity_handler._handle()
+    session_encoded = replies[0][4]
+    state_path = ledger / f"challenge-{challenge_sha256}.json"
+    state = json.loads(state_path.read_text())
+    state.update(attempts=120, successes=120, errors=0, next_sequence=120)
+    state_path.write_bytes(receipt_crypto.canonical_bytes(state))
+
+    finalize, output = _handler(
+        serve, "token", identity, authorization="Bearer token",
+        path="/v1/replay/finalize", method="POST", body=b"",
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=persist,
+        handler_class=type(identity_handler),
+    )
+    finalize.headers["X-ARC3-Replay-Session"] = session_encoded
+    finalize._handle()
+    assert output == [(502, b'{"error":"upstream unavailable"}', "application/json")]
+    failed_state = json.loads(state_path.read_text())
+    assert failed_state["finalize_attempted"] is True
+    assert failed_state["finalized"] is False
+
+    retry, denied = _handler(
+        serve, "token", identity, authorization="Bearer token",
+        path="/v1/replay/finalize", method="POST", body=b"",
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=persist,
+        handler_class=type(identity_handler),
+    )
+    retry.headers["X-ARC3-Replay-Session"] = session_encoded
+    retry._handle()
+    assert denied == [(503, b'{"error":"service unavailable"}', "application/json")]
+
+
+def test_finalize_local_ledger_write_failure_quarantines_handler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve = _load("qwen38_finalize_local_write", "modal_vllm_serve_qwen38.py")
+    ledger = tmp_path / "ledger"
+    monkeypatch.setenv("ARC3_REPLAY_CHALLENGE_LEDGER", str(ledger))
+    identity = _identity()
+    raw_challenge = "e" * 64
+    challenge_sha256 = hashlib.sha256(bytes.fromhex(raw_challenge)).hexdigest()
+    identity_handler, replies = _handler(
+        serve, "token", identity, authorization="Bearer token",
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=lambda: None,
+    )
+    identity_handler.headers.update({
+        "X-ARC3-Run-Challenge": raw_challenge,
+        "X-ARC3-Manifest-SHA256": "f" * 64,
+        "X-ARC3-Server-Identity-SHA256": canonical_json_sha256(identity),
+    })
+    identity_handler._handle()
+    session_encoded = replies[0][4]
+    state_path = ledger / f"challenge-{challenge_sha256}.json"
+    state = json.loads(state_path.read_text())
+    state.update(attempts=120, successes=120, errors=0, next_sequence=120)
+    state_path.write_bytes(receipt_crypto.canonical_bytes(state))
+    real_ftruncate = serve.os.ftruncate
+    failures = 0
+
+    def fail_first_ftruncate(fd: int, length: int) -> None:
+        nonlocal failures
+        failures += 1
+        if failures == 1:
+            raise OSError("local ledger unavailable")
+        real_ftruncate(fd, length)
+
+    monkeypatch.setattr(serve.os, "ftruncate", fail_first_ftruncate)
+    handler_class = type(identity_handler)
+    finalize, output = _handler(
+        serve, "token", identity, authorization="Bearer token",
+        path="/v1/replay/finalize", method="POST", body=b"",
+        handler_class=handler_class,
+    )
+    finalize.headers["X-ARC3-Replay-Session"] = session_encoded
+    finalize._handle()
+    assert output == [(502, b'{"error":"upstream unavailable"}', "application/json")]
+    assert json.loads(state_path.read_text())["finalize_attempted"] is False
+
+    retry, denied = _handler(
+        serve, "token", identity, authorization="Bearer token",
+        path="/v1/replay/finalize", method="POST", body=b"",
+        handler_class=handler_class,
+    )
+    retry.headers["X-ARC3-Replay-Session"] = session_encoded
+    retry._handle()
+    assert denied == [(503, b'{"error":"service unavailable"}', "application/json")]
+
+
 def test_non_2xx_durably_poisons_retry_and_finalization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -481,6 +700,7 @@ def test_non_2xx_durably_poisons_retry_and_finalization(
         "attempts": 1,
         "successes": 0,
         "errors": 1,
+        "finalize_attempted": False,
         "finalized": False,
     }
     assert request_handler() == [

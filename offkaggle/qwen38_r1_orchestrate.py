@@ -14,11 +14,26 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 
 from offkaggle.qwen38_r1_capture import prepare_capture_bundle_v1
 
 
 _URL = re.compile(r"https://[a-zA-Z0-9-]+(?:--[a-zA-Z0-9-]+)?\.modal\.run")
+_EXPECTED_MODEL_ID = "Qwen/Qwen3.8-27B-FP8"
+_STARTUP_BUDGET_S = 45 * 60
+_READINESS_ATTEMPT_TIMEOUT_S = 5.0
+_READINESS_POLL_INTERVAL_S = 2.0
+_MAX_MODELS_RESPONSE_BYTES = 64 * 1024
+
+
+class _RejectRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_READINESS_OPENER = urllib.request.build_opener(_RejectRedirects())
 
 
 def _write_pipe(value: str) -> int:
@@ -158,6 +173,105 @@ def _read_modal_endpoint(
     raise TimeoutError("modal serve did not publish an endpoint")
 
 
+def _model_response_state(body: bytes) -> str:
+    """Return ready, retry, or mismatch without exposing response contents."""
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON member")
+            result[key] = value
+        return result
+
+    try:
+        payload = json.loads(
+            body.decode("utf-8"),
+            parse_constant=lambda _value: (_ for _ in ()).throw(ValueError()),
+            object_pairs_hook=unique_object,
+        )
+    except (UnicodeError, ValueError):
+        return "retry"
+    if not isinstance(payload, dict):
+        return "retry"
+    models = payload.get("data")
+    if not isinstance(models, list) or not models:
+        return "retry"
+    if len(models) != 1:
+        return "mismatch"
+    model = models[0]
+    if not isinstance(model, dict) or not isinstance(model.get("id"), str):
+        return "retry"
+    return "ready" if model["id"] == _EXPECTED_MODEL_ID else "mismatch"
+
+
+def _open_readiness_response(request, *, timeout: float):
+    return _READINESS_OPENER.open(request, timeout=timeout)
+
+
+def _readiness_attempt(
+    request: urllib.request.Request, models_url: str, *, timeout_s: float,
+) -> str:
+    """Run one complete network attempt under a hard caller-side wall clock."""
+    outcomes: queue.Queue[str] = queue.Queue(maxsize=1)
+
+    def fetch() -> None:
+        state = "retry"
+        try:
+            with _open_readiness_response(request, timeout=timeout_s) as response:
+                if response.geturl() != models_url:
+                    state = "redirect"
+                elif response.status == 200:
+                    body = response.read(_MAX_MODELS_RESPONSE_BYTES + 1)
+                    if len(body) <= _MAX_MODELS_RESPONSE_BYTES:
+                        state = _model_response_state(body)
+        except urllib.error.HTTPError as error:
+            if 300 <= error.code < 400:
+                state = "redirect"
+        except Exception:  # noqa: BLE001 - network failures are retryable
+            pass
+        outcomes.put_nowait(state)
+
+    threading.Thread(target=fetch, daemon=True).start()
+    try:
+        return outcomes.get(timeout=timeout_s)
+    except queue.Empty:
+        raise TimeoutError("model readiness attempt expired") from None
+
+
+def _wait_for_model_ready(
+    process: subprocess.Popen[str], endpoint: str, *, deadline: float,
+) -> None:
+    """Wait for the exact served model without authenticating or binding replay."""
+    models_url = endpoint.rstrip("/") + "/models"
+    request = urllib.request.Request(models_url, method="GET")
+    while True:
+        if process.poll() is not None:
+            raise RuntimeError("modal serve exited during model readiness")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("model readiness deadline expired")
+
+        attempt_timeout = min(_READINESS_ATTEMPT_TIMEOUT_S, remaining)
+        try:
+            state = _readiness_attempt(
+                request, models_url, timeout_s=attempt_timeout)
+        except TimeoutError:
+            raise TimeoutError("model readiness attempt expired") from None
+
+        if process.poll() is not None:
+            raise RuntimeError("modal serve exited during model readiness")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("model readiness deadline expired")
+        if state == "ready":
+            return
+        if state == "mismatch":
+            raise RuntimeError("model readiness identity mismatch")
+        if state == "redirect":
+            raise RuntimeError("model readiness redirect rejected")
+        time.sleep(min(_READINESS_POLL_INTERVAL_S, remaining))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run one signed Qwen3.8 R1 capture")
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -177,6 +291,7 @@ def main(argv: list[str] | None = None) -> int:
         "ARC3_R1_BEARER_TOKEN": bearer,
     })
     try:
+        startup_deadline = time.monotonic() + _STARTUP_BUDGET_S
         run.process = subprocess.Popen(
             ["modal", "serve", "-n", app_name,
              "offkaggle/modal_qwen38_r1_capture.py"],
@@ -184,7 +299,12 @@ def main(argv: list[str] | None = None) -> int:
             bufsize=1, env=modal_env,
         )
         modal_env.clear()
-        endpoint = _read_modal_endpoint(run.process, run, timeout_s=45 * 60)
+        endpoint = _read_modal_endpoint(
+            run.process, run,
+            timeout_s=max(0.0, startup_deadline - time.monotonic()),
+        )
+        _wait_for_model_ready(
+            run.process, endpoint, deadline=startup_deadline)
 
         bundle = args.output_dir / "bundle"
         trace = args.output_dir / "trace"

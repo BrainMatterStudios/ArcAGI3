@@ -446,18 +446,22 @@ def _auth_proxy_handler(
         return value
 
     def write_locked_replay_state(directory_fd: int, fd: int, state: dict[str, object]) -> None:
-        payload = _receipt_canonical_bytes(state)
-        os.lseek(fd, 0, os.SEEK_SET)
-        os.ftruncate(fd, 0)
-        offset = 0
-        while offset < len(payload):
-            written = os.write(fd, payload[offset:])
-            if written <= 0:
-                raise OSError("short replay state write")
-            offset += written
-        os.fsync(fd)
-        os.fsync(directory_fd)
-        persist_replay_state()
+        try:
+            payload = _receipt_canonical_bytes(state)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            offset = 0
+            while offset < len(payload):
+                written = os.write(fd, payload[offset:])
+                if written <= 0:
+                    raise OSError("short replay state write")
+                offset += written
+            os.fsync(fd)
+            os.fsync(directory_fd)
+            persist_replay_state()
+        except Exception:
+            durability_failed.set()
+            raise
 
     def consume_replay_challenge(challenge: str) -> str:
         """Persistently consume one identity challenge, failing closed."""
@@ -486,6 +490,11 @@ def _auth_proxy_handler(
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def __getattr__(self, name: str):
+            if name.startswith("do_") and len(name) > 3:
+                return self._handle
+            raise AttributeError(name)
 
         def log_message(self, fmt, *args):  # quiet; Modal captures stdout
             pass
@@ -519,7 +528,9 @@ def _auth_proxy_handler(
                     "/v1/identity", "/v1/chat/completions", "/v1/replay/finalize"}:
                 self._reply(503, b'{"error":"service unavailable"}')
                 return
-            replay_challenge = self.headers.get("X-ARC3-Replay-Challenge")
+            replay_challenge = (
+                self.headers.get("X-ARC3-Replay-Challenge")
+                if path_only == "/v1/identity" else None)
             if replay_challenge is not None and (
                 type(replay_challenge) is not str
                 or len(replay_challenge) != 64
@@ -592,6 +603,7 @@ def _auth_proxy_handler(
                         "attempts": 0,
                         "successes": 0,
                         "errors": 0,
+                        "finalize_attempted": False,
                         "finalized": False,
                     }
                     status = create_replay_state(challenge_sha256, state)
@@ -613,17 +625,26 @@ def _auth_proxy_handler(
                         return
                 self._reply(200, identity_body, replay_challenge=replay_challenge)
                 return
+            get_all = getattr(self.headers, "get_all", None)
+            if callable(get_all):
+                content_lengths = get_all("Content-Length", []) or []
+            else:
+                raw_content_length = self.headers.get("Content-Length")
+                content_lengths = (
+                    [] if raw_content_length is None else [raw_content_length])
             try:
-                length = int(self.headers.get("Content-Length") or 0)
+                length = int(content_lengths[0]) if len(content_lengths) == 1 else 0
             except (TypeError, ValueError):
                 length = -1
-            length_valid = 0 <= length <= 8_388_608
+            length_valid = (
+                len(content_lengths) <= 1 and 0 <= length <= 8_388_608)
             body = None
             session_header = self.headers.get("X-ARC3-Replay-Session")
             if session_header is not None:
                 is_chat = path_only == "/v1/chat/completions" and self.command == "POST"
-                is_finalize = path_only == "/v1/replay/finalize" and self.command == "POST"
-                if (not (is_chat or is_finalize)
+                is_finalize_path = path_only == "/v1/replay/finalize"
+                is_finalize = is_finalize_path and self.command == "POST"
+                if (not (is_chat or is_finalize_path)
                         or replay_public_key is None or persistence_hook is None):
                     self._reply(400, b'{"error":"invalid request"}')
                     return
@@ -677,7 +698,8 @@ def _auth_proxy_handler(
                     state = read_locked_replay_state(state_fd)
                     if (set(state) != {
                             "schema_version", "session_authority_v1", "next_sequence",
-                            "attempts", "successes", "errors", "finalized"}
+                            "attempts", "successes", "errors",
+                            "finalize_attempted", "finalized"}
                             or state.get("schema_version") != 2
                             or _receipt_canonical_bytes(state.get("session_authority_v1"))
                             != _receipt_canonical_bytes(authority)
@@ -686,13 +708,23 @@ def _auth_proxy_handler(
                             or any(state[key] < 0 for key in (
                                 "next_sequence", "attempts", "successes", "errors"))
                             or type(state.get("finalized")) is not bool
+                            or type(state.get("finalize_attempted")) is not bool
                             or state["attempts"] != state["successes"] + state["errors"]
                             or state["next_sequence"] != state["successes"]
                             or not 0 <= state["next_sequence"] <= 120):
                         self._reply(409, b'{"error":"replay rejected"}')
                         return
-                    if is_finalize:
-                        if not length_valid or length != 0:
+                    if is_finalize_path:
+                        if state["finalize_attempted"]:
+                            self._reply(409, b'{"error":"replay rejected"}')
+                            return
+                        state["finalize_attempted"] = True
+                        write_locked_replay_state(directory_fd, state_fd, state)
+                        if (not is_finalize
+                                or content_lengths != ["0"]
+                                or self.headers.get("Transfer-Encoding") is not None
+                                or self.headers.get(
+                                    "X-ARC3-Replay-Challenge") is not None):
                             self._reply(400, b'{"error":"invalid request"}')
                             return
                         if state != {
@@ -702,6 +734,7 @@ def _auth_proxy_handler(
                             "attempts": 120,
                             "successes": 120,
                             "errors": 0,
+                            "finalize_attempted": True,
                             "finalized": False,
                         }:
                             self._reply(409, b'{"error":"replay rejected"}')
@@ -737,7 +770,8 @@ def _auth_proxy_handler(
                         and all(char in "0123456789abcdef" for char in request_sha256)
                         and request_correlation == expected_correlation)
                     session_healthy = (
-                        not state["finalized"]
+                        not state["finalize_attempted"]
+                        and not state["finalized"]
                         and state["errors"] == 0
                         and state["attempts"] == state["successes"]
                         and state["next_sequence"] == sequence)
@@ -874,8 +908,15 @@ def _auth_proxy_handler(
             except Exception:  # noqa: BLE001
                 self._reply(502, b'{"error":"upstream unavailable"}')
 
-        do_GET = _handle    # noqa: N815
-        do_POST = _handle   # noqa: N815
+        do_CONNECT = _handle  # noqa: N815
+        do_DELETE = _handle   # noqa: N815
+        do_GET = _handle      # noqa: N815
+        do_HEAD = _handle     # noqa: N815
+        do_OPTIONS = _handle  # noqa: N815
+        do_PATCH = _handle    # noqa: N815
+        do_POST = _handle     # noqa: N815
+        do_PUT = _handle      # noqa: N815
+        do_TRACE = _handle    # noqa: N815
 
     return Handler
 

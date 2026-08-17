@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import ast
 import io
+import json
 from pathlib import Path
 import subprocess
 import threading
 import time
+import urllib.error
 
 import pytest
 
@@ -286,6 +288,290 @@ def test_endpoint_reader_drains_later_logs_without_queue_retention(
 
     assert endpoint.endswith(".modal.run/v1")
     assert "later remote log" in stderr.getvalue()
+
+
+class _ReadinessResponse:
+    def __init__(
+        self, payload: object, *, status: int = 200,
+        final_url: str = "https://capture.modal.run/v1/models",
+    ) -> None:
+        self.status = status
+        self.body = json.dumps(payload).encode("utf-8")
+        self.read_limits: list[int] = []
+        self.final_url = final_url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self, limit: int) -> bytes:
+        self.read_limits.append(limit)
+        return self.body[:limit]
+
+    def geturl(self) -> str:
+        return self.final_url
+
+
+class _ReadinessClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def test_model_readiness_retries_transient_failures_without_auth_or_ledger(
+    monkeypatch,
+) -> None:
+    expected = {"data": [{"id": "Qwen/Qwen3.8-27B-FP8"}]}
+    ready = _ReadinessResponse(expected)
+    outcomes: list[object] = [
+        urllib.error.URLError("sensitive backend failure"),
+        _ReadinessResponse({"data": []}, status=503),
+        _ReadinessResponse("not a model response"),
+        ready,
+    ]
+    requests: list[tuple[object, float]] = []
+    clock = _ReadinessClock()
+
+    def urlopen(request, *, timeout):
+        requests.append((request, timeout))
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(orchestrate.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(orchestrate.time, "sleep", clock.sleep)
+    monkeypatch.setattr(orchestrate, "_open_readiness_response", urlopen)
+    process = type("Process", (), {"poll": lambda self: None})()
+
+    orchestrate._wait_for_model_ready(
+        process, "https://capture.modal.run/v1", deadline=20)
+
+    assert len(requests) == 4
+    assert all(request.full_url == "https://capture.modal.run/v1/models"
+               for request, _timeout in requests)
+    assert all(not request.header_items() for request, _timeout in requests)
+    assert all(0 < timeout <= orchestrate._READINESS_ATTEMPT_TIMEOUT_S
+               for _request, timeout in requests)
+    assert ready.read_limits == [orchestrate._MAX_MODELS_RESPONSE_BYTES + 1]
+
+
+def test_model_readiness_rejects_wrong_model_without_leaking_it(
+    monkeypatch,
+) -> None:
+    wrong_model = "private/wrong-backend-model"
+    response = _ReadinessResponse({"data": [{"id": wrong_model}]})
+    monkeypatch.setattr(
+        orchestrate, "_open_readiness_response",
+        lambda *_args, **_kwargs: response)
+    process = type("Process", (), {"poll": lambda self: None})()
+
+    with pytest.raises(RuntimeError) as error:
+        orchestrate._wait_for_model_ready(
+            process, "https://capture.modal.run/v1", deadline=time.monotonic() + 5)
+
+    assert wrong_model not in str(error.value)
+    assert "backend" not in str(error.value).lower()
+
+
+def test_model_readiness_fails_before_network_when_modal_process_exits(
+    monkeypatch,
+) -> None:
+    calls = 0
+
+    def forbidden_urlopen(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise AssertionError("network must not be attempted")
+
+    monkeypatch.setattr(orchestrate, "_open_readiness_response", forbidden_urlopen)
+    process = type("Process", (), {"poll": lambda self: 19})()
+
+    with pytest.raises(RuntimeError, match="readiness") as error:
+        orchestrate._wait_for_model_ready(
+            process, "https://capture.modal.run/v1", deadline=time.monotonic() + 5)
+
+    assert calls == 0
+    assert "19" not in str(error.value)
+
+
+def test_model_readiness_timeout_is_bounded_and_hides_network_error(
+    monkeypatch,
+) -> None:
+    clock = _ReadinessClock()
+    timeouts: list[float] = []
+
+    def unavailable(_request, *, timeout):
+        timeouts.append(timeout)
+        clock.now += timeout
+        raise urllib.error.URLError("raw private backend details")
+
+    monkeypatch.setattr(orchestrate.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(orchestrate.time, "sleep", clock.sleep)
+    monkeypatch.setattr(orchestrate, "_open_readiness_response", unavailable)
+    process = type("Process", (), {"poll": lambda self: None})()
+
+    with pytest.raises(TimeoutError) as error:
+        orchestrate._wait_for_model_ready(
+            process, "https://capture.modal.run/v1", deadline=7)
+
+    assert 0 < len(timeouts) <= 2
+    assert all(0 < timeout <= orchestrate._READINESS_ATTEMPT_TIMEOUT_S
+               for timeout in timeouts)
+    assert clock.now == 7
+    assert "private" not in str(error.value)
+
+
+def test_model_readiness_rechecks_deadline_and_process_after_body_read(
+    monkeypatch,
+) -> None:
+    clock = _ReadinessClock()
+    process_state = {"returncode": None}
+    response = _ReadinessResponse({
+        "data": [{"id": "Qwen/Qwen3.8-27B-FP8"}],
+    })
+
+    def read_after_deadline(limit: int) -> bytes:
+        clock.now = 100
+        process_state["returncode"] = 9
+        return response.body[:limit]
+
+    response.read = read_after_deadline
+    monkeypatch.setattr(orchestrate.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(orchestrate, "_open_readiness_response",
+                        lambda *_a, **_kw: response)
+    process = type("Process", (), {
+        "poll": lambda self: process_state["returncode"],
+    })()
+
+    with pytest.raises((RuntimeError, TimeoutError)):
+        orchestrate._wait_for_model_ready(
+            process, "https://capture.modal.run/v1", deadline=5)
+
+
+def test_model_readiness_has_hard_attempt_wall_clock_bound(monkeypatch) -> None:
+    release = threading.Event()
+    response = _ReadinessResponse({
+        "data": [{"id": "Qwen/Qwen3.8-27B-FP8"}],
+    })
+
+    def slow_trickle(limit: int) -> bytes:
+        release.wait(timeout=1)
+        return response.body[:limit]
+
+    response.read = slow_trickle
+    monkeypatch.setattr(orchestrate, "_READINESS_ATTEMPT_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(orchestrate, "_open_readiness_response",
+                        lambda *_a, **_kw: response)
+    process = type("Process", (), {"poll": lambda self: None})()
+    started = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            orchestrate._wait_for_model_ready(
+                process, "https://capture.modal.run/v1",
+                deadline=time.monotonic() + 1)
+    finally:
+        release.set()
+
+    assert time.monotonic() - started < 0.2
+
+
+def test_model_readiness_rejects_redirected_response(monkeypatch) -> None:
+    response = _ReadinessResponse(
+        {"data": [{"id": "Qwen/Qwen3.8-27B-FP8"}]},
+        final_url="https://untrusted.invalid/v1/models")
+    monkeypatch.setattr(orchestrate, "_open_readiness_response",
+                        lambda *_a, **_kw: response)
+    process = type("Process", (), {"poll": lambda self: None})()
+
+    with pytest.raises(RuntimeError, match="redirect"):
+        orchestrate._wait_for_model_ready(
+            process, "https://capture.modal.run/v1",
+            deadline=time.monotonic() + 1)
+
+
+def test_model_readiness_rejects_duplicate_json_keys(monkeypatch) -> None:
+    response = _ReadinessResponse({})
+    response.body = (
+        b'{"data":[{"id":"wrong","id":"Qwen/Qwen3.8-27B-FP8"}]}'
+    )
+    monkeypatch.setattr(orchestrate, "_open_readiness_response",
+                        lambda *_a, **_kw: response)
+    process = type("Process", (), {"poll": lambda self: None})()
+
+    assert orchestrate._model_response_state(response.body) == "retry"
+
+
+def test_readiness_precedes_bundle_and_replay_with_one_startup_budget() -> None:
+    source = (REPO / "offkaggle/qwen38_r1_orchestrate.py").read_text()
+    tree = ast.parse(source)
+    main = next(node for node in tree.body
+                if isinstance(node, ast.FunctionDef) and node.name == "main")
+    calls = [node for node in ast.walk(main) if isinstance(node, ast.Call)]
+    readiness_line = next(node.lineno for node in calls
+                          if isinstance(node.func, ast.Name)
+                          and node.func.id == "_wait_for_model_ready")
+    prepare_line = next(node.lineno for node in calls
+                        if isinstance(node.func, ast.Name)
+                        and node.func.id == "prepare_capture_bundle_v1")
+    replay_line = next(node.lineno for node in calls
+                       if isinstance(node.func, ast.Attribute)
+                       and node.func.attr == "run")
+
+    assert readiness_line < prepare_line < replay_line
+    assert "startup_deadline = time.monotonic() + _STARTUP_BUDGET_S" in source
+    assert "deadline=startup_deadline" in source
+
+
+def test_readiness_failure_cleans_up_without_preparing_replay(
+    monkeypatch, tmp_path,
+) -> None:
+    events: list[object] = []
+
+    class Process:
+        stdout = io.StringIO("https://capture.modal.run\n")
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            events.append("terminate")
+
+        def wait(self, timeout):
+            events.append(("wait", timeout))
+
+    monkeypatch.setattr(orchestrate, "_install_cleanup", lambda _run: None)
+    monkeypatch.setattr(orchestrate.subprocess, "Popen", lambda *_a, **_kw: Process())
+    monkeypatch.setattr(
+        orchestrate, "_wait_for_model_ready",
+        lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("not ready")))
+    monkeypatch.setattr(
+        orchestrate, "prepare_capture_bundle_v1",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("replay preparation must not happen")))
+
+    def stop_app(command, **_kwargs):
+        events.append(command)
+        return type("Result", (), {"returncode": 0, "stderr": ""})()
+
+    monkeypatch.setattr(orchestrate.subprocess, "run", stop_app)
+    output_dir = tmp_path / "capture"
+
+    with pytest.raises(TimeoutError, match="not ready"):
+        orchestrate.main(["--output-dir", str(output_dir)])
+
+    assert events == [
+        "terminate", ("wait", 15),
+        ["modal", "app", "stop", "-y", events[-1][-1]],
+    ]
+    assert not output_dir.exists()
 
 
 def test_remote_capture_has_manifest_bound_six_hour_cost_guard_and_cleanup() -> None:
