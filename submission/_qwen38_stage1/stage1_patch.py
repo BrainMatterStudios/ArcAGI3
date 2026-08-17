@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass, field
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -129,7 +130,8 @@ class PreparedToolCalls:
 def _markup_calls(content: str) -> tuple[list[dict[str, Any]], list[str]]:
     calls: list[dict[str, Any]] = []
     errors: list[str] = []
-    for match in _TOOL_BLOCK_RE.finditer(content):
+    matches = list(_TOOL_BLOCK_RE.finditer(content))
+    for match in matches:
         name = str(match.group(1) or "").strip()
         arguments: dict[str, Any] = {}
         for raw_name, raw_value in _PARAMETER_RE.findall(str(match.group(2) or "")):
@@ -158,7 +160,28 @@ def _markup_calls(content: str) -> tuple[list[dict[str, Any]], list[str]]:
                 },
             }
         )
+    lowered = content.lower()
+    if (
+        lowered.count("<tool_call") != len(matches)
+        or lowered.count("</tool_call>") != len(matches)
+    ):
+        errors.append("malformed tool-call markup")
+    matched_parameters = sum(len(_PARAMETER_RE.findall(str(match.group(2) or ""))) for match in matches)
+    if lowered.count("<parameter=") != matched_parameters:
+        errors.append("malformed tool-call parameter markup")
     return calls, errors
+
+
+def _message_text(value: object) -> str:
+    if type(value) is str:
+        return value
+    if type(value) is list:
+        return "\n".join(
+            str(item.get("text", ""))
+            for item in value
+            if type(item) is dict and item.get("type") == "text"
+        )
+    return ""
 
 
 def prepare_tool_calls(
@@ -170,11 +193,27 @@ def prepare_tool_calls(
         return PreparedToolCalls((), "none", True, ("response message is not an object",))
     raw_calls = message.get("tool_calls")
     source = "native"
-    markup_errors: list[str] = []
+    reasoning = message.get("reasoning")
+    if reasoning in (None, ""):
+        reasoning = message.get("reasoning_content", "")
+    markup_text = "\n".join(
+        (_message_text(reasoning), _message_text(message.get("content", "")))
+    )
+    markup_update_mentions = len(
+        re.findall(r"<parameter\s*=\s*state_update\s*>", markup_text, flags=re.IGNORECASE)
+    )
+    markup_calls, markup_errors = _markup_calls(markup_text)
+    if raw_calls and markup_calls:
+        markup_errors.append("native and markup calls coexist")
     if not raw_calls:
         source = "markup"
-        content = message.get("content", "")
-        raw_calls, markup_errors = _markup_calls(content if type(content) is str else "")
+        raw_calls = markup_calls
+    if (type(raw_calls) is not list or not raw_calls) and markup_errors:
+        raw_calls = [{
+            "id": "stage1-malformed-markup",
+            "type": "function",
+            "function": {"name": "python", "arguments": '{"code":""}'},
+        }]
     if type(raw_calls) is not list or not raw_calls:
         return PreparedToolCalls((), "none", False)
 
@@ -190,8 +229,17 @@ def prepare_tool_calls(
         if type(name) is not str or not name.strip():
             errors.append(f"call {index} has no exact tool name")
             name = "unknown"
+        counted_update = False
         try:
-            arguments = _strict_json_object(function.get("arguments", "{}"))
+            raw_arguments = function.get("arguments", "{}")
+            update_mentioned = (
+                "state_update" in raw_arguments
+                if type(raw_arguments) is dict
+                else bool(re.search(r'"state_update"\s*:', raw_arguments))
+                if type(raw_arguments) is str
+                else False
+            )
+            arguments = _strict_json_object(raw_arguments)
             if name.strip() == "python":
                 if set(arguments) - {"code", "state_update"} or "code" not in arguments:
                     raise ValueError("python arguments have missing or unknown keys")
@@ -199,9 +247,12 @@ def prepare_tool_calls(
                     raise ValueError("python code must be an exact string")
                 if "state_update" in arguments:
                     update_count += 1
+                    counted_update = True
                     if type(arguments["state_update"]) is not dict:
                         raise ValueError("state_update must be an exact object")
         except Exception as error:
+            if str(name).strip() == "python" and update_mentioned and not counted_update:
+                update_count += 1
             errors.append(f"call {index}: {error}")
             arguments = {"code": ""}
         normalized.append(
@@ -214,6 +265,10 @@ def prepare_tool_calls(
                 },
             }
         )
+    if source == "markup" and update_count == 0 and markup_update_mentions:
+        update_count = markup_update_mentions
+    elif source == "native" and markup_update_mentions:
+        update_count += markup_update_mentions
     if update_count > 1:
         errors.append("more than one update-bearing call")
     if update_already_seen and update_count:
@@ -239,9 +294,22 @@ class _SessionState:
     provisional: TypedStateLedger | None = None
     artifact_dir: Path | None = None
     event_path: Path | None = None
+    attempt_path: Path | None = None
+    turn_path: Path | None = None
+    registry_path: Path | None = None
+    owners_path: Path | None = None
     evidence: EvidenceStore | None = None
     recovery_key: bytes | None = field(default=None, repr=False)
+    verifier_key: bytes | None = field(default=None, repr=False)
     batch_capability: object | None = field(default=None, repr=False)
+    game_id: str = "game-unbound"
+    next_turn_id: int = 0
+    current_turn: dict[str, Any] | None = field(default=None, repr=False)
+    finalized_turns: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    query_receipts: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    action_outcomes: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    engine_events: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    last_terminal: bool = False
     transition_count: int = 0
     event_count: int = 0
     initialized: bool = False
@@ -295,6 +363,131 @@ class _Context:
             finally:
                 os.close(descriptor)
             state.event_count += 1
+
+    def reserve_sequence(self) -> int:
+        """Reserve one host-authored logical instant without serializing a secret."""
+
+        with self.lock:
+            self.sequence += 1
+            return self.sequence
+
+
+def _json_bytes(value: object) -> bytes:
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+
+
+def _digest(value: object) -> str:
+    return hashlib.sha256(_json_bytes(value)).hexdigest()
+
+
+def _append_jsonl(path: Path, value: object) -> None:
+    encoded = _json_bytes(value) + b"\n"
+    descriptor = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+    try:
+        written = os.write(descriptor, encoded)
+        if written != len(encoded):
+            raise OSError("short append-only artifact write")
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _publish_json(path: Path, value: object) -> None:
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        encoded = _json_bytes(value)
+        written = os.write(descriptor, encoded)
+        if written != len(encoded):
+            raise OSError("short canonical artifact write")
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.replace(temporary, path)
+
+
+def _publish_jsonl(path: Path, values: list[dict[str, Any]]) -> None:
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        encoded = b"".join(_json_bytes(value) + b"\n" for value in values)
+        written = os.write(descriptor, encoded)
+        if written != len(encoded):
+            raise OSError("short canonical JSONL write")
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.replace(temporary, path)
+
+
+def _identifier(value: object, fallback: str) -> str:
+    text = str(value or "").strip()
+    text = re.sub(r"[^A-Za-z0-9._:-]", "-", text)[:128]
+    return text if text and text[0].isalnum() else fallback
+
+
+def _game_id(session: Any, state: _SessionState) -> str:
+    game = getattr(session, "game", None)
+    for value in (
+        getattr(game, "game_id", None),
+        getattr(game, "id", None),
+        getattr(session, "game_id", None),
+    ):
+        parsed = _identifier(value, "")
+        if parsed:
+            return parsed
+    return f"game-{hashlib.sha256(str(state.state_path).encode()).hexdigest()[:16]}"
+
+
+def _normalized_action(name: object, data: object = None) -> dict[str, object]:
+    action = _model_action(name)
+    if action == "MOUSE":
+        values = data if type(data) is dict else {}
+        return {
+            "action": "MOUSE",
+            "row": int(values.get("row", 0)),
+            "col": int(values.get("col", 0)),
+        }
+    return {"action": action}
+
+
+def _attempt_kind(index: int, messages: object = None) -> str:
+    if index == 0:
+        return "initial"
+    if type(messages) is list and messages:
+        last = messages[-1]
+        if type(last) is dict and last.get("role") == "tool":
+            return "tool_continuation"
+    return "context_retry"
+
+
+def _new_turn(state: _SessionState) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "event_type": "finalized_turn",
+        "session_id": state.session_id,
+        "game_id": state.game_id,
+        "turn_id": state.next_turn_id,
+        "terminal": bool(state.last_terminal),
+        "accepted_attempt_index": None,
+        "action_attempt_index": None,
+        "observed_through_transition": max(0, state.transition_count - 1),
+        "accepted_update": None,
+        "receipt_ids": [],
+        "executed_actions": [],
+        "finalization_sequence": None,
+        "first_action_sequence": None,
+        "completion_sequence": None,
+        "lifecycle_events": [],
+        "action_outcome_ids": [],
+        "_candidate_receipts": [],
+    }
+
+
+def _public_turn(turn: dict[str, Any]) -> dict[str, Any]:
+    return {key: copy.deepcopy(value) for key, value in turn.items() if not key.startswith("_")}
 
 
 def _public_state(ledger: TypedStateLedger) -> dict[str, Any]:
@@ -456,7 +649,13 @@ def _initialize_artifacts(
     root.mkdir(parents=True, exist_ok=False, mode=0o700)
     state.artifact_dir = root
     state.event_path = root / "events.jsonl"
+    state.attempt_path = root / "attempts.jsonl"
+    state.turn_path = root / "turns.jsonl"
+    state.registry_path = root / "issued_receipt_registry.json"
+    state.owners_path = root / "evidence_owners.json"
     state.recovery_key = secrets.token_bytes(32)
+    state.verifier_key = secrets.token_bytes(32)
+    state.game_id = _game_id(session, state)
     state.evidence = EvidenceStore(
         root / "evidence",
         state.session_id,
@@ -490,6 +689,41 @@ def _write_manifest(context: _Context, state: _SessionState) -> None:
     if state.artifact_dir is None or state.event_path is None:
         return
     evidence_receipt: dict[str, Any] | None = None
+    try:
+        if (
+            state.turn_path is None
+            or state.registry_path is None
+            or state.owners_path is None
+            or state.verifier_key is None
+        ):
+            raise RuntimeError("Stage 1 adoption artifact authority is unavailable")
+        _publish_jsonl(state.turn_path, [_public_turn(turn) for turn in state.finalized_turns])
+        owners = [
+            {
+                "transition_index": transition,
+                "session_id": state.session_id,
+                "game_id": state.game_id,
+            }
+            for transition in sorted(state.evidence_owners)
+        ]
+        _publish_json(state.owners_path, owners)
+        registry_body = {
+            "schema_version": 1,
+            "authority": "stage1_evidence_store",
+            "authority_version": 1,
+            "query_receipts": copy.deepcopy(state.query_receipts),
+            "action_outcomes": copy.deepcopy(state.action_outcomes),
+            "engine_events": copy.deepcopy(state.engine_events),
+        }
+        registry = {
+            **registry_body,
+            "registry_mac": hmac.new(
+                state.verifier_key, _json_bytes(registry_body), hashlib.sha256
+            ).hexdigest(),
+        }
+        _publish_json(state.registry_path, registry)
+    except Exception:
+        state.invalid = True
     if state.evidence is not None:
         try:
             evidence_receipt = state.evidence.seal_and_close()
@@ -500,14 +734,17 @@ def _write_manifest(context: _Context, state: _SessionState) -> None:
             except Exception:
                 pass
     if not state.invalid:
-        context.append_event(
-            state,
-            "session_seal",
-            {
-                "transition_count": state.transition_count,
-                "typed_state_revision": state.ledger.revision,
-            },
-        )
+        try:
+            context.append_event(
+                state,
+                "session_seal",
+                {
+                    "transition_count": state.transition_count,
+                    "typed_state_revision": state.ledger.revision,
+                },
+            )
+        except Exception:
+            state.invalid = True
     event_bytes = state.event_path.read_bytes() if state.event_path.exists() else b""
     manifest = {
         "schema_version": 1,
@@ -520,6 +757,12 @@ def _write_manifest(context: _Context, state: _SessionState) -> None:
             "sha256": hashlib.sha256(event_bytes).hexdigest(),
         },
         "evidence": evidence_receipt,
+        "adoption": {
+            "attempts": "attempts.jsonl",
+            "turns": "turns.jsonl",
+            "registry": "issued_receipt_registry.json",
+            "evidence_owners": "evidence_owners.json",
+        },
     }
     temporary = state.artifact_dir / ".manifest.json.tmp"
     encoded = json.dumps(
@@ -565,6 +808,14 @@ def _install_solver_wrappers(context: _Context, solver_module: Any) -> None:
             and getattr(_TLS, "transaction", None) is not state
         ):
             raise RuntimeError("Stage 1 rejected a model-free direct action")
+        auto_reset = bool(getattr(session, "_stage1_auto_reset_active", False))
+        turn = state.current_turn
+        if not auto_reset and turn is not None and turn["first_action_sequence"] is None:
+            turn["first_action_sequence"] = context.reserve_sequence()
+        if not auto_reset and turn is not None:
+            attempt_index = getattr(_TLS, "attempt_index", None)
+            if type(attempt_index) is int:
+                turn["action_attempt_index"] = attempt_index
         before = _grid(session)
         payload = original_action(session, action, *args, **kwargs)
         after = _grid(session)
@@ -614,6 +865,51 @@ def _install_solver_wrappers(context: _Context, solver_module: Any) -> None:
             metadata[name] for name in ("done", "game_over", "level_completed", "run_complete")
         ):
             state.batch_capability = None
+        normalized_action = _normalized_action(action_name, payload.get("action_data") or {})
+        outcome_id: str | None = None
+        outcome_sequence: int | None = None
+        if not auto_reset and turn is not None:
+            outcome_id = f"outcome-{state.session_id}-{turn['turn_id']}-{len(turn['executed_actions'])}"
+            outcome_sequence = context.reserve_sequence()
+            outcome_payload = {
+                "action": normalized_action,
+                "transition_index": transition_index,
+                "reset": action_name == "RESET",
+                "level_completed": metadata["level_completed"],
+                "terminal": {
+                    "done": metadata["done"],
+                    "game_over": metadata["game_over"],
+                    "run_complete": metadata["run_complete"],
+                },
+            }
+            state.action_outcomes.append(
+                {
+                    "schema_version": 1,
+                    "authority": "stage1_evidence_store",
+                    "authority_version": 1,
+                    "outcome_id": outcome_id,
+                    "session_id": state.session_id,
+                    "game_id": state.game_id,
+                    "turn_id": turn["turn_id"],
+                    "attempt_index": turn["action_attempt_index"],
+                    "action_index": len(turn["executed_actions"]),
+                    "issued_sequence": outcome_sequence,
+                    "result_digest": _digest(outcome_payload),
+                    "result_payload": outcome_payload,
+                }
+            )
+            turn["executed_actions"].append(normalized_action)
+            turn["action_outcome_ids"].append(outcome_id)
+            turn["_terminal_after_action"] = any(
+                (metadata["done"], metadata["game_over"], metadata["run_complete"])
+            )
+        lifecycle_sequence = (
+            context.reserve_sequence()
+            if not auto_reset
+            and turn is not None
+            and (action_name == "RESET" or metadata["level_completed"])
+            else None
+        )
         try:
             context.append_event(
                 state,
@@ -628,6 +924,7 @@ def _install_solver_wrappers(context: _Context, solver_module: Any) -> None:
                     "game_over": metadata["game_over"],
                     "level_completed": metadata["level_completed"],
                     "run_complete": metadata["run_complete"],
+                    "outcome_id": outcome_id,
                 },
             )
         except Exception:
@@ -637,6 +934,17 @@ def _install_solver_wrappers(context: _Context, solver_module: Any) -> None:
             active = state.provisional or state.ledger
             base_revision = active.revision
             cleared = active.clear_level_local()
+            if not auto_reset and turn is not None and lifecycle_sequence is not None:
+                turn["lifecycle_events"] = [
+                    {
+                        "event": "clear_level",
+                        "reason": "reset" if action_name == "RESET" else "level_transition",
+                        "base_revision": base_revision,
+                        "new_revision": cleared.revision,
+                        "applied_sequence": lifecycle_sequence,
+                        "authority_event_id": None,
+                    }
+                ]
             try:
                 context.append_event(
                     state,
@@ -719,15 +1027,19 @@ def _install_solver_wrappers(context: _Context, solver_module: Any) -> None:
                     _mark_invalid(context, state, "batch_finalization")
                 else:
                     state.batch_capability = None
-                    context.append_event(
-                        state,
-                        "batch_finalization",
-                        {
-                            "declared_size": declared,
-                            "executed_count": executed,
-                            "reason": reason,
-                        },
-                    )
+                    try:
+                        context.append_event(
+                            state,
+                            "batch_finalization",
+                            {
+                                "declared_size": declared,
+                                "executed_count": executed,
+                                "reason": reason,
+                            },
+                        )
+                    except Exception:
+                        _mark_invalid(context, state, "batch_finalization_event")
+                        raise
         return result
 
     for wrapper, original in (
@@ -802,31 +1114,97 @@ def install(
         def _tools(self, state_path: Path) -> list[dict[str, Any]]:
             return _python_tools(super()._tools(state_path))
 
+        def _record_attempt(self, event: dict[str, Any]) -> None:
+            state = self._stage1_session_state
+            if state.attempt_path is None:
+                raise RuntimeError("Stage 1 attempt authority is unavailable")
+            try:
+                _append_jsonl(state.attempt_path, event)
+                context.append_event(state, "model_attempt", copy.deepcopy(event))
+            except Exception:
+                _mark_invalid(context, state, "attempt_event")
+                raise
+            if state.current_turn is not None:
+                state.current_turn.setdefault("_attempt_statuses", []).append(event["status"])
+
+        def _finalize_pending_attempt(self, status: str | None = None) -> None:
+            pending = getattr(self, "_stage1_pending_attempt", None)
+            if type(pending) is not dict:
+                return
+            if status is not None:
+                pending["status"] = status
+            self._record_attempt(pending)
+            self._stage1_pending_attempt = None
+
         def _chat_completion(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
+            if kwargs.get("tools") is None:
+                return super()._chat_completion(messages, **kwargs)
+            state = getattr(self, "_stage1_session_state", None)
+            if state is None or not state.initialized or state.current_turn is None:
+                result = super()._chat_completion(messages, **kwargs)
+                prepared = prepare_tool_calls(
+                    getattr(result, "message", None),
+                    update_already_seen=bool(getattr(self, "_stage1_update_seen", False)),
+                )
+                if prepared.source != "none":
+                    message = dict(getattr(result, "message", {}) or {})
+                    message["tool_calls"] = [copy.deepcopy(call) for call in prepared.tool_calls]
+                    result.message = message
+                    self._stage1_dispatch_queue = [not prepared.poisoned] * len(prepared.tool_calls)
+                    self._stage1_last_call_source = prepared.source
+                    self._stage1_last_prepare_errors = prepared.errors
+                    if prepared.update_count:
+                        self._stage1_update_seen = True
+                return result
+            self._finalize_pending_attempt()
+            attempt_index = int(getattr(self, "_stage1_attempt_index", 0))
+            request_sequence = context.reserve_sequence()
             try:
                 result = super()._chat_completion(messages, **kwargs)
             except Exception:
-                state = getattr(self, "_stage1_session_state", None)
-                if state is not None and state.initialized:
-                    context.append_event(
-                        state,
-                        "model_attempt",
-                        {
-                            "attempt_index": int(getattr(self, "_stage1_attempt_index", 0)),
-                            "call_source": "none",
-                            "raw_response_present": False,
-                            "status": "request_error",
-                            "update_count": 0,
-                        },
-                    )
-                    self._stage1_attempt_index = int(getattr(self, "_stage1_attempt_index", 0)) + 1
+                self._record_attempt(
+                    {
+                        "schema_version": 1,
+                        "event_type": "model_attempt",
+                        "session_id": state.session_id,
+                        "game_id": state.game_id,
+                        "turn_id": state.current_turn["turn_id"],
+                        "attempt_index": attempt_index,
+                        "attempt_kind": _attempt_kind(attempt_index, messages),
+                        "request_sequence": request_sequence,
+                        "response_sequence": None,
+                        "raw_response_present": False,
+                        "status": "request_error",
+                        "call_source": "none",
+                    }
+                )
+                self._stage1_attempt_index = attempt_index + 1
                 raise
-            if kwargs.get("tools") is None:
-                return result
+            response_sequence = context.reserve_sequence()
             prepared = prepare_tool_calls(
                 getattr(result, "message", None),
                 update_already_seen=bool(getattr(self, "_stage1_update_seen", False)),
             )
+            event = {
+                "schema_version": 1,
+                "event_type": "model_attempt",
+                "session_id": state.session_id,
+                "game_id": state.game_id,
+                "turn_id": state.current_turn["turn_id"],
+                "attempt_index": attempt_index,
+                "attempt_kind": _attempt_kind(attempt_index, messages),
+                "request_sequence": request_sequence,
+                "response_sequence": response_sequence,
+                "raw_response_present": True,
+                "status": (
+                    "schema_rejected"
+                    if prepared.poisoned
+                    else "missing_tool_call"
+                    if prepared.source == "none"
+                    else "valid_tool_call"
+                ),
+                "call_source": prepared.source,
+            }
             if prepared.source != "none":
                 message = dict(getattr(result, "message", {}) or {})
                 message["tool_calls"] = [copy.deepcopy(call) for call in prepared.tool_calls]
@@ -836,27 +1214,14 @@ def install(
                 self._stage1_last_prepare_errors = prepared.errors
                 if prepared.update_count:
                     self._stage1_update_seen = True
-            state = getattr(self, "_stage1_session_state", None)
-            if state is not None and state.initialized:
-                status = (
-                    "schema_rejected"
-                    if prepared.poisoned
-                    else "missing_tool_call"
-                    if prepared.source == "none"
-                    else "valid_tool_call"
-                )
-                context.append_event(
-                    state,
-                    "model_attempt",
-                    {
-                        "attempt_index": int(getattr(self, "_stage1_attempt_index", 0)),
-                        "call_source": prepared.source,
-                        "raw_response_present": True,
-                        "status": status,
-                        "update_count": prepared.update_count,
-                    },
-                )
-                self._stage1_attempt_index = int(getattr(self, "_stage1_attempt_index", 0)) + 1
+            state.current_turn["finalization_sequence"] = context.reserve_sequence()
+            self._stage1_attempt_index = attempt_index + 1
+            self._stage1_active_attempt_index = attempt_index
+            if event["status"] in {"schema_rejected", "missing_tool_call"}:
+                self._record_attempt(event)
+                self._stage1_pending_attempt = None
+            else:
+                self._stage1_pending_attempt = event
             return result
 
         def _dispatch_tool(self, state_path: Path, name: str, arguments: dict[str, Any]) -> Any:
@@ -865,37 +1230,114 @@ def install(
                 allowed = bool(queue.pop(0))
                 if not allowed:
                     return dispatch_error("Stage 1 response rejected before dispatch")
-            return super()._dispatch_tool(state_path, name, arguments)
+            if str(name).strip() != "python":
+                self._stage1_pending_status = "unknown_tool"
+                result = super()._dispatch_tool(state_path, name, arguments)
+                if not queue:
+                    self._finalize_pending_attempt("unknown_tool")
+                return result
+            _TLS.attempt_index = getattr(self, "_stage1_active_attempt_index", None)
+            try:
+                result = super()._dispatch_tool(state_path, name, arguments)
+            finally:
+                _TLS.attempt_index = None
+            if not queue:
+                self._finalize_pending_attempt(
+                    getattr(self, "_stage1_pending_status", None) or "valid_tool_call"
+                )
+                self._stage1_pending_status = None
+            return result
 
         def analyze(self, *args: Any, **kwargs: Any) -> Any:
+            if not args:
+                return super().analyze(*args, **kwargs)
+            self._ensure_session(Path(args[0]))
+            state = self._stage1_session_state
+            if not state.initialized:
+                return super().analyze(*args, **kwargs)
             self._stage1_dispatch_queue = []
             self._stage1_update_seen = False
             self._stage1_last_call_source = "none"
             self._stage1_last_prepare_errors = ()
             self._stage1_attempt_index = 0
-            result = super().analyze(*args, **kwargs)
-            state = getattr(self, "_stage1_session_state", None)
-            if state is not None and state.initialized:
+            self._stage1_pending_attempt = None
+            self._stage1_pending_status = None
+            self._stage1_active_attempt_index = None
+            state.current_turn = _new_turn(state)
+            context.append_event(
+                state,
+                "invocation_start",
+                {
+                    "turn_id": state.current_turn["turn_id"],
+                    "terminal": bool(state.last_terminal),
+                },
+            )
+            try:
+                result = super().analyze(*args, **kwargs)
+                self._finalize_pending_attempt()
+                turn = state.current_turn
+                if turn["finalization_sequence"] is None:
+                    turn["finalization_sequence"] = context.reserve_sequence()
+                accepted = turn["accepted_attempt_index"]
+                statuses = turn.get("_attempt_statuses", [])
+                if (
+                    accepted is not None
+                    and not turn["executed_actions"]
+                    and any(status != "valid_tool_call" for status in statuses[accepted + 1 :])
+                ):
+                    prior = turn.get("_ledger_before_update")
+                    if isinstance(prior, TypedStateLedger):
+                        state.ledger = prior
+                    turn["accepted_update"] = None
+                    turn["accepted_attempt_index"] = None
+                turn["completion_sequence"] = context.reserve_sequence()
+                turn["terminal"] = bool(turn.get("_terminal_after_action", False))
+                state.last_terminal = bool(turn["terminal"])
+                state.finalized_turns.append(_public_turn(turn))
+                state.next_turn_id += 1
                 context.append_event(
                     state,
                     "finalized_turn",
-                    {
-                        "attempt_count": self._stage1_attempt_index,
-                        "step_executed": bool(getattr(result, "step_executed", False)),
-                        "typed_state_revision": state.ledger.revision,
-                        "observed_through_transition": state.current_transition,
-                    },
+                    _public_turn(turn),
                 )
-            return result
+                return result
+            except Exception:
+                _mark_invalid(context, state, "analyze")
+                raise
+            finally:
+                state.current_turn = None
 
         def _build_user_prompt(self, *args: Any, **kwargs: Any) -> str:
+            # Clear before the base renderer runs: filtering after rendering is
+            # too late for legacy Goal/Action/Plan bullets on this request.
+            self._summarized_knowledge = {}
             prompt = super()._build_user_prompt(*args, **kwargs)
-            lines = [
-                line
-                for line in str(prompt).splitlines()
-                if "world model" not in line.lower()
-                and "helpful optional prefixes" not in line.lower()
-            ]
+            lines: list[str] = []
+            suppress_legacy_block = False
+            legacy_prefixes = (
+                "- goal model:",
+                "- action model:",
+                "- recent observations:",
+                "- open questions:",
+                "- plan:",
+                "- cross-level",
+            )
+            for line in str(prompt).splitlines():
+                lowered = line.strip().lower()
+                if "working world model carried" in lowered:
+                    suppress_legacy_block = True
+                    continue
+                if suppress_legacy_block and lowered.startswith("only tool:"):
+                    suppress_legacy_block = False
+                if suppress_legacy_block:
+                    continue
+                if (
+                    "world model" in lowered
+                    or "helpful optional prefixes" in lowered
+                    or lowered.startswith(legacy_prefixes)
+                ):
+                    continue
+                lines.append(line)
             lines = [
                 line.replace(
                     "`current_frame` and `action(actions)`",
@@ -917,7 +1359,6 @@ def install(
                     f"STAGE1_AGENT_STATE {block}",
                 ]
             )
-            self._summarized_knowledge = {}
             return "\n".join(lines)
 
         def _run_python_tool(self, state_path: Path, arguments: dict[str, Any]) -> Any:
@@ -930,6 +1371,7 @@ def install(
             try:
                 compile(code.rstrip(), "<python_tool>", "exec")
             except SyntaxError as error:
+                self._stage1_pending_status = "invalid_python"
                 return dispatch_error(f"Python syntax error: {error}")
 
             state = self._stage1_session_state
@@ -945,6 +1387,7 @@ def install(
                     evidence_owners=dict(state.evidence_owners),
                 )
                 if not applied.accepted:
+                    self._stage1_pending_status = "schema_rejected"
                     return dispatch_error(f"state_update rejected: {'; '.join(applied.errors)}")
                 state.provisional = shadow
 
@@ -961,6 +1404,13 @@ def install(
                     payload = {"tool_result": str(dispatched.content)}
                 pre_action_failure = bool(payload.get("error")) and not action_seen
                 if shadow is not None and not pre_action_failure:
+                    turn = state.current_turn
+                    if turn is not None and turn["accepted_update"] is None:
+                        turn["_ledger_before_update"] = copy.deepcopy(state.ledger)
+                        turn["accepted_update"] = copy.deepcopy(update)
+                        turn["accepted_attempt_index"] = getattr(
+                            _TLS, "attempt_index", None
+                        )
                     state.ledger = shadow
                 if shadow is not None:
                     payload["state_update"] = {
@@ -975,6 +1425,19 @@ def install(
                 state.provisional = None
                 _TLS.transaction = None
                 _TLS.action_seen = False
+
+    for method_name in (
+        "_ensure_session",
+        "_tools",
+        "_chat_completion",
+        "_dispatch_tool",
+        "analyze",
+        "_build_user_prompt",
+        "_run_python_tool",
+    ):
+        original_method = getattr(base_agent, method_name, None)
+        if original_method is not None:
+            _forward_markers(getattr(_Stage1ToolAgent, method_name), original_method)
 
     _Stage1ToolAgent.__name__ = "Stage1ToolAgent"
     _Stage1ToolAgent.__qualname__ = "Stage1ToolAgent"

@@ -12,6 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from offkaggle.stage1_adoption import evaluate_adoption
+
 
 class _Dispatch:
     def __init__(self, content: str, step_executed: bool = False) -> None:
@@ -121,14 +123,19 @@ def _transaction_modules(behavior: str = "clean"):
             )
 
         def _run_python_tool(self, state_path, arguments):
+            handler = getattr(
+                self,
+                "_action_handler",
+                lambda actions: {
+                    "action_result": {"executed": True, "action_name": "UP"},
+                    "state": {"current_frame": {}, "history": [], "valid_actions": []},
+                },
+            )
             result = tool_agent.run_sandboxed_python(
                 code=arguments["code"],
                 timeout_seconds=1,
                 initial_state={"current_frame": {}, "history": [], "valid_actions": []},
-                action_handler=lambda actions: {
-                    "action_result": {"executed": True, "action_name": "UP"},
-                    "state": {"current_frame": {}, "history": [], "valid_actions": []},
-                },
+                action_handler=handler,
             )
             return _Dispatch(
                 json.dumps(result, sort_keys=True),
@@ -149,8 +156,17 @@ def _transaction_modules(behavior: str = "clean"):
 
         def analyze(self, state_path, *args, **kwargs):
             self._ensure_session(state_path)
-            self._chat_completion([], tools=[{"type": "function"}])
-            return SimpleNamespace(step_executed=False, retryable_failure=False)
+            response = self._chat_completion([], tools=[{"type": "function"}])
+            executed = False
+            for call in response.message.get("tool_calls", []):
+                function = call["function"]
+                dispatched = self._dispatch_tool(
+                    state_path,
+                    function["name"],
+                    json.loads(function["arguments"]),
+                )
+                executed = executed or dispatched.step_executed
+            return SimpleNamespace(step_executed=executed, retryable_failure=False)
 
     class Session:
         def play(self):
@@ -909,17 +925,102 @@ def test_attempt_and_finalized_turn_events_are_host_authored_and_bounded(tmp_pat
     attempts = [event for event in events if event["event_type"] == "model_attempt"]
     finalized = [event for event in events if event["event_type"] == "finalized_turn"]
     assert len(attempts) == 1
-    assert attempts[0]["payload"] == {
-        "attempt_index": 0,
-        "call_source": "native",
-        "raw_response_present": True,
-        "status": "valid_tool_call",
-        "update_count": 0,
+    assert set(attempts[0]["payload"]) == {
+        "schema_version",
+        "event_type",
+        "session_id",
+        "game_id",
+        "turn_id",
+        "attempt_index",
+        "attempt_kind",
+        "request_sequence",
+        "response_sequence",
+        "raw_response_present",
+        "status",
+        "call_source",
     }
+    assert attempts[0]["payload"]["attempt_index"] == 0
+    assert attempts[0]["payload"]["attempt_kind"] == "initial"
+    assert attempts[0]["payload"]["call_source"] == "native"
+    assert attempts[0]["payload"]["status"] == "valid_tool_call"
+    assert attempts[0]["payload"]["response_sequence"] > attempts[0]["payload"]["request_sequence"]
     assert len(finalized) == 1
-    assert finalized[0]["payload"]["step_executed"] is False
+    assert finalized[0]["payload"]["executed_actions"] == []
+    assert finalized[0]["payload"]["accepted_update"] is None
     serialized = json.dumps(events, sort_keys=True)
     assert "{\"code\":\"pass\"}" not in serialized
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_status"),
+    [
+        (
+            {
+                "tool_calls": [{
+                    "id": "syntax",
+                    "type": "function",
+                    "function": {"name": "python", "arguments": '{"code":"if"}'},
+                }]
+            },
+            "invalid_python",
+        ),
+        (
+            {
+                "tool_calls": [{
+                    "id": "unknown",
+                    "type": "function",
+                    "function": {"name": "shell", "arguments": "{}"},
+                }]
+            },
+            "unknown_tool",
+        ),
+        ({"content": "", "tool_calls": []}, "missing_tool_call"),
+    ],
+)
+def test_attempt_status_is_finalized_from_dispatch_not_prescan_guess(
+    tmp_path: Path, message: dict[str, object], expected_status: str
+) -> None:
+    module = _module()
+    holder = _transaction_modules()
+    holder["chat_message"] = message
+    tool_agent = holder["tool_agent"]
+
+    class Session:
+        def __init__(self, state_path: Path) -> None:
+            self.state_path = state_path
+            self.grid = [[0]]
+            self.analyzer = tool_agent.ToolAgent()
+
+        def current_frame(self):
+            return SimpleNamespace(grid=self.grid, level=1)
+
+        def play(self):
+            self.analyzer.analyze(self.state_path, 0)
+
+        def _execute_action(self, action, **kwargs):
+            raise AssertionError("status probes are actionless")
+
+        def _execute_auto_reset(self):
+            return None
+
+        def step_env(self, arguments):
+            return {}
+
+    holder["solver"]._HarnessGameSession = Session
+    module.install(
+        enabled=True,
+        tool_agent_module=tool_agent,
+        solver_module=holder["solver"],
+        sandbox_module=holder["sandbox"],
+        artifact_root=tmp_path / "artifacts",
+    )
+    session = Session(tmp_path / f"{expected_status}.json")
+    session.play()
+
+    attempt = json.loads(
+        (session._stage1_artifact_dir / "attempts.jsonl").read_text().splitlines()[0]
+    )
+    assert attempt["status"] == expected_status
 
 
 def test_model_free_direct_action_fails_closed_before_engine_mutation(tmp_path: Path) -> None:
@@ -971,8 +1072,9 @@ def test_model_free_direct_action_fails_closed_before_engine_mutation(tmp_path: 
     assert manifest["status"] == "invalid"
 
 
+@pytest.mark.parametrize("failed_event", ["action_outcome", "clear_level"])
 def test_post_action_event_failure_invalidates_instead_of_claiming_rollback(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, failed_event: str
 ) -> None:
     module = _module()
     holder = _transaction_modules()
@@ -999,7 +1101,7 @@ def test_post_action_event_failure_invalidates_instead_of_claiming_rollback(
             self.grid = [[1]]
             return {
                 "executed": True,
-                "action_name": "ACTION1",
+                "action_name": "RESET" if failed_event == "clear_level" else "ACTION1",
                 "action_data": {},
                 "level": 1,
                 "score": 0,
@@ -1023,7 +1125,7 @@ def test_post_action_event_failure_invalidates_instead_of_claiming_rollback(
     original_append = module._Context.append_event
 
     def failing_append(self, state, event_type, payload):
-        if event_type == "action_outcome":
+        if event_type == failed_event:
             raise OSError("simulated event write failure")
         return original_append(self, state, event_type, payload)
 
@@ -1096,3 +1198,295 @@ def test_pinned_child_sandbox_exposes_recursively_readonly_agent_state(monkeypat
     assert nested["error"]
     assert readable["error"] == ""
     assert readable["result"] == {"revision": 3, "item": "rule-1"}
+
+
+def test_reasoning_content_duplicate_update_markup_poisons_recovered_dispatch(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    holder = _transaction_modules()
+    tool_agent = holder["tool_agent"]
+    module.install(
+        enabled=True,
+        tool_agent_module=tool_agent,
+        solver_module=holder["solver"],
+        sandbox_module=holder["sandbox"],
+        artifact_root=tmp_path,
+    )
+    update = json.dumps(_empty_update(), separators=(",", ":"))
+    holder["chat_message"] = {
+        "reasoning_content": (
+            "<tool_call><function=python><parameter=code>pass</parameter>"
+            f"<parameter=state_update>{update}</parameter>"
+            f"<parameter=state_update>{update}</parameter>"
+            "</function></tool_call>"
+        ),
+        "content": "",
+        "tool_calls": [],
+    }
+    agent = tool_agent.ToolAgent()
+
+    response = agent._chat_completion([], tools=[])
+    recovered, _ = module._markup_calls(response.message["reasoning_content"])
+    function = recovered[0]["function"]
+    dispatched = agent._dispatch_tool(
+        tmp_path / "reasoning-poison.json",
+        function["name"],
+        json.loads(function["arguments"]),
+    )
+
+    assert holder["sandbox_calls"] == 0
+    assert "rejected before dispatch" in dispatched.content
+    assert agent._stage1_update_seen is True
+
+
+def test_first_prompt_suppresses_all_legacy_goal_action_plan_prose(tmp_path: Path) -> None:
+    module = _module()
+    holder = _transaction_modules()
+    tool_agent = holder["tool_agent"]
+    base = tool_agent.ToolAgent
+
+    def rendered_prompt(self, *args, **kwargs):
+        return "\n".join(
+            [
+                "Working world model carried from earlier turns:",
+                "- Goal model: reach the red object",
+                "- Action model: RIGHT moves the avatar",
+                "- Plan: move right three times",
+                "old world prose",
+                "Only tool: `python`. It receives `current_frame` and `action(actions)`.",
+            ]
+        )
+
+    rendered_prompt._compact12_patched = True
+    base._build_user_prompt = rendered_prompt
+    base._run_python_tool._verify_patched = True
+    module.install(
+        enabled=True,
+        tool_agent_module=tool_agent,
+        solver_module=holder["solver"],
+        sandbox_module=holder["sandbox"],
+        artifact_root=tmp_path,
+    )
+    agent = tool_agent.ToolAgent()
+    agent._summarized_knowledge = {
+        "goal_model": "reach the red object",
+        "action_model": "RIGHT moves the avatar",
+        "current_plan": "move right three times",
+    }
+    agent._ensure_session(tmp_path / "prompt.json")
+
+    prompt = agent._build_user_prompt(0, valid_actions=["UP"])
+
+    assert "Goal model" not in prompt
+    assert "Action model" not in prompt
+    assert "Plan:" not in prompt
+    assert "old world prose" not in prompt
+    assert agent._summarized_knowledge == {}
+    assert tool_agent.ToolAgent._build_user_prompt._compact12_patched is True
+    assert tool_agent.ToolAgent._run_python_tool._verify_patched is True
+
+
+def test_batch_finalization_event_oserror_forces_invalid_manifest(
+    tmp_path: Path, monkeypatch
+) -> None:
+    module = _module()
+    holder = _transaction_modules()
+
+    class Session:
+        def __init__(self, state_path: Path) -> None:
+            self.state_path = state_path
+            self.grid = [[0]]
+
+        def current_frame(self):
+            return SimpleNamespace(grid=self.grid, level=1)
+
+        def play(self):
+            try:
+                self.step_env({"actions": [{"action": "UP"}] * 3})
+            except OSError:
+                pass
+
+        def _execute_action(self, action, **kwargs):
+            self.grid = [[1]]
+            return {
+                "executed": True,
+                "action_name": "ACTION1",
+                "action_data": {},
+                "level": 1,
+                "score": 0,
+                "reward": 0.0,
+                "valid_actions": ["UP"],
+                "done": False,
+                "game_over": False,
+                "level_completed": False,
+                "run_complete": False,
+                "batch_index": 1,
+                "batch_size": 3,
+            }
+
+        def _execute_auto_reset(self):
+            return None
+
+        def step_env(self, arguments):
+            action = SimpleNamespace(id=SimpleNamespace(name="ACTION1"), data={})
+            self._execute_action(action, batch_index=1, batch_size=3)
+            return {
+                "executed": True,
+                "requested_count": 3,
+                "executed_count": 1,
+                "stopped_early": True,
+                "stop_reason": "invalid_action",
+            }
+
+    holder["solver"]._HarnessGameSession = Session
+    original_append = module._Context.append_event
+
+    def failing_append(self, state, event_type, payload):
+        if event_type == "batch_finalization":
+            raise OSError("batch event fsync failed")
+        return original_append(self, state, event_type, payload)
+
+    monkeypatch.setattr(module._Context, "append_event", failing_append)
+    module.install(
+        enabled=True,
+        tool_agent_module=holder["tool_agent"],
+        solver_module=holder["solver"],
+        sandbox_module=holder["sandbox"],
+        artifact_root=tmp_path / "artifacts",
+    )
+    session = Session(tmp_path / "batch-event-failure.json")
+
+    session.play()
+
+    manifest = json.loads((session._stage1_artifact_dir / "manifest.json").read_text())
+    assert manifest["status"] == "invalid"
+
+
+def test_sealed_adoption_artifacts_are_exact_and_evaluator_consumable(tmp_path: Path) -> None:
+    """A sealed real adapter trace must replay without reconstructing missing fields."""
+
+    module = _module()
+    holder = _transaction_modules("action_error")
+    tool_agent = holder["tool_agent"]
+    update = _empty_update()
+    update["planned_action_prefix"] = [{"action": "UP"}]
+    update["predicted_effect"] = "avatar moves"
+    holder["chat_message"] = {
+        "tool_calls": [{
+            "id": "decision",
+            "type": "function",
+            "function": {
+                "name": "python",
+                "arguments": json.dumps({"code": "pass", "state_update": update}),
+            },
+        }]
+    }
+
+    class Session:
+        def __init__(self, state_path: Path) -> None:
+            self.state_path = state_path
+            self.grid = [[0]]
+            self.analyzer = tool_agent.ToolAgent()
+            self.analyzer._action_handler = self._handle_action
+
+        def current_frame(self):
+            return SimpleNamespace(grid=self.grid, level=1)
+
+        def play(self):
+            self.analyzer.analyze(self.state_path, 0)
+
+        def _handle_action(self, actions):
+            action = SimpleNamespace(id=SimpleNamespace(name="ACTION1"), data={})
+            payload = self._execute_action(action, batch_index=1, batch_size=1)
+            return {
+                "action_result": payload,
+                "state": {"current_frame": self.grid, "history": [], "valid_actions": ["UP"]},
+            }
+
+        def _execute_action(self, action, **kwargs):
+            self.grid = [[1]]
+            return {
+                "executed": True,
+                "action_name": "ACTION1",
+                "action_data": {},
+                "level": 1,
+                "score": 0,
+                "reward": 0.0,
+                "valid_actions": ["UP"],
+                "done": False,
+                "game_over": False,
+                "level_completed": False,
+                "run_complete": False,
+                "batch_index": kwargs["batch_index"],
+                "batch_size": kwargs["batch_size"],
+            }
+
+        def _execute_auto_reset(self):
+            return None
+
+        def step_env(self, arguments):
+            return {}
+
+    holder["solver"]._HarnessGameSession = Session
+    module.install(
+        enabled=True,
+        tool_agent_module=tool_agent,
+        solver_module=holder["solver"],
+        sandbox_module=holder["sandbox"],
+        artifact_root=tmp_path / "artifacts",
+    )
+    session = Session(tmp_path / "evaluator.json")
+    session.play()
+    root = session._stage1_artifact_dir
+    attempts = [json.loads(line) for line in (root / "attempts.jsonl").read_text().splitlines()]
+    turns = [json.loads(line) for line in (root / "turns.jsonl").read_text().splitlines()]
+    registry = json.loads((root / "issued_receipt_registry.json").read_text())
+    owners = json.loads((root / "evidence_owners.json").read_text())
+    verifier_key = session.analyzer._stage1_session_state.verifier_key
+
+    report = evaluate_adoption(attempts, turns, registry, owners, attempts, verifier_key)
+
+    assert report.valid, report.validation_errors
+    assert turns[0]["accepted_update"] == update
+    assert turns[0]["accepted_attempt_index"] == 0
+    assert turns[0]["action_attempt_index"] == 0
+    assert turns[0]["executed_actions"] == [{"action": "UP"}]
+    assert len(turns[0]["action_outcome_ids"]) == 1
+    assert owners == [{
+        "transition_index": 0,
+        "session_id": turns[0]["session_id"],
+        "game_id": turns[0]["game_id"],
+    }]
+    assert turns[0]["terminal"] is False
+    assert registry["query_receipts"] == []
+    assert len(registry["action_outcomes"]) == 1
+    assert report.direct_useful_turn_ids == ()
+    assert "verifier" not in json.dumps(json.loads((root / "manifest.json").read_text())).lower()
+
+    distinct = json.loads(json.dumps(update))
+    distinct["planned_action_prefix"] = [{"action": "LEFT"}]
+    distinct["predicted_effect"] = "avatar moves left"
+    holder["chat_message"]["tool_calls"][0]["function"]["arguments"] = json.dumps(
+        {"code": "pass", "state_update": distinct}
+    )
+    second = Session(tmp_path / "evaluator-distinct.json")
+    second.play()
+    second_root = second._stage1_artifact_dir
+    second_turns = [
+        json.loads(line) for line in (second_root / "turns.jsonl").read_text().splitlines()
+    ]
+    second_attempts = [
+        json.loads(line) for line in (second_root / "attempts.jsonl").read_text().splitlines()
+    ]
+    second_report = evaluate_adoption(
+        second_attempts,
+        second_turns,
+        json.loads((second_root / "issued_receipt_registry.json").read_text()),
+        json.loads((second_root / "evidence_owners.json").read_text()),
+        second_attempts,
+        second.analyzer._stage1_session_state.verifier_key,
+    )
+    assert second_report.valid, second_report.validation_errors
+    assert second_turns[0]["accepted_update"] == distinct
+    assert turns[0]["accepted_update"] != second_turns[0]["accepted_update"]
