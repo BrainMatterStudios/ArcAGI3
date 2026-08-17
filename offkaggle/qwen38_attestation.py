@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+import threading
 from collections.abc import Mapping
 
 from cryptography.exceptions import InvalidSignature
@@ -22,6 +23,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 _SCHEMA_VERSION = 1
 _ALGORITHM = "Ed25519"
 _SEED_BYTES = 32
+_SIGNATURE_BYTES = 64
+_MAX_READ_INTERRUPTS = 4
+_CLOSE_ATTEMPTS = 4
 _MAX_JSON_DEPTH = 64
 _MAX_JSON_NODES = 10_000
 _MAX_JSON_STRING_CHARS = 1_000_000
@@ -145,10 +149,11 @@ def _validated_public_contract(contract: object) -> tuple[bytes, str]:
 class ArmSigner:
     """Authority that permits exactly one export of a raw signing seed."""
 
-    __slots__ = ("_key_id", "_public_hex", "_seed")
+    __slots__ = ("_key_id", "_lock", "_public_hex", "_seed")
 
     def __init__(self, seed: bytes, raw_public: bytes) -> None:
         self._seed: bytearray | None = bytearray(seed)
+        self._lock = threading.Lock()
         self._public_hex = raw_public.hex()
         self._key_id = hashlib.sha256(raw_public).hexdigest()
 
@@ -164,35 +169,46 @@ class ArmSigner:
         }
 
     def raw_seed_once(self) -> bytearray:
-        if self._seed is None:
-            raise RuntimeError("seed export already used")
-        exported = bytearray(self._seed)
-        self._seed[:] = b"\x00" * len(self._seed)
-        self._seed = None
+        with self._lock:
+            seed = self._seed
+            if seed is None:
+                raise RuntimeError("seed export already used")
+            self._seed = None
+        try:
+            exported = bytearray(seed)
+        finally:
+            seed[:] = b"\x00" * len(seed)
         return exported
 
 
 class OneShotSigner:
     """Ed25519 signer that destroys its signing authority after one signature."""
 
-    __slots__ = ("_key_id", "_signing_key", "_used")
+    __slots__ = ("_key_id", "_lock", "_signing_key", "_used")
 
     def __init__(self, signing_key: Ed25519PrivateKey, key_id: str) -> None:
         self._signing_key: Ed25519PrivateKey | None = signing_key
         self._key_id = key_id
+        self._lock = threading.Lock()
         self._used = False
 
     def __repr__(self) -> str:
         return f"OneShotSigner(key_id={self._key_id!r}, used={self._used!r})"
 
     def sign(self, payload: Mapping[str, object]) -> dict[str, object]:
-        if self._used or self._signing_key is None:
-            raise RuntimeError("signer already used")
+        with self._lock:
+            if self._used or self._signing_key is None:
+                raise RuntimeError("signer already used")
+            signing_key = self._signing_key
+            self._used = True
+            self._signing_key = None
         canonical, detached = _canonical_payload(payload)
-        signing_key = self._signing_key
-        signature = signing_key.sign(canonical)
-        self._used = True
-        self._signing_key = None
+        try:
+            signature = signing_key.sign(canonical)
+            if type(signature) is not bytes or len(signature) != _SIGNATURE_BYTES:
+                raise ValueError("invalid signature result")
+        except Exception:
+            raise RuntimeError("signing failed") from None
         return {
             "schema_version": _SCHEMA_VERSION,
             "algorithm": _ALGORITHM,
@@ -212,6 +228,18 @@ def generate_arm_signer() -> ArmSigner:
     return ArmSigner(seed, _raw_public_key(signing_key))
 
 
+def _close_descriptor(fd: int) -> None:
+    for attempt in range(_CLOSE_ATTEMPTS):
+        try:
+            _close(fd)
+            return
+        except OSError as exc:
+            interrupted = isinstance(exc, InterruptedError) or exc.errno == errno.EINTR
+            if interrupted and attempt + 1 < _CLOSE_ATTEMPTS:
+                continue
+            raise ValueError("invalid signing descriptor") from None
+
+
 def read_one_shot_signer(
     fd: int,
     expected: Mapping[str, object],
@@ -221,6 +249,7 @@ def read_one_shot_signer(
         raise ValueError("invalid signing descriptor")
 
     seed_buffer = bytearray()
+    read_interruptions = 0
     try:
         expected_public, key_id = _validated_public_contract(expected)
         while len(seed_buffer) < _SEED_BYTES + 1:
@@ -228,6 +257,9 @@ def read_one_shot_signer(
                 chunk = _read(fd, _SEED_BYTES + 1 - len(seed_buffer))
             except OSError as exc:
                 if isinstance(exc, InterruptedError) or exc.errno == errno.EINTR:
+                    read_interruptions += 1
+                    if read_interruptions >= _MAX_READ_INTERRUPTS:
+                        raise ValueError("invalid signing descriptor") from None
                     continue
                 raise ValueError("invalid signing descriptor") from None
             if type(chunk) is not bytes or len(chunk) > _SEED_BYTES + 1 - len(seed_buffer):
@@ -250,8 +282,8 @@ def read_one_shot_signer(
         active_error = sys.exc_info()[0] is not None
         seed_buffer[:] = b"\x00" * len(seed_buffer)
         try:
-            _close(fd)
-        except OSError:
+            _close_descriptor(fd)
+        except ValueError:
             if not active_error:
                 raise ValueError("invalid signing descriptor") from None
 
