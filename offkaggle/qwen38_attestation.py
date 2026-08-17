@@ -8,7 +8,6 @@ import json
 import math
 import os
 import re
-import sys
 import threading
 from collections.abc import Mapping
 
@@ -25,7 +24,6 @@ _ALGORITHM = "Ed25519"
 _SEED_BYTES = 32
 _SIGNATURE_BYTES = 64
 _MAX_READ_INTERRUPTS = 4
-_CLOSE_ATTEMPTS = 4
 _MAX_JSON_DEPTH = 64
 _MAX_JSON_NODES = 10_000
 _MAX_JSON_STRING_CHARS = 1_000_000
@@ -202,42 +200,168 @@ class OneShotSigner:
             signing_key = self._signing_key
             self._used = True
             self._signing_key = None
-        canonical, detached = _canonical_payload(payload)
         try:
-            signature = signing_key.sign(canonical)
-            if type(signature) is not bytes or len(signature) != _SIGNATURE_BYTES:
-                raise ValueError("invalid signature result")
-        except Exception:
+            status, envelope = _attempt_signing(signing_key, self._key_id, payload)
+        except BaseException:
+            status, envelope = "signing_failed", None
+        finally:
+            signing_key = None
+        if status == "invalid_payload":
+            raise ValueError("invalid payload") from None
+        if status != "ok" or envelope is None:
             raise RuntimeError("signing failed") from None
-        return {
-            "schema_version": _SCHEMA_VERSION,
-            "algorithm": _ALGORITHM,
-            "key_id": self._key_id,
-            "payload": detached,
-            "signature": signature.hex(),
-        }
+        return envelope
+
+
+def _attempt_signing(
+    signing_key: Ed25519PrivateKey,
+    key_id: str,
+    payload: object,
+) -> tuple[str, dict[str, object] | None]:
+    try:
+        canonical, detached = _canonical_payload(payload)
+    except BaseException:
+        return "invalid_payload", None
+    try:
+        signature = signing_key.sign(canonical)
+        if type(signature) is not bytes or len(signature) != _SIGNATURE_BYTES:
+            return "signing_failed", None
+        envelope = _build_signed_envelope(key_id, detached, signature)
+        return "ok", envelope
+    except BaseException:
+        return "signing_failed", None
+
+
+def _build_signed_envelope(
+    key_id: str,
+    payload: dict[str, object],
+    signature: bytes,
+) -> dict[str, object]:
+    return {
+        "schema_version": _SCHEMA_VERSION,
+        "algorithm": _ALGORITHM,
+        "key_id": key_id,
+        "payload": payload,
+        "signature": signature.hex(),
+    }
 
 
 def generate_arm_signer() -> ArmSigner:
-    signing_key = Ed25519PrivateKey.generate()
-    seed = signing_key.private_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PrivateFormat.Raw,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
-    return ArmSigner(seed, _raw_public_key(signing_key))
+    try:
+        signer = _attempt_generate_arm_signer()
+    except BaseException:
+        signer = None
+    if signer is None:
+        raise RuntimeError("key generation failed") from None
+    return signer
 
 
-def _close_descriptor(fd: int) -> None:
-    for attempt in range(_CLOSE_ATTEMPTS):
+def _attempt_generate_arm_signer() -> ArmSigner | None:
+    signer: ArmSigner | None = None
+    signing_key: Ed25519PrivateKey | None = None
+    raw_seed: bytes | None = None
+    seed_buffer = bytearray()
+    try:
+        signing_key = Ed25519PrivateKey.generate()
+        raw_seed = signing_key.private_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PrivateFormat.Raw,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        if type(raw_seed) is not bytes or len(raw_seed) != _SEED_BYTES:
+            return None
+        seed_buffer.extend(raw_seed)
+        raw_seed = None
+        raw_public = _raw_public_key(signing_key)
+        if type(raw_public) is not bytes or len(raw_public) != _SEED_BYTES:
+            return None
+        signer = ArmSigner(bytes(seed_buffer), raw_public)
+    except BaseException:
+        signer = None
+    finally:
+        raw_seed = None
+        seed_buffer[:] = b"\x00" * len(seed_buffer)
+        signing_key = None
+    return signer
+
+
+def _consume_signer_descriptor(
+    fd: int,
+    expected: object,
+) -> tuple[str, OneShotSigner | None]:
+    status = "invalid_descriptor"
+    signer: OneShotSigner | None = None
+    seed_buffer = bytearray()
+    read_interruptions = 0
+    signing_key: Ed25519PrivateKey | None = None
+    chunk: bytes | None = None
+    try:
+        try:
+            expected_public, key_id = _validated_public_contract(expected)
+        except BaseException:
+            status = "invalid_public_contract"
+        else:
+            status = "reading"
+            while len(seed_buffer) < _SEED_BYTES + 1:
+                try:
+                    chunk = _read(fd, _SEED_BYTES + 1 - len(seed_buffer))
+                except OSError as error:
+                    interrupted = (
+                        isinstance(error, InterruptedError)
+                        or error.errno == errno.EINTR
+                    )
+                    if interrupted:
+                        read_interruptions += 1
+                        if read_interruptions < _MAX_READ_INTERRUPTS:
+                            continue
+                    status = "invalid_descriptor"
+                    break
+                except BaseException:
+                    status = "invalid_descriptor"
+                    break
+                if (
+                    type(chunk) is not bytes
+                    or len(chunk) > _SEED_BYTES + 1 - len(seed_buffer)
+                ):
+                    status = "invalid_descriptor"
+                    break
+                if not chunk:
+                    break
+                seed_buffer.extend(chunk)
+
+            if status == "reading":
+                if len(seed_buffer) != _SEED_BYTES:
+                    status = "invalid_seed"
+                else:
+                    try:
+                        signing_key = Ed25519PrivateKey.from_private_bytes(
+                            bytes(seed_buffer),
+                        )
+                        actual_public = _raw_public_key(signing_key)
+                    except BaseException:
+                        status = "invalid_seed"
+                    else:
+                        if actual_public != expected_public:
+                            status = "public_mismatch"
+                        else:
+                            signer = OneShotSigner(signing_key, key_id)
+                            status = "ok"
+    except BaseException:
+        status = "invalid_descriptor"
+        signer = None
+    finally:
+        seed_buffer[:] = b"\x00" * len(seed_buffer)
+        chunk = None
+        signing_key = None
+        # close(2) may have consumed the fd even when reporting EINTR. A retry
+        # could therefore close an unrelated descriptor that reused the number.
         try:
             _close(fd)
-            return
-        except OSError as exc:
-            interrupted = isinstance(exc, InterruptedError) or exc.errno == errno.EINTR
-            if interrupted and attempt + 1 < _CLOSE_ATTEMPTS:
-                continue
-            raise ValueError("invalid signing descriptor") from None
+        except BaseException:
+            if status == "ok":
+                status = "invalid_descriptor"
+                signer = None
+    return status, signer
 
 
 def read_one_shot_signer(
@@ -248,44 +372,16 @@ def read_one_shot_signer(
     if type(fd) is not int or fd < 0:
         raise ValueError("invalid signing descriptor")
 
-    seed_buffer = bytearray()
-    read_interruptions = 0
-    try:
-        expected_public, key_id = _validated_public_contract(expected)
-        while len(seed_buffer) < _SEED_BYTES + 1:
-            try:
-                chunk = _read(fd, _SEED_BYTES + 1 - len(seed_buffer))
-            except OSError as exc:
-                if isinstance(exc, InterruptedError) or exc.errno == errno.EINTR:
-                    read_interruptions += 1
-                    if read_interruptions >= _MAX_READ_INTERRUPTS:
-                        raise ValueError("invalid signing descriptor") from None
-                    continue
-                raise ValueError("invalid signing descriptor") from None
-            if type(chunk) is not bytes or len(chunk) > _SEED_BYTES + 1 - len(seed_buffer):
-                raise ValueError("invalid signing descriptor")
-            if not chunk:
-                break
-            seed_buffer.extend(chunk)
-
-        if len(seed_buffer) != _SEED_BYTES:
-            raise ValueError("invalid signing seed")
-        try:
-            signing_key = Ed25519PrivateKey.from_private_bytes(bytes(seed_buffer))
-            actual_public = _raw_public_key(signing_key)
-        except (TypeError, ValueError):
-            raise ValueError("invalid signing seed") from None
-        if actual_public != expected_public:
-            raise ValueError("signing seed does not match public key")
-        return OneShotSigner(signing_key, key_id)
-    finally:
-        active_error = sys.exc_info()[0] is not None
-        seed_buffer[:] = b"\x00" * len(seed_buffer)
-        try:
-            _close_descriptor(fd)
-        except ValueError:
-            if not active_error:
-                raise ValueError("invalid signing descriptor") from None
+    status, signer = _consume_signer_descriptor(fd, expected)
+    if status == "ok" and signer is not None:
+        return signer
+    if status == "invalid_public_contract":
+        raise ValueError("invalid public key contract") from None
+    if status == "invalid_seed":
+        raise ValueError("invalid signing seed") from None
+    if status == "public_mismatch":
+        raise ValueError("signing seed does not match public key") from None
+    raise ValueError("invalid signing descriptor") from None
 
 
 def verify_signed_payload(

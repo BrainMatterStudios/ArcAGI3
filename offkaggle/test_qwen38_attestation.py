@@ -9,6 +9,8 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import offkaggle.qwen38_attestation as attestation
 from offkaggle.qwen38_attestation import (
@@ -53,6 +55,90 @@ def _capture_error(operation: Callable[[], object]) -> BaseException:
     pytest.fail("expected operation to fail", pytrace=False)
 
 
+def _traceback_recovers_signing_authority(
+    error: BaseException,
+    expected_public_hex: str,
+) -> bool:
+    pending: list[tuple[object, int]] = []
+    pending_errors: list[BaseException] = [error]
+    seen_errors: set[int] = set()
+    while pending_errors:
+        current_error = pending_errors.pop()
+        error_identity = id(current_error)
+        if error_identity in seen_errors:
+            continue
+        seen_errors.add(error_identity)
+        traceback = current_error.__traceback__
+        while traceback is not None:
+            pending.extend((value, 0) for value in traceback.tb_frame.f_locals.values())
+            traceback = traceback.tb_next
+        if current_error.__cause__ is not None:
+            pending_errors.append(current_error.__cause__)
+        if current_error.__context__ is not None:
+            pending_errors.append(current_error.__context__)
+
+    seen: set[int] = set()
+    while pending:
+        value, depth = pending.pop()
+        identity = id(value)
+        if identity in seen:
+            continue
+        seen.add(identity)
+
+        candidate: Ed25519PrivateKey | None = None
+        if isinstance(value, Ed25519PrivateKey):
+            candidate = value
+        elif type(value) in {bytes, bytearray} and len(value) == 32:
+            try:
+                candidate = Ed25519PrivateKey.from_private_bytes(bytes(value))
+            except (TypeError, ValueError):
+                pass
+
+        if candidate is not None:
+            public_hex = candidate.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            ).hex()
+            if public_hex == expected_public_hex:
+                signature = candidate.sign(b"traceback authority recovery probe")
+                candidate.public_key().verify(
+                    signature, b"traceback authority recovery probe",
+                )
+                return True
+
+        if depth >= 2:
+            continue
+        if type(value) is dict:
+            pending.extend((child, depth + 1) for child in value.values())
+        elif type(value) in {list, tuple, set}:
+            pending.extend((child, depth + 1) for child in value)
+        else:
+            attributes = getattr(value, "__dict__", None)
+            if type(attributes) is dict:
+                pending.extend((child, depth + 1) for child in attributes.values())
+            for slot in getattr(type(value), "__slots__", ()):
+                if type(slot) is str and hasattr(value, slot):
+                    pending.append((getattr(value, slot), depth + 1))
+    return False
+
+
+def _require_no_traceback_authority(
+    error: BaseException,
+    expected_public_hex: str,
+) -> None:
+    if _traceback_recovers_signing_authority(error, expected_public_hex):
+        pytest.fail(
+            "escaping traceback retained usable signing authority", pytrace=False,
+        )
+
+
+def _public_hex(private_key: Ed25519PrivateKey) -> str:
+    return private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    ).hex()
+
+
 def test_generated_signer_exposes_only_exact_public_identity() -> None:
     authority = generate_arm_signer()
     public = authority.public_contract()
@@ -65,6 +151,80 @@ def test_generated_signer_exposes_only_exact_public_identity() -> None:
     assert public["public_key"] == public["public_key"].lower()
     assert public["key_id"] == public["key_id"].lower()
     assert "private" not in repr(authority).casefold()
+
+
+def test_generation_private_seed_failure_hides_generated_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private_key = Ed25519PrivateKey.generate()
+
+    class PrivateSeedFailure:
+        __slots__ = ("private_key",)
+
+        def __init__(self, key: Ed25519PrivateKey) -> None:
+            self.private_key = key
+
+        def private_bytes(self, *args, **kwargs) -> bytes:
+            raise RuntimeError("private seed backend detail")
+
+    class FixedFactory:
+        @staticmethod
+        def generate() -> PrivateSeedFailure:
+            return PrivateSeedFailure(private_key)
+
+    monkeypatch.setattr(attestation, "Ed25519PrivateKey", FixedFactory)
+    error = _capture_error(generate_arm_signer)
+
+    if type(error) is not RuntimeError:
+        pytest.fail("key generation leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "key generation failed")
+    _require_no_traceback_authority(error, _public_hex(private_key))
+
+
+def test_generation_public_key_failure_hides_generated_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private_key = Ed25519PrivateKey.generate()
+
+    class FixedFactory:
+        @staticmethod
+        def generate() -> Ed25519PrivateKey:
+            return private_key
+
+    def fail_public_key(key: Ed25519PrivateKey) -> bytes:
+        raise RuntimeError("public key backend detail")
+
+    monkeypatch.setattr(attestation, "Ed25519PrivateKey", FixedFactory)
+    monkeypatch.setattr(attestation, "_raw_public_key", fail_public_key)
+    error = _capture_error(generate_arm_signer)
+
+    if type(error) is not RuntimeError:
+        pytest.fail("key generation leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "key generation failed")
+    _require_no_traceback_authority(error, _public_hex(private_key))
+
+
+def test_generation_signer_construction_failure_hides_seed_and_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private_key = Ed25519PrivateKey.generate()
+
+    class FixedFactory:
+        @staticmethod
+        def generate() -> Ed25519PrivateKey:
+            return private_key
+
+    def fail_signer_construction(seed: bytes, raw_public: bytes) -> object:
+        raise RuntimeError("signer construction detail")
+
+    monkeypatch.setattr(attestation, "Ed25519PrivateKey", FixedFactory)
+    monkeypatch.setattr(attestation, "ArmSigner", fail_signer_construction)
+    error = _capture_error(generate_arm_signer)
+
+    if type(error) is not RuntimeError:
+        pytest.fail("key generation leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "key generation failed")
+    _require_no_traceback_authority(error, _public_hex(private_key))
 
 
 def test_seed_export_authority_is_consumed_once_without_secret_leakage() -> None:
@@ -104,14 +264,21 @@ def test_seed_crosses_one_descriptor_and_signs_once_without_secret_leakage() -> 
 
 def test_invalid_payload_attempt_consumes_signing_authority() -> None:
     authority = generate_arm_signer()
+    public = authority.public_contract()
     signer = read_one_shot_signer(
-        _descriptor(bytes(authority.raw_seed_once())), authority.public_contract(),
+        _descriptor(bytes(authority.raw_seed_once())), public,
     )
 
-    with pytest.raises(ValueError, match="payload"):
-        signer.sign({"schema_version": True})
-    with pytest.raises(RuntimeError, match="already used"):
-        signer.sign({"schema_version": 1, "domain": "must-not-sign"})
+    error = _capture_error(lambda: signer.sign({"schema_version": True}))
+
+    if type(error) is not ValueError:
+        pytest.fail("invalid payload leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "invalid payload")
+    _require_no_traceback_authority(error, str(public["public_key"]))
+    reuse_error = _capture_error(
+        lambda: signer.sign({"schema_version": 1, "domain": "must-not-sign"}),
+    )
+    _require_generic_message(reuse_error, "signer already used")
 
 
 def test_backend_failure_consumes_authority_and_hides_backend_detail(
@@ -123,10 +290,16 @@ def test_backend_failure_consumes_authority_and_hides_backend_detail(
     signer = read_one_shot_signer(_descriptor(bytes(seed)), authority.public_contract())
 
     class FailingBackend:
+        __slots__ = ("private_key",)
+
+        def __init__(self, private_key: Ed25519PrivateKey) -> None:
+            self.private_key = private_key
+
         def sign(self, payload: bytes) -> bytes:
             raise RuntimeError(f"backend detail containing {seed_hex}")
 
-    monkeypatch.setattr(signer, "_signing_key", FailingBackend())
+    backend = FailingBackend(signer._signing_key)
+    monkeypatch.setattr(signer, "_signing_key", backend)
 
     error = _capture_error(
         lambda: signer.sign({"schema_version": 1, "domain": "backend-failure"}),
@@ -136,11 +309,43 @@ def test_backend_failure_consumes_authority_and_hides_backend_detail(
         pytest.fail("backend signing leaked a non-generic error", pytrace=False)
     _require_generic_message(error, "signing failed")
     _require_secret_absent(seed_hex, error)
+    _require_no_traceback_authority(
+        error, str(authority.public_contract()["public_key"]),
+    )
     reuse_error = _capture_error(
         lambda: signer.sign({"schema_version": 1, "domain": "must-not-sign"}),
     )
     if type(reuse_error) is not RuntimeError:
         pytest.fail("signer reuse leaked a non-generic error", pytrace=False)
+    _require_generic_message(reuse_error, "signer already used")
+
+
+def test_envelope_construction_failure_hides_consumed_signing_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+    signer = read_one_shot_signer(
+        _descriptor(bytes(authority.raw_seed_once())), public,
+    )
+
+    def fail_envelope(*args, **kwargs) -> dict[str, object]:
+        raise RuntimeError("envelope construction detail")
+
+    monkeypatch.setattr(
+        attestation, "_build_signed_envelope", fail_envelope, raising=False,
+    )
+    error = _capture_error(
+        lambda: signer.sign({"schema_version": 1, "domain": "envelope-failure"}),
+    )
+
+    if type(error) is not RuntimeError:
+        pytest.fail("envelope construction leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "signing failed")
+    _require_no_traceback_authority(error, str(public["public_key"]))
+    reuse_error = _capture_error(
+        lambda: signer.sign({"schema_version": 1, "domain": "must-not-sign"}),
+    )
     _require_generic_message(reuse_error, "signer already used")
 
 
@@ -242,17 +447,21 @@ def test_descriptor_rejects_seed_that_does_not_match_precommitted_public_key() -
     expected = generate_arm_signer()
     wrong = generate_arm_signer()
     wrong_seed = wrong.raw_seed_once()
+    wrong_seed_hex = bytes(wrong_seed).hex()
+    descriptor = _descriptor(bytes(wrong_seed))
+    wrong_seed[:] = b"\x00" * len(wrong_seed)
 
     error = _capture_error(
-        lambda: read_one_shot_signer(
-            _descriptor(bytes(wrong_seed)), expected.public_contract(),
-        ),
+        lambda: read_one_shot_signer(descriptor, expected.public_contract()),
     )
 
     if type(error) is not ValueError:
         pytest.fail("seed mismatch leaked a non-generic error", pytrace=False)
     _require_generic_message(error, "signing seed does not match public key")
-    _require_secret_absent(bytes(wrong_seed).hex(), error)
+    _require_secret_absent(wrong_seed_hex, error)
+    _require_no_traceback_authority(
+        error, str(wrong.public_contract()["public_key"]),
+    )
 
 
 def test_descriptor_tolerates_eintr_and_partial_reads_with_bounded_requests(
@@ -317,30 +526,86 @@ def test_descriptor_read_eintr_retries_are_bounded_and_failure_is_generic(
         os.read(descriptor, 1)
 
 
-def test_descriptor_close_retries_eintr_until_real_descriptor_is_closed(
+def test_descriptor_read_failure_traceback_cannot_recover_full_seed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+    seed = authority.raw_seed_once()
+    seed_bytes = bytes(seed)
+    seed[:] = b"\x00" * len(seed)
+    descriptor = _descriptor(b"")
+    responses: list[bytes | BaseException] = [
+        seed_bytes,
+        OSError(errno.EIO, "read failed after full seed"),
+    ]
+
+    def full_seed_then_failure(fd: int, size: int) -> bytes:
+        response = responses.pop(0)
+        if isinstance(response, BaseException):
+            raise response
+        return response
+
+    monkeypatch.setattr(attestation, "_read", full_seed_then_failure)
+    error = _capture_error(
+        lambda: read_one_shot_signer(descriptor, public),
+    )
+
+    if type(error) is not ValueError:
+        pytest.fail("descriptor read leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "invalid signing descriptor")
+    _require_no_traceback_authority(error, str(public["public_key"]))
+
+
+def test_descriptor_close_eintr_never_retries_or_closes_reused_descriptor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     authority = generate_arm_signer()
     descriptor = _descriptor(bytes(authority.raw_seed_once()))
     close_attempts = 0
+    replacement_read: int | None = None
+    replacement_write: int | None = None
 
-    def interrupted_then_real_close(fd: int) -> None:
-        nonlocal close_attempts
+    def close_reuse_then_interrupt(fd: int) -> None:
+        nonlocal close_attempts, replacement_read, replacement_write
         close_attempts += 1
-        if close_attempts < 3:
-            raise InterruptedError()
         os.close(fd)
+        if close_attempts == 1:
+            replacement_read, replacement_write = os.pipe()
+            if replacement_read != fd:
+                os.dup2(replacement_read, fd)
+                os.close(replacement_read)
+                replacement_read = fd
+        raise InterruptedError()
 
-    monkeypatch.setattr(attestation, "_close", interrupted_then_real_close)
+    monkeypatch.setattr(attestation, "_close", close_reuse_then_interrupt)
+    error = _capture_error(
+        lambda: read_one_shot_signer(descriptor, authority.public_contract()),
+    )
 
-    read_one_shot_signer(descriptor, authority.public_contract())
+    try:
+        if type(error) is not ValueError:
+            pytest.fail("close EINTR leaked a non-generic error", pytrace=False)
+        _require_generic_message(error, "invalid signing descriptor")
+        _require_no_traceback_authority(
+            error, str(authority.public_contract()["public_key"]),
+        )
+        if close_attempts != 1:
+            pytest.fail("descriptor close retried after EINTR", pytrace=False)
+        if replacement_read is None or replacement_write is None:
+            pytest.fail("replacement descriptor was not created", pytrace=False)
+        os.write(replacement_write, b"x")
+        if os.read(replacement_read, 1) != b"x":
+            pytest.fail("replacement descriptor was not usable", pytrace=False)
+    finally:
+        for replacement_fd in (replacement_read, replacement_write):
+            try:
+                os.close(replacement_fd)
+            except OSError:
+                pass
 
-    assert close_attempts == 3
-    with pytest.raises(OSError):
-        os.read(descriptor, 1)
 
-
-def test_descriptor_close_retries_are_bounded_and_failure_is_generic(
+def test_descriptor_close_failure_is_single_attempt_and_generic(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     authority = generate_arm_signer()
@@ -365,12 +630,16 @@ def test_descriptor_close_retries_are_bounded_and_failure_is_generic(
             pytest.fail("descriptor close leaked a non-generic error", pytrace=False)
         _require_generic_message(error, "invalid signing descriptor")
         _require_secret_absent(seed_hex, error)
-        assert 1 < close_attempts <= 8
+        _require_no_traceback_authority(
+            error, str(authority.public_contract()["public_key"]),
+        )
+        if close_attempts != 1:
+            pytest.fail("descriptor close was attempted more than once", pytrace=False)
     finally:
         os.close(descriptor)
 
 
-def test_seed_error_survives_eintr_then_close_failure(
+def test_seed_error_survives_single_close_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     descriptor = _descriptor(b"x" * 31)
@@ -380,9 +649,7 @@ def test_seed_error_survives_eintr_then_close_failure(
         nonlocal close_attempts
         assert fd == descriptor
         close_attempts += 1
-        if close_attempts == 1:
-            raise InterruptedError()
-        raise OSError(errno.EIO, "close backend detail")
+        raise InterruptedError("close backend detail")
 
     monkeypatch.setattr(attestation, "_close", interrupted_then_failed_close)
     try:
@@ -393,7 +660,7 @@ def test_seed_error_survives_eintr_then_close_failure(
 
         _require_generic_message(raised.value, "invalid signing seed")
         assert "close backend detail" not in str(raised.value)
-        assert close_attempts == 2
+        assert close_attempts == 1
     finally:
         os.close(descriptor)
 
