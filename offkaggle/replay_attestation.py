@@ -185,8 +185,8 @@ def bound_file(path: Path) -> BoundFile:
             raise ValueError(f"bound path has a symlink component: {current}")
         current = current.parent
     before = path.lstat()
-    if not stat.S_ISREG(before.st_mode):
-        raise ValueError(f"bound path is not a regular file: {path}")
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise ValueError(f"bound path is not a regular file with link count one: {path}")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         descriptor = os.open(path, flags)
@@ -194,7 +194,7 @@ def bound_file(path: Path) -> BoundFile:
         raise ValueError(f"bound path cannot be opened safely: {path}") from exc
     try:
         opened = os.fstat(descriptor)
-        if not stat.S_ISREG(opened.st_mode) or (
+        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or (
             before.st_dev, before.st_ino
         ) != (opened.st_dev, opened.st_ino):
             raise ValueError(f"bound path changed before read: {path}")
@@ -208,9 +208,11 @@ def bound_file(path: Path) -> BoundFile:
         stable = (
             opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns,
             opened.st_ctime_ns,
+            opened.st_nlink,
         ) == (
             after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
             after.st_ctime_ns,
+            after.st_nlink,
         )
         if not stable:
             raise ValueError(f"bound path changed during read: {path}")
@@ -219,6 +221,18 @@ def bound_file(path: Path) -> BoundFile:
             raise ValueError(f"bound path size changed during read: {path}")
     finally:
         os.close(descriptor)
+    current = path.lstat()
+    final_identity = (
+        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
+        after.st_ctime_ns, after.st_nlink,
+    )
+    current_identity = (
+        current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns,
+        current.st_ctime_ns, current.st_nlink,
+    )
+    if (final_identity != current_identity or not stat.S_ISREG(current.st_mode)
+            or current.st_nlink != 1):
+        raise ValueError(f"bound path changed after read: {path}")
     return BoundFile(path=path, content=content, sha256=hashlib.sha256(content).hexdigest())
 
 
@@ -529,6 +543,58 @@ def code_tree_sha256(root: Path) -> str:
     if not rows:
         raise ValueError(f"code tree has no Python source files: {root}")
     return hashlib.sha256(CODE_TREE_DOMAIN + _canonical_json(sorted(rows))).hexdigest()
+
+
+def authoritative_replay_dependency_paths(
+    *, benchmark_paths: Mapping[str, Path],
+    clone_maps: Mapping[str, Iterable[tuple[str, str]]],
+    environments_dir: Path,
+    replay_code_path: Path,
+) -> dict[str, Path]:
+    """Return each live replay authority exactly once under a deterministic role."""
+    if not benchmark_paths or set(benchmark_paths) != set(clone_maps):
+        raise ValueError("replay dependency arm sets are empty or unequal")
+    scorecard_path, arcengine_root = _runtime_code_paths()
+    paths: dict[str, Path] = {
+        f"benchmark:{arm}": Path(path)
+        for arm, path in sorted(benchmark_paths.items())
+    }
+    source_ids = sorted({source for mapping in clone_maps.values() for _, source in mapping})
+    if not source_ids:
+        raise ValueError("replay dependencies require source environments")
+    for source_id in source_ids:
+        source = _source_environment_path(environments_dir, source_id)
+        paths[f"environment:{source_id}:source"] = source
+        paths[f"environment:{source_id}:metadata"] = source.parent / "metadata.json"
+    paths["toolkit_scorecard"] = scorecard_path
+    paths["replay_code"] = Path(replay_code_path)
+    paths["replay_attestor"] = Path(__file__)
+    for directory, dirnames, filenames in os.walk(arcengine_root, followlinks=False):
+        base = Path(directory)
+        for name in list(dirnames):
+            child = base / name
+            if child.is_symlink():
+                raise ValueError(f"arcengine tree contains symlink directory: {child}")
+            if name == "__pycache__":
+                dirnames.remove(name)
+        for name in sorted(filenames):
+            if name.endswith(".py"):
+                relative = (base / name).relative_to(arcengine_root).as_posix()
+                paths[f"arcengine:{relative}"] = base / name
+    if not any(role.startswith("arcengine:") for role in paths):
+        raise ValueError("arcengine dependency tree is empty")
+    resolved: set[Path] = set()
+    inodes: set[tuple[int, int]] = set()
+    for role, path in paths.items():
+        item = bound_file(path)
+        canonical = item.path.resolve(strict=True)
+        stat_result = item.path.stat()
+        inode = (stat_result.st_dev, stat_result.st_ino)
+        if canonical in resolved or inode in inodes:
+            raise ValueError(f"replay dependency is repeated: {role}")
+        resolved.add(canonical)
+        inodes.add(inode)
+    return dict(sorted(paths.items()))
 
 
 def _decode_object(content: bytes, label: str) -> Mapping[str, Any]:

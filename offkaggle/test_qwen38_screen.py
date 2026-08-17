@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import asyncio
+import copy
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
@@ -269,6 +270,7 @@ def test_effective_config_reads_imported_runtime_constants() -> None:
         _LOCAL_ANALYZER_YIELD_SECONDS=60.0,
         _LOCAL_ANALYZER_ENABLE_THINKING=True,
         _LOCAL_ANALYZER_TIMEOUT=0.0,
+        _build_system_prompt=lambda **kwargs: "system prompt",
     )
     solver = SimpleNamespace(
         analyzer_model=SimpleNamespace(model_id="effective-model"),
@@ -299,7 +301,18 @@ def test_effective_config_reads_imported_runtime_constants() -> None:
         "max_actions_per_game": None,
         "concurrency": 7,
         "model": "effective-model",
-        "tool_schema_sha256": "0e9b0d2e2767a0e9e599c59853bc42f453e939048c986d927cec3d4859dd92e8",
+        "tool_schema_sha256": "259b74e297c3ac5bf018d43c8f14dc217807a3e4423468ea4d318f0528b035a7",
+        "system_prompt_sha256": hashlib.sha256(b"system prompt").hexdigest(),
+        "request_schema_version": 1,
+        "message_schema_version": 1,
+        "image_schema_version": 1,
+        "image_count": 1,
+        "request_payload_keys": [
+            "chat_template_kwargs", "messages", "model", "seed", "stream",
+            "temperature", "tool_choice", "tools", "top_k", "top_p",
+        ],
+        "stream": False,
+        "tool_choice": "auto",
     }
 
 
@@ -336,6 +349,10 @@ def test_request_sample_is_actual_sanitized_and_accounts_for_image_and_tokens() 
     )
 
     assert sample["payload"] == {
+        "raw_keys": [
+            "chat_template_kwargs", "messages", "model", "seed", "stream",
+            "temperature", "tool_choice", "tools", "top_k", "top_p",
+        ],
         "model": "effective-model",
         "stream": False,
         "temperature": 0.73,
@@ -346,6 +363,9 @@ def test_request_sample_is_actual_sanitized_and_accounts_for_image_and_tokens() 
         "thinking": True,
         "tool_choice": "required",
         "message_roles": ["user"],
+        "message_schema_version": 0,
+        "message_content_kinds": [],
+        "system_prompt_sha256": None,
         "tool_names": ["python"],
         "tool_schema_sha256": "c1bbbd0ddb9727a8feb07e375ff4a7397c771fa581ce5de5e3e0590e89215244",
     }
@@ -356,6 +376,7 @@ def test_request_sample_is_actual_sanitized_and_accounts_for_image_and_tokens() 
     }
     assert sample["authorization_present"] is True
     assert sample["header_names"] == ["Content-Type"]
+    assert sample["image_schema_version"] == 1
     assert sample["images"] == [{"width": 12, "height": 8, "png_bytes": len(buffer.getvalue())}]
     assert sample["tokens"] == {
         "input": 123,
@@ -467,7 +488,18 @@ def test_registered_identity_config_pins_request_runtime_and_serving_controls() 
         temperature=0.6, seed=38101, upscale=4, per_game_s=3600, concurrency=7
     ) == {
         "model": "Qwen/Qwen3.8-27B-FP8",
-        "tool_schema_sha256": "0e9b0d2e2767a0e9e599c59853bc42f453e939048c986d927cec3d4859dd92e8",
+        "tool_schema_sha256": "259b74e297c3ac5bf018d43c8f14dc217807a3e4423468ea4d318f0528b035a7",
+        "system_prompt_sha256": "2ffc92d92f494419d8c97105d9045d203edcbc63bb0970e6a0ce64f9a70f4ccc",
+        "request_schema_version": 1,
+        "message_schema_version": 1,
+        "image_schema_version": 1,
+        "image_count": 1,
+        "request_payload_keys": [
+            "chat_template_kwargs", "messages", "model", "seed", "stream",
+            "temperature", "tool_choice", "tools", "top_k", "top_p",
+        ],
+        "stream": False,
+        "tool_choice": "auto",
         "temperature": 0.6,
         "top_p": 0.95,
         "top_k": 20,
@@ -783,12 +815,13 @@ def test_request_recorder_rejects_unsafe_url_before_wrapped_http_call() -> None:
     assert called["http"] is False
 
 
-@pytest.mark.parametrize("field,value", [
-    ("model", "wrong-model"), ("seed", 99), ("temperature", 1.0), ("top_p", 0.5),
-    ("tools", [{"type": "function", "function": {"name": "other"}}]),
+@pytest.mark.parametrize("mutation", [
+    "model", "seed", "temperature", "top_p", "stream", "tool_choice", "stop",
+    "remove_system", "system_prompt", "tool_description", "tool_schema",
+    "image_count", "unknown_payload_key", "unknown_chat_template_key",
 ])
 def test_request_recorder_validates_every_request_before_send_and_hashes_log(
-    tmp_path: Path, field: str, value: object,
+    tmp_path: Path, mutation: str,
 ) -> None:
     driver = load_pc_driver_module()
     sent = []
@@ -807,23 +840,48 @@ def test_request_recorder_validates_every_request_before_send_and_hashes_log(
         "sample": None,
         "log_path": log_path,
         "expected": {
+            "request_schema_version": 1,
             "endpoint": driver._pc_sanitized_endpoint(
                 "https://example.test/v1/chat/completions"),
             "model": "effective-model", "temperature": 0.6, "top_p": 0.95,
             "top_k": 20, "seed": 38101, "max_tokens": None,
-                "thinking": True, "request_timeout_s": 900.0,
-                "tool_names": ["python"],
-                "tool_schema_sha256": "c1bbbd0ddb9727a8feb07e375ff4a7397c771fa581ce5de5e3e0590e89215244",
+                "thinking": True, "request_timeout_s": 900.0, "stream": False,
+                "tool_choice": "auto", "stop_tokens": [],
+                "system_prompt_sha256": hashlib.sha256(
+                    b"immutable system prompt").hexdigest(),
+                "message_schema_version": 1, "image_schema_version": 1,
+                "image_count": 1, "tool_names": ["python"],
+                "payload_keys": [
+                    "chat_template_kwargs", "max_tokens", "messages", "model", "seed",
+                    "stream", "temperature", "tool_choice", "tools", "top_k", "top_p",
+                ],
+                "tool_schema_sha256": "2fd93c88e6d80b641ea7f01ae67688b95449a8b03b1cae26d1317c18d52f448a",
         },
     }
+    png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
     driver._pc_install_request_recorder(module, sink)
     base_payload = {
         "model": "effective-model",
-        "messages": [{"role": "user", "content": "private"}],
+        "messages": [
+            {"role": "system", "content": "immutable system prompt"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "private"},
+                {"type": "image_url", "image_url": {"url": png}},
+            ]},
+        ],
         "temperature": 0.6, "top_p": 0.95, "top_k": 20, "seed": 38101,
         "max_tokens": None, "stream": False,
         "chat_template_kwargs": {"enable_thinking": True},
-        "tools": [{"type": "function", "function": {"name": "python"}}],
+        "tools": [{"type": "function", "function": {
+            "name": "python", "description": "exact model-visible tool",
+            "parameters": {
+                "type": "object",
+                "properties": {"code": {
+                    "type": "string", "description": "exact code description",
+                }},
+                "required": ["code"],
+            },
+        }}],
         "tool_choice": "auto",
     }
     module.requests.post(
@@ -831,8 +889,35 @@ def test_request_recorder_validates_every_request_before_send_and_hashes_log(
         headers={"Authorization": "Bearer hidden", "Content-Type": "application/json"},
         json=base_payload, timeout=900.0,
     )
-    wrong = dict(base_payload)
-    wrong[field] = value
+    wrong = copy.deepcopy(base_payload)
+    if mutation == "model":
+        wrong["model"] = "wrong-model"
+    elif mutation == "seed":
+        wrong["seed"] = 99
+    elif mutation == "temperature":
+        wrong["temperature"] = 1.0
+    elif mutation == "top_p":
+        wrong["top_p"] = 0.5
+    elif mutation == "stream":
+        wrong["stream"] = True
+    elif mutation == "tool_choice":
+        wrong["tool_choice"] = "none"
+    elif mutation == "stop":
+        wrong["stop"] = ["later-drift"]
+    elif mutation == "remove_system":
+        wrong["messages"] = wrong["messages"][1:]
+    elif mutation == "system_prompt":
+        wrong["messages"][0]["content"] = "changed system prompt"
+    elif mutation == "tool_description":
+        wrong["tools"][0]["function"]["description"] = "changed description"
+    elif mutation == "tool_schema":
+        wrong["tools"][0]["function"]["parameters"]["required"] = []
+    elif mutation == "image_count":
+        wrong["messages"][1]["content"] = wrong["messages"][1]["content"][:1]
+    elif mutation == "unknown_chat_template_key":
+        wrong["chat_template_kwargs"]["unexpected_control"] = True
+    else:
+        wrong["unexpected_control"] = True
     with pytest.raises(RuntimeError, match="immutable request contract"):
         module.requests.post(
             "https://example.test/v1/chat/completions",
@@ -874,7 +959,7 @@ def test_request_evidence_log_mutation_or_deletion_invalidates_result(
         name: json.loads(path.read_text(encoding="utf-8")) for name, path in paths.items()
     }, paths)
     assert any("request" in item and (
-        "missing" in item or "digest" in item or "inode" in item
+        "missing" in item or "digest" in item or "inode" in item or "identity" in item
     ) for item in violations), violations
 
 
@@ -891,17 +976,29 @@ def test_request_recorder_serializes_concurrent_append_only_records(tmp_path: Pa
     sink = {
         "sample": None, "log_path": log_path,
         "expected": {
+            "request_schema_version": 1,
             "endpoint": driver._pc_sanitized_endpoint(url),
             "model": "effective-model", "temperature": 0.6, "top_p": 0.95,
             "top_k": 20, "seed": 38101, "max_tokens": None,
             "thinking": True, "request_timeout_s": 900.0,
+            "stream": False, "tool_choice": "auto", "stop_tokens": [],
+            "system_prompt_sha256": hashlib.sha256(b"system prompt").hexdigest(),
+            "message_schema_version": 1, "image_schema_version": 1,
+            "image_count": 0,
+            "payload_keys": [
+                "chat_template_kwargs", "max_tokens", "messages", "model", "seed",
+                "stream", "temperature", "tool_choice", "tools", "top_k", "top_p",
+            ],
             "tool_names": ["python"],
             "tool_schema_sha256": "c1bbbd0ddb9727a8feb07e375ff4a7397c771fa581ce5de5e3e0590e89215244",
         },
     }
     driver._pc_install_request_recorder(module, sink)
     payload = {
-        "model": "effective-model", "messages": [{"role": "user", "content": "private"}],
+        "model": "effective-model", "messages": [
+            {"role": "system", "content": "system prompt"},
+            {"role": "user", "content": "private"},
+        ],
         "temperature": 0.6, "top_p": 0.95, "top_k": 20, "seed": 38101,
         "max_tokens": None, "stream": False,
         "chat_template_kwargs": {"enable_thinking": True},
@@ -1247,6 +1344,8 @@ def test_zero_gpu_pc_main_json_is_ineligible_through_production_summary(
     }
     config = run_wave.registered_identity_config(
         temperature=0.6, seed=38101, upscale=4, per_game_s=60, concurrency=1)
+    system_prompt = "test immutable system prompt"
+    config["system_prompt_sha256"] = hashlib.sha256(system_prompt.encode()).hexdigest()
     arm = screen.ArmExpectation(
         experimental_arm="control", runner_arm="shipped", block_id="block-live",
         run_id="run-live", source_ids=("ar25-0c556536",), environment_ids=all_ids,
@@ -1276,6 +1375,9 @@ def test_zero_gpu_pc_main_json_is_ineligible_through_production_summary(
         "_LOCAL_ANALYZER_ENABLE_THINKING": True,
     }.items():
         setattr(tool_agent, key, value)
+    tool_agent._build_system_prompt = lambda **kwargs: system_prompt
+    tool_agent._PYTHON_TOOL_DESCRIPTION = "test exact python tool"
+    config["tool_schema_sha256"] = driver._pc_expected_tool_schema_sha256(tool_agent)
 
     png_buffer = io.BytesIO()
     Image.new("RGB", (2, 3)).save(png_buffer, format="PNG")
@@ -1344,23 +1446,30 @@ def test_zero_gpu_pc_main_json_is_ineligible_through_production_summary(
                 endpoint + "/chat/completions",
                 headers={"Authorization": "Bearer secret", "Content-Type": "application/json"},
                 timeout=900.0,
-                json={
-                    "model": model, "stream": True, "temperature": 0.6,
-                    "top_p": 0.95, "top_k": 20, "seed": 38101,
-                    "max_tokens": None, "chat_template_kwargs": {"enable_thinking": True},
-                    "tool_choice": "auto", "messages": [{
-                        "role": "user", "content": [
-                            {"type": "text", "text": "PRIVATE PROMPT"},
-                            {"type": "image_url", "image_url": {"url": image_url}},
+                    json={
+                        "model": model, "stream": False, "temperature": 0.6,
+                        "top_p": 0.95, "top_k": 20, "seed": 38101,
+                        "chat_template_kwargs": {"enable_thinking": True},
+                        "tool_choice": "auto", "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": [
+                                {"type": "text", "text": "PRIVATE PROMPT"},
+                                {"type": "image_url", "image_url": {"url": image_url}},
+                            ]},
                         ],
-                    }],
-                    "tools": [{
-                        "type": "function",
-                        "function": {
-                            "name": "python",
-                            "parameters": {
-                                "type": "object",
-                                "properties": {"code": {"type": "string"}},
+                        "tools": [{
+                            "type": "function",
+                            "function": {
+                                "name": "python",
+                                "description": tool_agent._PYTHON_TOOL_DESCRIPTION,
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {"code": {
+                                        "type": "string",
+                                        "description": (
+                                            "Python code to run. The snippet is ephemeral and is not saved across tool calls."
+                                        ),
+                                    }},
                                 "required": ["code"],
                             },
                         },
@@ -1634,7 +1743,19 @@ def _contracted_block(screen, tmp_path: Path):
             model=screen.QWEN38_MODEL,
             config={
                 "model": screen.QWEN38_MODEL,
-                "tool_schema_sha256": "0e9b0d2e2767a0e9e599c59853bc42f453e939048c986d927cec3d4859dd92e8",
+                "tool_schema_sha256": "259b74e297c3ac5bf018d43c8f14dc217807a3e4423468ea4d318f0528b035a7",
+                "system_prompt_sha256": hashlib.sha256(b"system prompt").hexdigest(),
+                "request_schema_version": 1,
+                "message_schema_version": 1,
+                "image_schema_version": 1,
+                "image_count": 1,
+                "request_payload_keys": [
+                    "chat_template_kwargs", "messages", "model", "stream",
+                    "temperature", "tool_choice", "tools",
+                ],
+                "stream": True,
+                "tool_choice": "auto",
+                "stop_tokens": [],
                 "temperature": 0.6,
                 "multimodal_upscale": 4,
                 "thinking": False,
@@ -1720,17 +1841,26 @@ def _contracted_block(screen, tmp_path: Path):
             for clone_id, source_id in arm.clone_map
         ]
         request_payload = {
+            "raw_keys": list(arm.config["request_payload_keys"]),
             "model": arm.model, "temperature": 0.6, "stream": True,
             "top_p": None, "top_k": None, "seed": None, "max_tokens": None,
             "thinking": False, "tool_choice": "auto",
-            "message_roles": ["system", "user"], "tool_names": ["python"],
+            "message_schema_version": 1,
+            "message_roles": ["system", "user"],
+            "message_content_kinds": ["text", "text+image_url"],
+            "system_prompt_sha256": arm.config["system_prompt_sha256"],
+            "tool_names": ["python"],
             "tool_schema_sha256": arm.config["tool_schema_sha256"],
         }
         request_record = {
+            "request_schema_version": 1,
             "endpoint": screen.canonical_endpoint_fingerprint(
                 arm.endpoint + "/chat/completions"),
             "authorization_present": True, "header_names": ["Content-Type"],
+            "transport_header_names": ["authorization", "content-type"],
+            "content_type_json": True, "authorization_bearer": True,
             "payload": request_payload,
+            "image_schema_version": 1,
             "images": [{"width": 12, "height": 8, "png_bytes": 71}],
             "request_timeout_s": None,
         }
@@ -1784,10 +1914,12 @@ def _contracted_block(screen, tmp_path: Path):
                     },
                 },
                 "request_sample": {
+                    "request_schema_version": 1,
                     "endpoint": screen.canonical_endpoint_fingerprint(
                         arm.endpoint + "/chat/completions"),
                     "authorization_present": True,
                     "payload": request_payload,
+                    "image_schema_version": 1,
                     "images": [{"width": 12, "height": 8, "png_bytes": 71}],
                     "tokens": {"input": 10, "visual": None, "output": 2, "total": 12,
                                "visual_status": "unknown_not_reported_by_endpoint"},
@@ -1797,6 +1929,10 @@ def _contracted_block(screen, tmp_path: Path):
                     "count": 1, "rolling_sha256": request_digest,
                     "log_path": str(attestation_path), "log_sha256": request_digest,
                     "log_device": request_stat.st_dev, "log_inode": request_stat.st_ino,
+                    "log_size": request_stat.st_size,
+                    "log_mtime_ns": request_stat.st_mtime_ns,
+                    "log_ctime_ns": request_stat.st_ctime_ns,
+                    "log_nlink": request_stat.st_nlink,
                 },
                 "runtime": {
                     "scorecard_cleanup_mode": "local_server_does_not_start_cleanup_loop",
@@ -1882,6 +2018,29 @@ def test_summarize_reopens_manifest_and_rejects_block_contract_mutation(
     assert any("manifest" in item for item in summary["violations"]), summary
 
 
+def test_summarize_block_rejects_self_consistent_zero_arm_manifest(tmp_path: Path) -> None:
+    screen = load_screen_module()
+    root = tmp_path / "empty-block"
+    root.mkdir()
+    expectation = screen.BlockExpectation(
+        block_id="empty-block", purpose="queue_stress",
+        created_utc="2026-08-16T12:00:00Z", block_root=root,
+        arm_roots={}, environment_ids=("ar25-0c556536",), arms=(),
+    )
+    digest = screen.canonical_block_contract_sha256(expectation)
+    (root / "screen_manifest.json").write_text(json.dumps({
+        "schema_version": 2, "block_contract_schema_version": 1,
+        "block_contract_sha256": digest,
+        "contract": screen.expectation_to_dict(expectation),
+    }), encoding="utf-8")
+
+    summary = screen.summarize_block(expectation, {})
+
+    assert summary["status"] == "invalid"
+    assert summary["promotion_ready"] is False
+    assert any("arm" in item for item in summary["violations"]), summary
+
+
 def test_promotion_mode_fails_closed_without_explicit_complete_replay_sidecars(
     tmp_path: Path,
 ) -> None:
@@ -1947,6 +2106,17 @@ def test_complete_replay_gate_never_sets_overall_promotion_ready_and_uses_bound_
     monkeypatch.setattr(screen, "identity_code_paths", lambda runner: {
         "toolkit_scorecard": tmp_path / "scorecard.py", "replay_code": tmp_path / "replay.py",
     })
+    dependency_paths = {}
+    for role in ("benchmark:control", "benchmark:candidate", "toolkit_scorecard",
+                 "replay_code", "arcengine:__init__.py"):
+        dependency = tmp_path / "dependencies" / role.replace(":", "-")
+        dependency.parent.mkdir(parents=True, exist_ok=True)
+        dependency.write_text(role, encoding="utf-8")
+        dependency_paths[role] = dependency
+    monkeypatch.setattr(
+        screen, "authoritative_replay_dependency_paths",
+        lambda **kwargs: dependency_paths,
+    )
 
     summary = screen.summarize_block(expectation, paths, replay_paths)
 

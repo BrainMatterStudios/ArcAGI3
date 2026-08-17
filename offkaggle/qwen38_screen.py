@@ -30,12 +30,14 @@ try:  # Direct execution puts offkaggle itself on sys.path.
         COMPLETE_VALID_STATUS,
         INELIGIBLE_PREFIX,
         INELIGIBLE_STATUS,
+        _stable_file_identity,
         atomic_write_json,
         block_expectation_from_dict,
         build_summary_provenance,
         canonical_block_contract_sha256,
         canonical_contract_sha256,
         canonical_endpoint_fingerprint,
+        complete_summary_projection,
         create_running_state,
         expectation_to_dict,
         validate_block_quarantine,
@@ -50,12 +52,14 @@ except ModuleNotFoundError:  # Importlib tests load this file outside the packag
         COMPLETE_VALID_STATUS,
         INELIGIBLE_PREFIX,
         INELIGIBLE_STATUS,
+        _stable_file_identity,
         atomic_write_json,
         block_expectation_from_dict,
         build_summary_provenance,
         canonical_block_contract_sha256,
         canonical_contract_sha256,
         canonical_endpoint_fingerprint,
+        complete_summary_projection,
         create_running_state,
         expectation_to_dict,
         validate_block_quarantine,
@@ -90,11 +94,13 @@ except ModuleNotFoundError:
 try:
     from replay_attestation import (  # type: ignore[import-not-found]
         ReplayValidation,
+        authoritative_replay_dependency_paths,
         revalidate_replay_sidecar_bound,
     )
 except ModuleNotFoundError:
     from offkaggle.replay_attestation import (
         ReplayValidation,
+        authoritative_replay_dependency_paths,
         revalidate_replay_sidecar_bound,
     )
 
@@ -299,6 +305,7 @@ def summarize_block(
         expectation, expectation.block_root / "screen_manifest.json")
     replay_results: dict[str, Mapping[str, Any]] = {}
     replay_digests: dict[str, str] = {}
+    replay_dependency_paths: dict[str, Path] = {}
     if expectation.promotion_mode:
         if expectation.purpose == "queue_stress":
             global_violations.append("queue-stress screens are structurally non-promotion")
@@ -360,6 +367,25 @@ def summarize_block(
                         f"replay dependency attestation failed:{type(exc).__name__}")
                 if replay_violations:
                     replay_status = "invalid"
+                else:
+                    try:
+                        replay_dependency_paths = authoritative_replay_dependency_paths(
+                            benchmark_paths={
+                                arm.experimental_arm: (
+                                    result_paths[arm.experimental_arm].parent
+                                    / "taaf_harness_artifacts/benchmark.json"
+                                ) for arm in expectation.arms
+                            },
+                            clone_maps={
+                                arm.experimental_arm: arm.clone_map for arm in expectation.arms
+                            },
+                            environments_dir=environment_root,
+                            replay_code_path=paths["replay_code"],
+                        )
+                    except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
+                        replay_violations.append(
+                            f"replay dependency attestation failed:{type(exc).__name__}")
+                        replay_status = "invalid"
     quarantine = validate_block_quarantine(expectation, result_paths)
     if quarantine:
         return {
@@ -382,8 +408,8 @@ def summarize_block(
             read_errors.append(f"{arm.experimental_arm}: explicit result path is missing")
             continue
         try:
-            decoded = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            decoded = json.loads(_stable_file_identity(path)[0])
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             read_errors.append(
                 f"{arm.experimental_arm}: result_read_failed:{type(exc).__name__}")
             continue
@@ -411,6 +437,7 @@ def summarize_block(
             manifest_path=expectation.block_root / "screen_manifest.json",
             result_paths=result_paths,
             replay_paths=replay_paths,
+            dependency_paths=replay_dependency_paths,
             results=results,
         )
     except (OSError, TypeError, ValueError) as exc:
@@ -423,16 +450,9 @@ def summarize_block(
             "remaining_global_gates": list(REMAINING_GLOBAL_GATES),
             "violations": [f"summary provenance failed:{type(exc).__name__}"],
         }
-    return {
-        "block_id": expectation.block_id,
-        "status": COMPLETE_VALID_STATUS,
-        "promotion_ready": False,
-        "replay_status": replay_status,
-        "replay_sidecar_sha256": dict(sorted(replay_digests.items())),
-        "remaining_global_gates": list(REMAINING_GLOBAL_GATES),
-        "provenance": provenance,
-        **_summarize_metrics(results),
-    }
+    summary = complete_summary_projection(expectation, results, replay_digests)
+    summary["provenance"] = provenance
+    return summary
 
 
 def build_block_expectation(

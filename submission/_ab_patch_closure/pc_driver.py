@@ -297,6 +297,8 @@ def _pc_effective_config(tool_agent_module, solver, upscale):
     max_output = int(getattr(tool_agent_module, "_LOCAL_ANALYZER_MAX_OUTPUT", 0))
     tool_steps = int(getattr(tool_agent_module, "_LOCAL_ANALYZER_TOOL_STEPS", 0))
     model = str(getattr(getattr(solver, "analyzer_model", None), "model_id", ""))
+    system_prompt = tool_agent_module._build_system_prompt(
+        tool_output_tokens=int(tool_agent_module._LOCAL_ANALYZER_TOOL_OUTPUT_TOKENS))
     return {
         "temperature": float(tool_agent_module._LOCAL_ANALYZER_TEMPERATURE),
         "top_p": float(tool_agent_module._LOCAL_ANALYZER_TOP_P),
@@ -316,7 +318,19 @@ def _pc_effective_config(tool_agent_module, solver, upscale):
         "max_actions_per_game": getattr(solver, "max_actions_per_game"),
         "concurrency": int(getattr(solver, "concurrency")),
         "model": model,
-        "tool_schema_sha256": _pc_expected_tool_schema_sha256(),
+        "tool_schema_sha256": _pc_expected_tool_schema_sha256(tool_agent_module),
+        "system_prompt_sha256": _pc_hashlib.sha256(
+            system_prompt.encode("utf-8")).hexdigest(),
+        "request_schema_version": 1,
+        "message_schema_version": 1,
+        "image_schema_version": 1,
+        "image_count": 1,
+        "request_payload_keys": [
+            "chat_template_kwargs", "messages", "model", "seed", "stream",
+            "temperature", "tool_choice", "tools", "top_k", "top_p",
+        ],
+        "stream": False,
+        "tool_choice": "auto",
     }
 
 
@@ -383,38 +397,122 @@ def _pc_png_dimensions(data_url):
     return {"width": width, "height": height, "png_bytes": len(raw)}
 
 
-def _pc_without_descriptions(value):
-    if isinstance(value, dict):
-        return {key: _pc_without_descriptions(item) for key, item in value.items()
-                if key != "description"}
-    if isinstance(value, list):
-        return [_pc_without_descriptions(item) for item in value]
-    return value
-
-
 def _pc_tool_schema_sha256(tools):
-    functional = _pc_without_descriptions(tools)
     return _pc_hashlib.sha256(_pc_json.dumps(
-        functional, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        tools, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
     ).encode("utf-8")).hexdigest()
 
 
-def _pc_expected_tool_schema_sha256():
+def _pc_expected_tool_schema_sha256(tool_agent_module=None):
+    description = getattr(tool_agent_module, "_PYTHON_TOOL_DESCRIPTION", None)
+    if description is None:
+        description = (
+            "Run one ephemeral Python snippet against preloaded ASCII game state. Available globals: "
+            "`current_frame`, `previous_frame`, `history`, `transitions`, `last_transition`, "
+            "`valid_actions`, `last_action_result`, "
+            "and `action(actions)` for executing one or more real environment actions. "
+            "`current_frame` and each `history[*].frame` expose only `.ascii`, `.segmentation`, `.step`, and `.level`; "
+            "`history[-1].frame` is the current post-action frame, not the previous frame. "
+            "For before/after diffs, compare `previous_frame` to `current_frame` or use `last_transition.before_frame` and `.after_frame`. "
+            "For MOUSE, pass `row` and `col` integer fields; legacy x/y fields are rejected. "
+            "The raw numeric grid is not available. Use `.segmentation` as the primary view; use `.ascii` only to read a small, specific region. "
+            "Use `print(...)` for compact output or assign final data to `result`."
+        )
     return _pc_tool_schema_sha256([{
         "type": "function",
         "function": {
             "name": "python",
+            "description": description,
             "parameters": {
                 "type": "object",
-                "properties": {"code": {"type": "string"}},
+                "properties": {"code": {
+                    "type": "string",
+                    "description": (
+                        "Python code to run. The snippet is ephemeral and is not saved across tool calls."
+                    ),
+                }},
                 "required": ["code"],
             },
         },
     }])
 
 
-def _pc_sanitize_request_sample(url, headers, payload, usage):
+def _pc_message_contract(messages):
+    if not isinstance(messages, list) or len(messages) < 2:
+        raise RuntimeError("[pc] immutable request contract drifted: messages")
+    roles = []
+    content_kinds = []
+    system_prompt = None
+    image_count = 0
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise RuntimeError("[pc] immutable request contract drifted: messages")
+        role = message.get("role")
+        allowed_keys = {
+            "system": {"role", "content"},
+            "user": {"role", "content"},
+            "assistant": {"role", "content", "reasoning", "tool_calls"},
+            "tool": {"role", "tool_call_id", "content"},
+        }
+        if role not in allowed_keys or not set(message).issubset(allowed_keys[role]):
+            raise RuntimeError("[pc] immutable request contract drifted: message_schema")
+        if index == 0:
+            if role != "system" or set(message) != {"role", "content"}:
+                raise RuntimeError("[pc] immutable request contract drifted: system_message")
+            system_prompt = message.get("content")
+            if not isinstance(system_prompt, str) or not system_prompt:
+                raise RuntimeError("[pc] immutable request contract drifted: system_message")
+        elif role == "system":
+            raise RuntimeError("[pc] immutable request contract drifted: system_message")
+        roles.append(role)
+        content = message.get("content")
+        if isinstance(content, str) or content is None:
+            content_kinds.append("text" if isinstance(content, str) else "none")
+            continue
+        if role != "user" or not isinstance(content, list) or not content:
+            raise RuntimeError("[pc] immutable request contract drifted: message_content")
+        part_kinds = []
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") not in {"text", "image_url"}:
+                raise RuntimeError("[pc] immutable request contract drifted: message_content")
+            if part["type"] == "text":
+                if set(part) != {"type", "text"} or not isinstance(part.get("text"), str):
+                    raise RuntimeError("[pc] immutable request contract drifted: message_content")
+            else:
+                image_url = part.get("image_url")
+                if (set(part) != {"type", "image_url"} or not isinstance(image_url, dict)
+                        or set(image_url) != {"url"}):
+                    raise RuntimeError("[pc] immutable request contract drifted: image_schema")
+                if _pc_png_dimensions(image_url.get("url")) is None:
+                    raise RuntimeError("[pc] immutable request contract drifted: image_schema")
+                image_count += 1
+            part_kinds.append(part["type"])
+        content_kinds.append("+".join(part_kinds))
+    if roles[1] != "user" or roles.count("system") != 1:
+        raise RuntimeError("[pc] immutable request contract drifted: message_roles")
+    return {
+        "message_schema_version": 1,
+        "message_roles": roles,
+        "content_kinds": content_kinds,
+        "system_prompt_sha256": _pc_hashlib.sha256(system_prompt.encode("utf-8")).hexdigest(),
+        "image_count": image_count,
+    }
+
+
+def _pc_sanitize_request_sample(url, headers, payload, usage, strict=False):
     """Retain request controls and accounting while dropping all secret/content data."""
+    endpoint = _pc_sanitized_endpoint(url, "/v1/chat/completions")
+    try:
+        message_contract = _pc_message_contract(payload.get("messages"))
+    except RuntimeError:
+        if strict:
+            raise
+        messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+        roles = [item.get("role") for item in messages if isinstance(item, dict)]
+        message_contract = {
+            "message_schema_version": 0, "message_roles": roles,
+            "content_kinds": [], "system_prompt_sha256": None, "image_count": 0,
+        }
     images = []
     for message in payload.get("messages") or []:
         content = message.get("content") if isinstance(message, dict) else None
@@ -428,8 +526,15 @@ def _pc_sanitize_request_sample(url, headers, payload, usage):
     tools = payload.get("tools") or []
     safe_headers = (["Content-Type"] if any(
         str(name).lower() == "content-type" for name in headers) else [])
-    allowed_roles = {"system", "user", "assistant", "tool"}
+    chat_template = payload.get("chat_template_kwargs")
+    if (strict and (not isinstance(chat_template, dict)
+                    or set(chat_template) != {"enable_thinking"}
+                    or type(chat_template.get("enable_thinking")) is not bool)):
+        raise RuntimeError("[pc] immutable request contract drifted: chat_template_kwargs")
+    if not isinstance(chat_template, dict):
+        chat_template = {}
     safe_payload = {
+        "raw_keys": sorted(payload),
         "model": payload.get("model"),
         "stream": payload.get("stream"),
         "temperature": payload.get("temperature"),
@@ -437,15 +542,14 @@ def _pc_sanitize_request_sample(url, headers, payload, usage):
         "top_k": payload.get("top_k"),
         "seed": payload.get("seed"),
         "max_tokens": payload.get("max_tokens"),
-        "thinking": bool((payload.get("chat_template_kwargs") or {}).get("enable_thinking")),
+        "thinking": bool(chat_template.get("enable_thinking")),
         "tool_choice": (payload.get("tool_choice")
                         if payload.get("tool_choice") in {None, "auto", "none", "required"}
                         else "invalid"),
-        "message_roles": [
-            (message.get("role") if message.get("role") in allowed_roles else "invalid")
-            for message in payload.get("messages") or []
-            if isinstance(message, dict)
-        ],
+        "message_schema_version": message_contract["message_schema_version"],
+        "message_roles": message_contract["message_roles"],
+        "message_content_kinds": message_contract["content_kinds"],
+        "system_prompt_sha256": message_contract["system_prompt_sha256"],
         "tool_names": [
             ("python" if (tool.get("function") or {}).get("name") == "python" else "invalid")
             for tool in tools
@@ -456,10 +560,12 @@ def _pc_sanitize_request_sample(url, headers, payload, usage):
     usage = usage if isinstance(usage, dict) else {}
     visual = usage.get("visual_tokens")
     return {
-        "endpoint": _pc_sanitized_endpoint(url, "/v1/chat/completions"),
+        "request_schema_version": 1,
+        "endpoint": endpoint,
         "authorization_present": any(str(name).lower() == "authorization" for name in headers),
         "header_names": safe_headers,
         "payload": safe_payload,
+        "image_schema_version": 1,
         "images": images,
         "tokens": {
             "input": usage.get("prompt_tokens", usage.get("input_tokens")),
@@ -472,13 +578,23 @@ def _pc_sanitize_request_sample(url, headers, payload, usage):
     }
 
 
-def _pc_request_contract_record(url, headers, payload, timeout):
-    sample = _pc_sanitize_request_sample(url, headers, payload, {})
+def _pc_request_contract_record(url, headers, payload, timeout, strict=True):
+    sample = _pc_sanitize_request_sample(url, headers, payload, {}, strict=strict)
     return {
+        "request_schema_version": sample["request_schema_version"],
         "endpoint": sample["endpoint"],
         "authorization_present": sample["authorization_present"],
         "header_names": sample["header_names"],
+        "transport_header_names": sorted(str(name).lower() for name in headers),
+        "content_type_json": any(
+            str(name).lower() == "content-type" and value == "application/json"
+            for name, value in headers.items()),
+        "authorization_bearer": any(
+            str(name).lower() == "authorization"
+            and isinstance(value, str) and value.startswith("Bearer ") and len(value) > 7
+            for name, value in headers.items()),
         "payload": sample["payload"],
+        "image_schema_version": sample["image_schema_version"],
         "images": sample["images"],
         "request_timeout_s": timeout,
     }
@@ -486,21 +602,38 @@ def _pc_request_contract_record(url, headers, payload, timeout):
 
 def _pc_validate_request_contract(observed, expected):
     mismatches = []
+    if observed.get("request_schema_version") != expected.get("request_schema_version"):
+        mismatches.append("request_schema_version")
     if observed.get("endpoint") != expected.get("endpoint"):
         mismatches.append("endpoint")
     if observed.get("authorization_present") is not True:
         mismatches.append("authorization")
     if observed.get("header_names") != ["Content-Type"]:
         mismatches.append("headers")
+    if observed.get("transport_header_names") != ["authorization", "content-type"]:
+        mismatches.append("transport_headers")
+    if observed.get("content_type_json") is not True:
+        mismatches.append("content_type")
+    if observed.get("authorization_bearer") is not True:
+        mismatches.append("authorization_scheme")
     if observed.get("request_timeout_s") != expected.get("request_timeout_s"):
         mismatches.append("request_timeout_s")
+    if observed.get("image_schema_version") != expected.get("image_schema_version"):
+        mismatches.append("image_schema_version")
+    if len(observed.get("images") or []) != expected.get("image_count"):
+        mismatches.append("image_count")
     payload = observed.get("payload") or {}
     for name in (
         "model", "temperature", "top_p", "top_k", "seed", "max_tokens", "thinking",
-        "tool_names", "tool_schema_sha256",
+        "stream", "tool_choice", "tool_names", "tool_schema_sha256",
+        "system_prompt_sha256", "message_schema_version",
     ):
         if name in expected and payload.get(name) != expected.get(name):
             mismatches.append(name)
+    if payload.get("raw_keys") != expected.get("payload_keys"):
+        mismatches.append("payload_keys")
+    if expected.get("stop_tokens") == [] and "stop" in payload.get("raw_keys", []):
+        mismatches.append("stop")
     if mismatches:
         raise RuntimeError(
             "[pc] immutable request contract drifted: " + ",".join(sorted(mismatches)))
@@ -550,9 +683,10 @@ def _pc_install_request_recorder(tool_agent_module, sink):
     state = {"sink": sink}
 
     def post(url, *args, **kwargs):
+        strict = isinstance(state["sink"].get("expected"), dict)
         observed_request = _pc_request_contract_record(
             url, kwargs.get("headers") or {}, kwargs.get("json") or {},
-            kwargs.get("timeout"),
+            kwargs.get("timeout"), strict=strict,
         )
         if isinstance(state["sink"].get("expected"), dict):
             _pc_validate_request_contract(observed_request, state["sink"]["expected"])
@@ -1004,6 +1138,15 @@ async def _pc_main_impl(bm, target, working_dir, arm, arm_env, hypothesis, geome
                 "max_tokens": expected_config.get("max_output_tokens"),
                 "thinking": expected_config.get("thinking"),
                 "request_timeout_s": expected_config.get("request_timeout_s"),
+                "stream": expected_config.get("stream"),
+                "request_schema_version": expected_config.get("request_schema_version"),
+                "tool_choice": expected_config.get("tool_choice"),
+                "stop_tokens": expected_config.get("stop_tokens"),
+                "system_prompt_sha256": expected_config.get("system_prompt_sha256"),
+                "message_schema_version": expected_config.get("message_schema_version"),
+                "image_schema_version": expected_config.get("image_schema_version"),
+                "image_count": expected_config.get("image_count"),
+                "payload_keys": expected_config.get("request_payload_keys"),
                 "tool_names": ["python"],
                 "tool_schema_sha256": expected_config.get("tool_schema_sha256"),
             },
@@ -1179,6 +1322,10 @@ async def _pc_main_impl(bm, target, working_dir, arm, arm_env, hypothesis, geome
                 "log_sha256": request_evidence["log_sha256"],
                 "log_device": request_log_stat.st_dev,
                 "log_inode": request_log_stat.st_ino,
+                "log_size": request_log_stat.st_size,
+                "log_mtime_ns": request_log_stat.st_mtime_ns,
+                "log_ctime_ns": request_log_stat.st_ctime_ns,
+                "log_nlink": request_log_stat.st_nlink,
             }
             if callable(identity_re_attest):
                 identity["code"]["post_run"] = _pc_verified_attestation(

@@ -40,7 +40,18 @@ def _expectations(contract, tmp_path: Path):
             model="Qwen/Qwen3.8-27B-FP8",
             config={
                 "model": "Qwen/Qwen3.8-27B-FP8",
-                "tool_schema_sha256": "0e9b0d2e2767a0e9e599c59853bc42f453e939048c986d927cec3d4859dd92e8",
+                "tool_schema_sha256": "259b74e297c3ac5bf018d43c8f14dc217807a3e4423468ea4d318f0528b035a7",
+                "system_prompt_sha256": hashlib.sha256(b"system prompt").hexdigest(),
+                "request_schema_version": 1,
+                "message_schema_version": 1,
+                "image_schema_version": 1,
+                "image_count": 1,
+                "request_payload_keys": [
+                    "chat_template_kwargs", "messages", "model", "seed", "stream",
+                    "temperature", "tool_choice", "tools", "top_k", "top_p",
+                ],
+                "stream": True,
+                "tool_choice": "auto",
                 "temperature": 0.6,
                 "top_p": 0.95,
                 "top_k": 20,
@@ -48,6 +59,7 @@ def _expectations(contract, tmp_path: Path):
                 "thinking": True,
                 "context_window": 32768,
                 "max_output_tokens": None,
+                "stop_tokens": [],
                 "multimodal_upscale": 4,
                 "request_timeout_s": 900.0,
                 "policy": {
@@ -134,16 +146,26 @@ def _result(contract, arm):
             "nonce_reread": True,
         })
     request_record = {
+        "request_schema_version": 1,
         "endpoint": contract.canonical_endpoint_fingerprint(arm.endpoint + "/chat/completions"),
         "authorization_present": True,
         "header_names": ["Content-Type"],
+        "transport_header_names": ["authorization", "content-type"],
+        "content_type_json": True,
+        "authorization_bearer": True,
         "payload": {
+            "raw_keys": list(arm.config["request_payload_keys"]),
             "model": arm.model, "stream": True, "temperature": 0.6,
             "top_p": 0.95, "top_k": 20, "seed": 38101, "max_tokens": None,
             "thinking": True, "tool_choice": "auto",
-            "message_roles": ["system", "user"], "tool_names": ["python"],
+            "message_schema_version": 1,
+            "message_roles": ["system", "user"],
+            "message_content_kinds": ["text", "text+image_url"],
+            "system_prompt_sha256": arm.config["system_prompt_sha256"],
+            "tool_names": ["python"],
             "tool_schema_sha256": arm.config["tool_schema_sha256"],
         },
+        "image_schema_version": 1,
         "images": [{"width": 12, "height": 8, "png_bytes": 71}],
         "request_timeout_s": 900.0,
     }
@@ -198,9 +220,11 @@ def _result(contract, arm):
                 },
             },
             "request_sample": {
+                "request_schema_version": 1,
                 "endpoint": contract.canonical_endpoint_fingerprint(
                     arm.endpoint + "/chat/completions"),
                 "payload": {
+                    "raw_keys": list(arm.config["request_payload_keys"]),
                     "model": arm.model,
                     "temperature": 0.6,
                     "top_p": 0.95,
@@ -210,10 +234,14 @@ def _result(contract, arm):
                     "thinking": True,
                     "stream": True,
                     "tool_choice": "auto",
+                    "message_schema_version": 1,
                     "message_roles": ["system", "user"],
+                    "message_content_kinds": ["text", "text+image_url"],
+                    "system_prompt_sha256": arm.config["system_prompt_sha256"],
                     "tool_names": ["python"],
                     "tool_schema_sha256": arm.config["tool_schema_sha256"],
                 },
+                "image_schema_version": 1,
                 "images": [{"width": 12, "height": 8, "png_bytes": 71}],
                 "tokens": {"input": 123, "visual": None, "output": 45, "total": 168,
                            "visual_status": "unknown_not_reported_by_endpoint"},
@@ -227,6 +255,10 @@ def _result(contract, arm):
                 "log_sha256": request_digest,
                 "log_device": request_stat.st_dev,
                 "log_inode": request_stat.st_ino,
+                "log_size": request_stat.st_size,
+                "log_mtime_ns": request_stat.st_mtime_ns,
+                "log_ctime_ns": request_stat.st_ctime_ns,
+                "log_nlink": request_stat.st_nlink,
             },
             "runtime": {
                 "scorecard_cleanup_mode": "local_server_does_not_start_cleanup_loop",
@@ -564,6 +596,40 @@ def test_block_contract_rejects_nested_arm_roots(tmp_path: Path) -> None:
     assert any("nested" in item or "ancestor" in item for item in violations), violations
 
 
+@pytest.mark.parametrize("mutation", [
+    "empty_arms", "missing_arm_root", "extra_arm_root", "missing_result",
+    "extra_result", "missing_result_path", "extra_result_path",
+])
+def test_block_contract_requires_nonempty_exact_arm_result_and_root_sets(
+    tmp_path: Path, mutation: str,
+) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    results = {arm.experimental_arm: _result(contract, arm) for arm in expectation.arms}
+    paths = {arm.experimental_arm: arm.result_root / "result.json" for arm in expectation.arms}
+    if mutation == "empty_arms":
+        object.__setattr__(expectation, "arms", ())
+        expectation.arm_roots.clear()
+        results.clear()
+        paths.clear()
+    elif mutation == "missing_arm_root":
+        expectation.arm_roots.pop("candidate")
+    elif mutation == "extra_arm_root":
+        expectation.arm_roots["extra"] = expectation.block_root / "extra"
+    elif mutation == "missing_result":
+        results.pop("candidate")
+    elif mutation == "extra_result":
+        results["extra"] = results["candidate"]
+    elif mutation == "missing_result_path":
+        paths.pop("candidate")
+    else:
+        paths["extra"] = expectation.block_root / "extra.json"
+
+    violations = contract.validate_block_results(expectation, results, paths)
+
+    assert any("arm" in item or "result" in item for item in violations), violations
+
+
 @pytest.mark.parametrize("evidence_key", ["nonce_path", "runtime_state_path", "request_log_path"])
 def test_block_contract_rejects_cross_arm_hard_linked_session_evidence(
     tmp_path: Path, evidence_key: str,
@@ -595,6 +661,74 @@ def test_block_contract_rejects_cross_arm_hard_linked_session_evidence(
     violations = contract.validate_block_results(expectation, results, paths)
 
     assert any("hard link" in item or "inode" in item or "artifact alias" in item
+               for item in violations), violations
+
+
+@pytest.mark.parametrize("mutation", [
+    "stream", "tool_choice", "roles", "tool_description", "image_count",
+    "unknown_payload_key",
+])
+def test_result_contract_revalidates_every_recorded_request_exactly(
+    tmp_path: Path, mutation: str,
+) -> None:
+    """A self-rehashed request log cannot legalize model-visible drift."""
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    arm = expectation.arms[0]
+    result = _result(contract, arm)
+    log_path = Path(result["identity"]["requests"]["log_path"])
+    record = json.loads(log_path.read_text(encoding="ascii"))
+    payload = record["request"]["payload"]
+    if mutation == "stream":
+        payload["stream"] = False
+    elif mutation == "tool_choice":
+        payload["tool_choice"] = "none"
+    elif mutation == "roles":
+        payload["message_roles"] = ["user"]
+    elif mutation == "tool_description":
+        payload["tool_schema_sha256"] = "f" * 64
+    elif mutation == "image_count":
+        record["request"]["images"] = []
+    else:
+        payload["unexpected_control"] = True
+    raw = (json.dumps(
+        record, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ) + "\n").encode("ascii")
+    log_path.write_bytes(raw)
+    request_stat = log_path.stat()
+    evidence = result["identity"]["requests"]
+    evidence.update({
+        "rolling_sha256": hashlib.sha256(raw).hexdigest(),
+        "log_sha256": hashlib.sha256(raw).hexdigest(),
+        "log_device": request_stat.st_dev,
+        "log_inode": request_stat.st_ino,
+        "log_size": request_stat.st_size,
+        "log_mtime_ns": request_stat.st_mtime_ns,
+        "log_ctime_ns": request_stat.st_ctime_ns,
+        "log_nlink": request_stat.st_nlink,
+    })
+
+    violations = contract.validate_arm_result(
+        expectation, arm, result, arm.result_root / "result.json")
+
+    assert any("requests[0]" in item for item in violations), violations
+
+
+@pytest.mark.parametrize("role", ["transcript_path", "viewer_path"])
+def test_block_contract_rejects_same_arm_reused_file_evidence(
+    tmp_path: Path, role: str,
+) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    results = {arm.experimental_arm: _result(contract, arm) for arm in expectation.arms}
+    paths = {arm.experimental_arm: arm.result_root / "result.json" for arm in expectation.arms}
+    first = expectation.arms[0]
+    sessions = results[first.experimental_arm]["identity"]["runtime"]["post_run"]["sessions"]
+    sessions[1][role] = sessions[0][role]
+
+    violations = contract.validate_block_results(expectation, results, paths)
+
+    assert any("artifact" in item and ("alias" in item or "inode" in item)
                for item in violations), violations
 
 
@@ -643,6 +777,35 @@ def _consumable_fixture(contract, tmp_path: Path, monkeypatch, *, with_replays: 
     contract.write_complete_valid_summary(
         state_path, expectation.block_id, {
             "provenance": provenance,
+            "block_contract_sha256": digest,
+            "screen_type": "seven-game-subset-not-certification",
+            "arms": {
+                name: {
+                    "mean_score": 12.5, "completed_levels": 2,
+                    "nonzero_games": 2, "games_l1": 2, "games_l2": 0,
+                    "actions_total": 6, "generated_tokens": 0, "llm_turns": 0,
+                }
+                for name in ("candidate", "control")
+            },
+            "per_game": {
+                name: {
+                    "full/ar25.json": {"score": 12.5, "levels": 1},
+                    "full/cd82.json": {"score": 12.5, "levels": 1},
+                } for name in ("candidate", "control")
+            },
+            "paired_vs_control": {
+                "candidate": {
+                    "n_games": 2, "mean_score_delta": 0.0,
+                    "completed_levels_delta": 0, "games_better_score": 0,
+                    "games_worse_score": 0,
+                },
+            },
+            "replay_status": "not_run",
+            "remaining_global_gates": [
+                "one-use finalist evaluation", "protected holdout decision",
+                "GPU saturation and runtime attestation",
+                "competition submission evidence",
+            ],
             "replay_sidecar_sha256": {
                 name: identity["sha256"]
                 for name, identity in provenance["replay_sidecars"].items()
@@ -653,6 +816,41 @@ def _consumable_fixture(contract, tmp_path: Path, monkeypatch, *, with_replays: 
         manifest_path=manifest_path, result_paths=paths, replay_paths=replay_paths,
     ) is True
     return expectation, state_path, manifest_path, paths, results, replay_paths
+
+
+@pytest.mark.parametrize("mutation", [
+    "score", "per_game_score", "missing_arm_metric", "paired_delta", "screen_type",
+    "replay_status", "remaining_gates", "extra_field",
+])
+def test_consumable_summary_recomputes_all_derived_contents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str,
+) -> None:
+    contract = load_contract_module()
+    expectation, state_path, manifest_path, paths, _, _ = _consumable_fixture(
+        contract, tmp_path, monkeypatch)
+    summary = json.loads(state_path.read_text(encoding="utf-8"))
+    if mutation == "score":
+        summary["arms"]["control"]["mean_score"] = 999999
+    elif mutation == "per_game_score":
+        summary["per_game"]["control"]["full/ar25.json"]["score"] = 999999
+    elif mutation == "missing_arm_metric":
+        del summary["arms"]["candidate"]["actions_total"]
+    elif mutation == "paired_delta":
+        summary["paired_vs_control"]["candidate"]["mean_score_delta"] = 999999
+    elif mutation == "screen_type":
+        summary["screen_type"] = "certified"
+    elif mutation == "replay_status":
+        summary["replay_status"] = "complete"
+    elif mutation == "remaining_gates":
+        summary["remaining_global_gates"] = []
+    else:
+        summary["unregistered_derived_field"] = True
+    state_path.write_text(json.dumps(summary), encoding="utf-8")
+
+    assert contract.is_consumable_summary(
+        state_path, expectation.block_id,
+        manifest_path=manifest_path, result_paths=paths,
+    ) is False
 
 
 @pytest.mark.parametrize("mutation", [
@@ -736,6 +934,148 @@ def test_consumable_summary_revalidates_replay_sidecar_identity(
     assert contract.is_consumable_summary(
         state_path, expectation.block_id, manifest_path=manifest_path,
         result_paths=paths, replay_paths=replay_paths,
+    ) is False
+
+
+def test_consumable_summary_rejects_external_hardlink_to_live_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    contract = load_contract_module()
+    expectation, state_path, manifest_path, paths, _, replay_paths = _consumable_fixture(
+        contract, tmp_path, monkeypatch, with_replays=True)
+    assert replay_paths is not None
+    replay_path = replay_paths[expectation.arms[0].experimental_arm]
+    replay_path.with_suffix(".external-link").hardlink_to(replay_path)
+
+    assert contract.is_consumable_summary(
+        state_path, expectation.block_id, manifest_path=manifest_path,
+        result_paths=paths, replay_paths=replay_paths,
+    ) is False
+
+
+def test_summary_provenance_rejects_replay_with_symlinked_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    object.__setattr__(expectation, "purpose", "queue_stress")
+    for arm in expectation.arms:
+        object.__setattr__(arm, "endpoint_policy", "shared_allowed")
+    results = {arm.experimental_arm: _result(contract, arm) for arm in expectation.arms}
+    paths = {arm.experimental_arm: arm.result_root / "result.json" for arm in expectation.arms}
+    digest = contract.canonical_block_contract_sha256(expectation)
+    for arm in expectation.arms:
+        results[arm.experimental_arm]["block_contract_sha256"] = digest
+        _write(paths[arm.experimental_arm], results[arm.experimental_arm])
+    manifest_path = expectation.block_root / "screen_manifest.json"
+    manifest_path.write_text(json.dumps({
+        "schema_version": 2, "block_contract_schema_version": 1,
+        "block_contract_sha256": digest,
+        "contract": contract.expectation_to_dict(expectation),
+    }), encoding="utf-8")
+    monkeypatch.setattr(contract, "_validate_effective_identity", lambda arm, identity: [])
+    replay_paths = {}
+    for arm in expectation.arms:
+        real_parent = tmp_path / f"real-{arm.experimental_arm}"
+        real_parent.mkdir()
+        replay = real_parent / "replay.json"
+        replay.write_text("{}", encoding="utf-8")
+        alias_parent = arm.arm_root / "replay-parent"
+        alias_parent.symlink_to(real_parent, target_is_directory=True)
+        replay_paths[arm.experimental_arm] = alias_parent / "replay.json"
+
+    with pytest.raises((OSError, ValueError), match="symlink"):
+        contract.build_summary_provenance(
+            expectation, manifest_path=manifest_path, result_paths=paths,
+            replay_paths=replay_paths, results=results,
+        )
+
+
+def test_stable_file_identity_rejects_same_size_in_place_mutation_during_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    contract = load_contract_module()
+    path = tmp_path / "evidence.bin"
+    path.write_bytes(b"A" * 64)
+    real_read = contract.os.read
+    mutated = False
+
+    def mutating_read(descriptor: int, count: int) -> bytes:
+        nonlocal mutated
+        chunk = real_read(descriptor, count)
+        if chunk and not mutated:
+            mutated = True
+            path.write_bytes(b"B" * 64)
+        return chunk
+
+    monkeypatch.setattr(contract.os, "read", mutating_read)
+
+    with pytest.raises(OSError, match="changed during read"):
+        contract._stable_file_identity(path)
+
+
+def test_consumable_summary_reopens_authoritative_replay_dependencies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    contract = load_contract_module()
+    expectation, _, manifest_path, paths, results, replay_paths = _consumable_fixture(
+        contract, tmp_path, monkeypatch, with_replays=True)
+    assert replay_paths is not None
+    dependencies = {}
+    for role in (
+        "benchmark:control", "environment:source", "environment:metadata",
+        "replay_code", "toolkit_scorecard", "arcengine:__init__.py",
+    ):
+        path = expectation.block_root / "dependencies" / role.replace(":", "-")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(role, encoding="utf-8")
+        dependencies[role] = path
+    provenance = contract.build_summary_provenance(
+        expectation, manifest_path=manifest_path, result_paths=paths,
+        replay_paths=replay_paths, dependency_paths=dependencies, results=results,
+    )
+    state_path = expectation.block_root / "dependency-summary.json"
+    contract.write_complete_valid_summary(
+        state_path, expectation.block_id, {
+            "provenance": provenance,
+            "block_contract_sha256": contract.canonical_block_contract_sha256(expectation),
+            "screen_type": "seven-game-subset-not-certification",
+            "arms": {
+                name: {
+                    "mean_score": 12.5, "completed_levels": 2,
+                    "nonzero_games": 2, "games_l1": 2, "games_l2": 0,
+                    "actions_total": 6, "generated_tokens": 0, "llm_turns": 0,
+                } for name in ("candidate", "control")
+            },
+            "per_game": {
+                name: {
+                    "full/ar25.json": {"score": 12.5, "levels": 1},
+                    "full/cd82.json": {"score": 12.5, "levels": 1},
+                } for name in ("candidate", "control")
+            },
+            "paired_vs_control": {"candidate": {
+                "n_games": 2, "mean_score_delta": 0.0,
+                "completed_levels_delta": 0, "games_better_score": 0,
+                "games_worse_score": 0,
+            }},
+            "replay_status": "not_run",
+            "remaining_global_gates": [
+                "one-use finalist evaluation", "protected holdout decision",
+                "GPU saturation and runtime attestation",
+                "competition submission evidence",
+            ],
+            "replay_sidecar_sha256": {
+                name: value["sha256"]
+                for name, value in provenance["replay_sidecars"].items()
+            },
+        },
+    )
+    dependencies["benchmark:control"].write_text("changed benchmark", encoding="utf-8")
+
+    assert contract.is_consumable_summary(
+        state_path, expectation.block_id, manifest_path=manifest_path,
+        result_paths=paths, replay_paths=replay_paths,
+        dependency_paths=dependencies,
     ) is False
 
 

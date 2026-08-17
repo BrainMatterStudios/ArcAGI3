@@ -307,8 +307,8 @@ def _regular_bytes(path: Path) -> bytes:
         before = path.lstat()
     except FileNotFoundError:
         raise
-    if not stat.S_ISREG(before.st_mode):
-        raise ValueError(f"identity input is not a regular file: {path}")
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise ValueError(f"identity input is not a unique regular file: {path}")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         descriptor = os.open(path, flags)
@@ -316,13 +316,28 @@ def _regular_bytes(path: Path) -> bytes:
         raise ValueError(f"identity input cannot be opened safely: {path}") from exc
     try:
         opened = os.fstat(descriptor)
-        if (not stat.S_ISREG(opened.st_mode)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
                 or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)):
             raise ValueError(f"identity input changed during attestation: {path}")
-        with os.fdopen(descriptor, "rb", closefd=False) as handle:
-            return handle.read()
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        after = os.fstat(descriptor)
     finally:
         os.close(descriptor)
+    current = path.lstat()
+    fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns", "st_nlink")
+    if (any(getattr(opened, field) != getattr(after, field) for field in fields)
+            or any(getattr(after, field) != getattr(current, field) for field in fields)
+            or not stat.S_ISREG(current.st_mode) or current.st_nlink != 1):
+        raise ValueError(f"identity input changed during attestation: {path}")
+    content = b"".join(chunks)
+    if len(content) != after.st_size:
+        raise ValueError(f"identity input size changed during attestation: {path}")
+    return content
 
 
 def _sha256_content(path: Path) -> str:
@@ -577,6 +592,17 @@ def registered_identity_config(
     return {
         "model": QWEN38_MODEL_NAME,
         "tool_schema_sha256": registered_tool_schema_sha256(),
+        "system_prompt_sha256": "2ffc92d92f494419d8c97105d9045d203edcbc63bb0970e6a0ce64f9a70f4ccc",
+        "request_schema_version": 1,
+        "message_schema_version": 1,
+        "image_schema_version": 1,
+        "image_count": 1,
+        "request_payload_keys": [
+            "chat_template_kwargs", "messages", "model", "seed", "stream",
+            "temperature", "tool_choice", "tools", "top_k", "top_p",
+        ],
+        "stream": False,
+        "tool_choice": "auto",
         "temperature": float(temperature),
         "top_p": 0.95,
         "top_k": 20,
@@ -603,14 +629,31 @@ def registered_identity_config(
 
 
 def registered_tool_schema_sha256() -> str:
-    """Hash the immutable functional Python-tool schema (human descriptions excluded)."""
+    """Hash the exact model-visible Python tool, including all descriptions."""
     schema = [{
         "type": "function",
         "function": {
             "name": "python",
+            "description": (
+                "Run one ephemeral Python snippet against preloaded ASCII game state. Available globals: "
+                "`current_frame`, `previous_frame`, `history`, `transitions`, `last_transition`, "
+                "`valid_actions`, `last_action_result`, "
+                "and `action(actions)` for executing one or more real environment actions. "
+                "`current_frame` and each `history[*].frame` expose only `.ascii`, `.segmentation`, `.step`, and `.level`; "
+                "`history[-1].frame` is the current post-action frame, not the previous frame. "
+                "For before/after diffs, compare `previous_frame` to `current_frame` or use `last_transition.before_frame` and `.after_frame`. "
+                "For MOUSE, pass `row` and `col` integer fields; legacy x/y fields are rejected. "
+                "The raw numeric grid is not available. Use `.segmentation` as the primary view; use `.ascii` only to read a small, specific region. "
+                "Use `print(...)` for compact output or assign final data to `result`."
+            ),
             "parameters": {
                 "type": "object",
-                "properties": {"code": {"type": "string"}},
+                "properties": {"code": {
+                    "type": "string",
+                    "description": (
+                        "Python code to run. The snippet is ephemeral and is not saved across tool calls."
+                    ),
+                }},
                 "required": ["code"],
             },
         },

@@ -277,6 +277,15 @@ def test_bound_file_hashes_exact_bytes_and_rejects_symlink(tmp_path: Path) -> No
         bound_file(link)
 
 
+def test_bound_file_rejects_any_external_hardlink(tmp_path: Path) -> None:
+    target = tmp_path / "benchmark.json"
+    target.write_text("{}", encoding="utf-8")
+    target.with_suffix(".external-link").hardlink_to(target)
+
+    with pytest.raises(ValueError, match="link count"):
+        bound_file(target)
+
+
 def test_select_benchmark_game_run_requires_exactly_one_decodable_clone() -> None:
     run = {"game_id": "k000", "history": []}
     assert select_benchmark_game_run(
