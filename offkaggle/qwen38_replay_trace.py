@@ -67,11 +67,15 @@ _FORBIDDEN_RAW_KEYS = frozenset({
 })
 _SAFE_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
 _PUBLIC_SECRET_RE = re.compile(
-    r"(?i)(?:authorization\s*[:=]|bearer\s+[A-Za-z0-9._~+/=-]+|"
-    r"api[\s_-]*key\s*[:=]|pass(?:word|phrase|code)\s*[:=]|"
+    r"(?i)(?:authorization(?:\s*[:=]\s*|\s+)(?:basic|bearer)\s+\S+|"
+    r"bearer\s+[A-Za-z0-9._~+/=-]+|api[.\s_-]*key\s*[:=]|"
+    r"pass(?:word|phrase|code|wd)\s*[:=]|secret\s*[:=]|"
     r"credentials?\s*[:=]|(?:private|secret|client)[\s_-]*key\s*[:=]|"
     r"client[\s_-]*secret\s*[:=]|-{5}begin\s+(?:[a-z]+\s+)*private\s+key-{5}|"
-    r"sk-[A-Za-z0-9_-]{8,}|(?:access[\s_-]*)?token\s*[:=])")
+    r"client[\s_-]*secret\s+is\s+(?:reusable[-_])?"
+    r"(?:pass(?:word|wd)|secret|token|key)\b|"
+    r"sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|"
+    r"(?:access[\s_-]*)?token\s*[:=])")
 _PUBLIC_HIGH_ENTROPY_RE = re.compile(
     r"(?<![A-Za-z0-9+/=_-])([A-Za-z0-9+/=_-]{32,})(?![A-Za-z0-9+/=_-])")
 _MAX_TEXT_CHARS = 131_072
@@ -155,7 +159,9 @@ def _endpoint_fingerprint(endpoint: object) -> dict[str, object]:
     return {"scheme": parsed.scheme, "host": parsed.hostname, "port": port, "path": "/v1"}
 
 
-def _validate_strata(value: object) -> dict[str, object]:
+def _validate_strata(
+    value: object, *, public_synthetic: bool = False,
+) -> dict[str, object]:
     if (type(value) is not dict or set(value) != _STRATA_KEYS
             or any(type(key) is not str for key in value)):
         _fail()
@@ -168,6 +174,9 @@ def _validate_strata(value: object) -> dict[str, object]:
             or type(quartile) is not int or quartile not in {1, 2, 3, 4}
             or type(phase) is not str or phase not in {"inspect", "act"}):
         _fail()
+    if public_synthetic:
+        for item in (game, turn, phase):
+            _validate_text(item, public_synthetic=True, allow_empty=False)
     return dict(value)
 
 
@@ -194,7 +203,7 @@ def _png_scanline_widths(
     return scanline_widths
 
 
-def _validate_png_scanlines(compressed: bytes, scanline_widths: list[int]) -> None:
+def _validate_png_scanlines(compressed: bytes, scanline_widths: list[int]) -> bytes:
     expected_size = sum(row_bytes + 1 for row_bytes in scanline_widths)
     decompressor = zlib.decompressobj()
     try:
@@ -209,6 +218,64 @@ def _validate_png_scanlines(compressed: bytes, scanline_widths: list[int]) -> No
         if raw[offset] > 4:
             _fail()
         offset += row_bytes + 1
+    if offset != len(raw):
+        _fail()
+    return raw
+
+
+def _paeth_predictor(left: int, above: int, upper_left: int) -> int:
+    estimate = left + above - upper_left
+    left_distance = abs(estimate - left)
+    above_distance = abs(estimate - above)
+    upper_left_distance = abs(estimate - upper_left)
+    if left_distance <= above_distance and left_distance <= upper_left_distance:
+        return left
+    if above_distance <= upper_left_distance:
+        return above
+    return upper_left
+
+
+def _validate_palette_indexes(
+    raw: bytes, *, width: int, height: int, bit_depth: int,
+    interlace: int, palette_entries: int,
+) -> None:
+    passes = ([(0, 0, 1, 1)] if interlace == 0 else [
+        (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8),
+        (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2),
+    ])
+    offset = 0
+    for x_start, y_start, x_step, y_step in passes:
+        pass_width = max(0, (width - x_start + x_step - 1) // x_step)
+        pass_height = max(0, (height - y_start + y_step - 1) // y_step)
+        if not pass_width or not pass_height:
+            continue
+        row_bytes = (pass_width * bit_depth + 7) // 8
+        previous = bytes(row_bytes)
+        for _ in range(pass_height):
+            filter_type = raw[offset]
+            encoded = raw[offset + 1:offset + 1 + row_bytes]
+            reconstructed = bytearray(row_bytes)
+            for index, byte in enumerate(encoded):
+                left = reconstructed[index - 1] if index else 0
+                above = previous[index]
+                upper_left = previous[index - 1] if index else 0
+                predictor = {
+                    0: 0,
+                    1: left,
+                    2: above,
+                    3: (left + above) // 2,
+                    4: _paeth_predictor(left, above, upper_left),
+                }[filter_type]
+                reconstructed[index] = (byte + predictor) & 0xFF
+            for pixel in range(pass_width):
+                bit_offset = pixel * bit_depth
+                byte = reconstructed[bit_offset // 8]
+                shift = 8 - bit_depth - (bit_offset % 8)
+                palette_index = (byte >> shift) & ((1 << bit_depth) - 1)
+                if palette_index >= palette_entries:
+                    _fail()
+            previous = bytes(reconstructed)
+            offset += row_bytes + 1
     if offset != len(raw):
         _fail()
 
@@ -229,6 +296,10 @@ def _validate_data_image(value: object) -> None:
     chunk_index = 0
     saw_idat = False
     saw_iend = False
+    saw_plte = False
+    chunk_phase = "before_idat"
+    palette_entries: int | None = None
+    png_properties: tuple[int, int, int, int, int] | None = None
     scanline_widths: list[int] | None = None
     idat_parts: list[bytes] = []
     while offset < len(decoded):
@@ -264,23 +335,48 @@ def _validate_data_image(value: object) -> None:
                 _fail()
             scanline_widths = _png_scanline_widths(
                 width, height, bit_depth, color_type, interlace)
-        elif chunk_type == b"IHDR":
+            png_properties = width, height, bit_depth, color_type, interlace
+        elif chunk_type not in {b"PLTE", b"IDAT", b"IEND"}:
             _fail()
-        if chunk_type == b"IDAT":
+        if chunk_type == b"PLTE":
+            if (chunk_phase != "before_idat" or saw_plte
+                    or png_properties is None):
+                _fail()
+            bit_depth = png_properties[2]
+            color_type = png_properties[3]
+            palette_entries = length // 3
+            if (not 1 <= palette_entries <= 256 or length % 3
+                    or color_type in {0, 4}
+                    or (color_type == 3 and palette_entries > 1 << bit_depth)):
+                _fail()
+            saw_plte = True
+        elif chunk_type == b"IDAT":
+            if chunk_phase not in {"before_idat", "idat"}:
+                _fail()
+            chunk_phase = "idat"
             saw_idat = True
             idat_parts.append(data)
-        if chunk_type == b"IEND":
-            if length != 0 or end != len(decoded):
+        elif chunk_type == b"IEND":
+            if (chunk_phase != "idat" or length != 0 or end != len(decoded)):
                 _fail()
+            chunk_phase = "end"
             saw_iend = True
         elif saw_iend:
             _fail()
         offset = end
         chunk_index += 1
     if (not saw_idat or not saw_iend or offset != len(decoded)
-            or scanline_widths is None):
+            or scanline_widths is None or png_properties is None
+            or (png_properties[3] == 3 and not saw_plte)):
         _fail()
-    _validate_png_scanlines(b"".join(idat_parts), scanline_widths)
+    raw = _validate_png_scanlines(b"".join(idat_parts), scanline_widths)
+    if png_properties[3] == 3:
+        if palette_entries is None:
+            _fail()
+        _validate_palette_indexes(
+            raw, width=png_properties[0], height=png_properties[1],
+            bit_depth=png_properties[2], interlace=png_properties[4],
+            palette_entries=palette_entries)
 
 
 def _validate_text(value: object, *, public_synthetic: bool, allow_empty: bool = True) -> str:
@@ -345,6 +441,8 @@ def _validate_tool_call(value: object, *, public_synthetic: bool) -> str:
             or set(value["function"]) != {"name", "arguments"}
             or value["function"].get("name") != "python"):
         _fail()
+    if public_synthetic:
+        _validate_text(value["id"], public_synthetic=True, allow_empty=False)
     arguments = _validate_text(
         value["function"].get("arguments"), public_synthetic=public_synthetic,
         allow_empty=False)
@@ -356,8 +454,11 @@ def _validate_tool_call(value: object, *, public_synthetic: bool) -> str:
         _fail()
     _validate_bounded_json(parsed)
     if (type(parsed) is not dict or set(parsed) != {"code"}
-            or type(parsed.get("code")) is not str):
+            or type(parsed.get("code")) is not str
+            or not parsed["code"].strip()):
         _fail()
+    _validate_text(
+        parsed["code"], public_synthetic=public_synthetic, allow_empty=False)
     return value["id"]
 
 
@@ -436,6 +537,10 @@ def _validate_messages(value: object, *, public_synthetic: bool) -> int:
                     or not pending_tool_calls
                     or message["tool_call_id"] != pending_tool_calls[0]):
                 _fail()
+            if public_synthetic:
+                _validate_text(
+                    message["tool_call_id"], public_synthetic=True,
+                    allow_empty=False)
             _validate_text(message.get("content"), public_synthetic=public_synthetic)
             pending_tool_calls.pop(0)
         else:
@@ -506,6 +611,23 @@ def _request_projection(value: object) -> dict[str, object]:
     return _validate_base_request(projection)
 
 
+def _string_value_sha256s(value: object) -> list[str]:
+    digests: set[str] = set()
+
+    def visit(item: object) -> None:
+        if type(item) is str:
+            digests.add(hashlib.sha256(item.encode("utf-8")).hexdigest())
+        elif type(item) is list:
+            for child in item:
+                visit(child)
+        elif type(item) is dict:
+            for child in item.values():
+                visit(child)
+
+    visit(value)
+    return sorted(digests)
+
+
 def validate_corpus_document(
     value: object, *, public_synthetic_authority: object | None = None,
 ) -> dict[str, object]:
@@ -535,8 +657,10 @@ def validate_corpus_document(
         prompt_ids.add(prompt_id)
         if not _is_digest(prompt.get("request_sha256")):
             _fail()
-        _validate_strata(prompt.get("strata"))
+        _validate_strata(
+            prompt.get("strata"), public_synthetic=role == "public_synthetic")
         if role == "public_synthetic":
+            _validate_text(prompt_id, public_synthetic=True, allow_empty=False)
             request = prompt.get("request")
             exact_request = _validate_base_request(request, public_synthetic=True)
             if canonical_json_sha256(exact_request) != prompt["request_sha256"]:
@@ -547,13 +671,18 @@ def validate_corpus_document(
     if role == "public_synthetic":
         authority = public_synthetic_authority
         if (type(authority) is not dict
-                or set(authority) != {"schema_version", "authority_type", "corpus_sha256"}
+                or set(authority) != {
+                    "schema_version", "authority_type", "corpus_sha256",
+                    "allowed_string_sha256s",
+                }
                 or any(type(key) is not str for key in authority)
                 or type(authority.get("schema_version")) is not int
                 or authority.get("schema_version") != 1
                 or type(authority.get("authority_type")) is not str
                 or authority.get("authority_type") != "audited_local_public_synthetic_v1"
-                or authority.get("corpus_sha256") != hashlib.sha256(corpus_bytes).hexdigest()):
+                or authority.get("corpus_sha256") != hashlib.sha256(corpus_bytes).hexdigest()
+                or authority.get("allowed_string_sha256s")
+                != _string_value_sha256s(value)):
             _fail()
     elif public_synthetic_authority is not None:
         _fail()
@@ -1040,21 +1169,42 @@ def _derive_outcome_class(response_payload: object) -> str:
     if finish_reason not in _FINISH_REASONS:
         _fail()
     message = choice.get("message")
-    if type(message) is not dict:
+    allowed_message_keys = {"role", "content", "reasoning", "tool_calls"}
+    if (type(message) is not dict
+            or not {"role", "content"}.issubset(message)
+            or not set(message).issubset(allowed_message_keys)
+            or message.get("role") != "assistant"
+            or type(message.get("content")) not in {str, type(None)}
+            or ("reasoning" in message
+                and type(message.get("reasoning")) is not str)):
+        return "parse_error"
+    try:
+        if type(message.get("content")) is str:
+            _validate_text(message["content"], public_synthetic=False)
+        if "reasoning" in message:
+            _validate_text(message["reasoning"], public_synthetic=False)
+    except ReplayContractError:
         return "parse_error"
     tool_calls = message.get("tool_calls")
     if tool_calls is not None:
-        if type(tool_calls) is not list or not tool_calls or finish_reason != "tool_calls":
+        if (type(tool_calls) is not list or not 1 <= len(tool_calls) <= 8
+                or finish_reason != "tool_calls" or message.get("content") is not None):
             return "parse_error"
+        call_ids: set[str] = set()
         for call in tool_calls:
             try:
-                _validate_tool_call(call, public_synthetic=False)
+                call_id = _validate_tool_call(call, public_synthetic=False)
             except ReplayContractError:
                 return "parse_error"
+            if call_id in call_ids:
+                return "parse_error"
+            call_ids.add(call_id)
         return "success_tool_call"
     if finish_reason == "tool_calls":
         return "parse_error"
     content = message.get("content")
+    if type(content) is not str:
+        return "parse_error"
     has_content = type(content) is str and bool(content)
     if finish_reason == "length":
         return "success_content" if has_content else "parse_error"

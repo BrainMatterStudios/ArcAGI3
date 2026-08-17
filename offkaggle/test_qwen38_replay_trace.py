@@ -52,23 +52,56 @@ VALID_PNG_DATA_URL = (
 )
 
 
+def _png_chunk(kind: bytes, data: bytes) -> bytes:
+    return (struct.pack(">I", len(data)) + kind + data
+            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+
+def _png_data_url_from_chunks(
+    chunks: list[tuple[bytes, bytes]], *, width: int = 1, height: int = 1,
+    bit_depth: int = 8, color_type: int = 4, interlace: int = 0,
+) -> str:
+    ihdr = struct.pack(
+        ">IIBBBBB", width, height, bit_depth, color_type, 0, 0, interlace)
+    png = (b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+           + b"".join(_png_chunk(kind, data) for kind, data in chunks))
+    return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+
+
 def _png_data_url(
     *, idat: bytes, width: int = 1, height: int = 1, interlace: int = 0,
 ) -> str:
-    def chunk(kind: bytes, data: bytes) -> bytes:
-        return (struct.pack(">I", len(data)) + kind + data
-                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
-
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 4, 0, 0, interlace)
-    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
-           + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
-    return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+    return _png_data_url_from_chunks(
+        [(b"IDAT", idat), (b"IEND", b"")],
+        width=width, height=height, interlace=interlace)
 
 
 def _base_request(index: int = 0) -> dict[str, object]:
     return {
         "model": "Qwen/Qwen3.8-27B-FP8",
         "messages": [{"role": "user", "content": f"synthetic-{index}"}],
+    }
+
+
+def _public_authority(corpus: dict[str, object]) -> dict[str, object]:
+    string_digests: set[str] = set()
+
+    def visit(value: object) -> None:
+        if type(value) is str:
+            string_digests.add(hashlib.sha256(value.encode("utf-8")).hexdigest())
+        elif type(value) is list:
+            for item in value:
+                visit(item)
+        elif type(value) is dict:
+            for item in value.values():
+                visit(item)
+
+    visit(corpus)
+    return {
+        "schema_version": 1,
+        "authority_type": "audited_local_public_synthetic_v1",
+        "corpus_sha256": canonical_json_sha256(corpus),
+        "allowed_string_sha256s": sorted(string_digests),
     }
 
 
@@ -717,12 +750,7 @@ def test_public_synthetic_raw_capture_requires_separate_matching_authority() -> 
             "request": request,
         }],
     }
-    digest = canonical_json_sha256(corpus)
-    authority = {
-        "schema_version": 1,
-        "authority_type": "audited_local_public_synthetic_v1",
-        "corpus_sha256": digest,
-    }
+    authority = _public_authority(corpus)
 
     with pytest.raises(ReplayContractError):
         validate_corpus_document(corpus)
@@ -745,9 +773,7 @@ def test_public_synthetic_raw_request_must_match_its_declared_digest() -> None:
             "request": request,
         }],
     }
-    authority = {"schema_version": 1,
-                 "authority_type": "audited_local_public_synthetic_v1",
-                 "corpus_sha256": canonical_json_sha256(corpus)}
+    authority = _public_authority(corpus)
 
     with pytest.raises(ReplayContractError):
         validate_corpus_document(corpus, public_synthetic_authority=authority)
@@ -772,9 +798,7 @@ def test_public_synthetic_capture_refuses_secrets_urls_env_and_backend_details(
             "request": {"messages": [{"role": "user", "content": "hello"}], **forbidden},
         }],
     }
-    authority = {"schema_version": 1,
-                 "authority_type": "audited_local_public_synthetic_v1",
-                 "corpus_sha256": canonical_json_sha256(corpus)}
+    authority = _public_authority(corpus)
     with pytest.raises(ReplayContractError):
         validate_corpus_document(corpus, public_synthetic_authority=authority)
 
@@ -1291,9 +1315,7 @@ def test_public_synthetic_exact_schema_accepts_data_image_and_rejects_unknown_fi
             "request": request,
         }],
     }
-    authority = {"schema_version": 1,
-                 "authority_type": "audited_local_public_synthetic_v1",
-                 "corpus_sha256": canonical_json_sha256(corpus)}
+    authority = _public_authority(corpus)
     assert validate_corpus_document(
         corpus, public_synthetic_authority=authority)["corpus_role"] == "public_synthetic"
 
@@ -1303,11 +1325,31 @@ def test_public_synthetic_exact_schema_accepts_data_image_and_rejects_unknown_fi
         mutated["prompts"][0]["request"][field] = "arbitrary-secret-value"
         mutated["prompts"][0]["request_sha256"] = canonical_json_sha256(
             mutated["prompts"][0]["request"])
-        mutated_authority = dict(authority)
-        mutated_authority["corpus_sha256"] = canonical_json_sha256(mutated)
+        mutated_authority = _public_authority(mutated)
         with pytest.raises(ReplayContractError):
             validate_corpus_document(
                 mutated, public_synthetic_authority=mutated_authority)
+
+
+def test_public_synthetic_requires_explicit_audited_string_allowlist() -> None:
+    request = _base_request()
+    corpus = {
+        "schema_version": 1, "corpus_role": "public_synthetic",
+        "prompts": [{
+            "prompt_id": "public-1", "request_sha256": canonical_json_sha256(request),
+            "strata": {"game": "synthetic", "turn": "first",
+                       "prompt_length_quartile": 1, "phase": "inspect"},
+            "request": request,
+        }],
+    }
+    legacy_authority = {
+        "schema_version": 1,
+        "authority_type": "audited_local_public_synthetic_v1",
+        "corpus_sha256": canonical_json_sha256(corpus),
+    }
+    with pytest.raises(ReplayContractError):
+        validate_corpus_document(
+            corpus, public_synthetic_authority=legacy_authority)
 
 
 @pytest.mark.parametrize("attack", ["manifest_symlink", "corpus_hardlink", "sidecar"])
@@ -1578,6 +1620,72 @@ def test_png_validation_accepts_exact_bounded_adam7_scanlines() -> None:
         idat=zlib.compress(b"\x00\x11\x22"), interlace=1))
 
 
+@pytest.mark.parametrize(("chunk_type", "data"), [
+    (b"tEXt", b"Authorization: Bearer reusable-secret"),
+    (b"zTXt", b"secret\x00\x00compressed"),
+    (b"iTXt", b"secret\x00\x00\x00\x00\x00reusable"),
+    (b"eXIf", b"credential metadata"),
+    (b"ABCD", b"unknown critical"),
+])
+def test_png_validation_rejects_metadata_and_unknown_chunks(
+    chunk_type: bytes, data: bytes,
+) -> None:
+    url = _png_data_url_from_chunks([
+        (chunk_type, data),
+        (b"IDAT", zlib.compress(b"\x00\x11\x22")),
+        (b"IEND", b""),
+    ])
+    with pytest.raises(ReplayContractError):
+        replay._validate_data_image(url)
+
+
+def test_png_validation_rejects_nonconsecutive_idat_chunks() -> None:
+    compressed = zlib.compress(b"\x00\x11\x22")
+    midpoint = len(compressed) // 2
+    url = _png_data_url_from_chunks([
+        (b"IDAT", compressed[:midpoint]),
+        (b"tEXt", b"interleaved"),
+        (b"IDAT", compressed[midpoint:]),
+        (b"IEND", b""),
+    ])
+    with pytest.raises(ReplayContractError):
+        replay._validate_data_image(url)
+
+
+@pytest.mark.parametrize("attack", [
+    "missing", "duplicate", "forbidden", "late", "index_out_of_range",
+])
+def test_png_validation_enforces_palette_rules(attack: str) -> None:
+    palette = b"\x00\x00\x00"
+    color_type = 3
+    raw = b"\x00\x00"
+    chunks: list[tuple[bytes, bytes]] = [
+        (b"PLTE", palette), (b"IDAT", zlib.compress(raw)), (b"IEND", b""),
+    ]
+    if attack == "missing":
+        chunks.pop(0)
+    elif attack == "duplicate":
+        chunks.insert(1, (b"PLTE", palette))
+    elif attack == "forbidden":
+        color_type = 0
+    elif attack == "late":
+        chunks[0], chunks[1] = chunks[1], chunks[0]
+    else:
+        raw = b"\x00\x01"
+        chunks[1] = (b"IDAT", zlib.compress(raw))
+    with pytest.raises(ReplayContractError):
+        replay._validate_data_image(_png_data_url_from_chunks(
+            chunks, bit_depth=8, color_type=color_type))
+
+
+def test_png_validation_accepts_bounded_indexed_image_with_palette() -> None:
+    replay._validate_data_image(_png_data_url_from_chunks([
+        (b"PLTE", b"\x00\x00\x00"),
+        (b"IDAT", zlib.compress(b"\x00\x00")),
+        (b"IEND", b""),
+    ], bit_depth=8, color_type=3))
+
+
 @pytest.mark.parametrize("secret_text", [
     "Authorization: Bearer synthetic-credential",
     "Authorization=Basic dXNlcjpwYXNz",
@@ -1590,6 +1698,11 @@ def test_png_validation_accepts_exact_bounded_adam7_scanlines() -> None:
     "-----BEGIN PRIVATE KEY-----\nsynthetic-material\n-----END PRIVATE KEY-----",
     "token=Q2hhdEdQVF9yZXBsYXlfdG9rZW5fMTIzNDU2Nzg5MA==",
     "Q2hhdEdQVF9yZXBsYXlfdG9rZW5fMTIzNDU2Nzg5MA==",
+    "secret=reusable-password",
+    "passwd=hunter2",
+    "api.key=value-123",
+    "Authorization Basic dXNlcjpwYXNz",
+    "client secret is reusable-password",
 ])
 def test_public_synthetic_message_policy_rejects_secret_bearing_strings(
     secret_text: str,
@@ -1604,6 +1717,7 @@ def test_public_synthetic_message_policy_rejects_secret_bearing_strings(
     "Document an API key rotation policy.",
     "Credentials should never be stored in public artifacts.",
     "Explain Basic authorization concepts without including a value.",
+    "A client secret is sensitive and must not be stored.",
 ])
 def test_public_synthetic_secret_policy_keeps_benign_discussion(
     benign_text: str,
@@ -1611,6 +1725,47 @@ def test_public_synthetic_secret_policy_keeps_benign_discussion(
     request = {"model": "Qwen/Qwen3.8-27B-FP8",
                "messages": [{"role": "user", "content": benign_text}]}
     assert replay._validate_base_request(request, public_synthetic=True) == request
+
+
+@pytest.mark.parametrize("secret_id", [
+    "sk-abcdefgh123456",
+    "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+])
+def test_public_synthetic_policy_scans_tool_call_identifiers(secret_id: str) -> None:
+    request = {
+        "model": "Qwen/Qwen3.8-27B-FP8",
+        "messages": [
+            {"role": "user", "content": "Synthetic request."},
+            {"role": "assistant", "content": None, "tool_calls": [{
+                "id": secret_id, "type": "function", "function": {
+                    "name": "python", "arguments": "{\"code\":\"print(1)\"}"},
+            }]},
+            {"role": "tool", "tool_call_id": secret_id, "content": "result"},
+        ],
+        "tools": [_scored_tool()], "tool_choice": "auto",
+    }
+    with pytest.raises(ReplayContractError):
+        replay._validate_base_request(request, public_synthetic=True)
+
+
+@pytest.mark.parametrize("field", ["prompt_id", "game"])
+def test_public_synthetic_policy_scans_corpus_identifiers(field: str) -> None:
+    request = _base_request()
+    prompt = {
+        "prompt_id": "public-1", "request_sha256": canonical_json_sha256(request),
+        "strata": {"game": "synthetic", "turn": "first",
+                   "prompt_length_quartile": 1, "phase": "inspect"},
+        "request": request,
+    }
+    if field == "prompt_id":
+        prompt["prompt_id"] = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+    else:
+        prompt["strata"]["game"] = "sk-abcdefgh123456"
+    corpus = {"schema_version": 1, "corpus_role": "public_synthetic",
+              "prompts": [prompt]}
+    authority = _public_authority(corpus)
+    with pytest.raises(ReplayContractError):
+        validate_corpus_document(corpus, public_synthetic_authority=authority)
 
 
 def test_outcome_derivation_parses_tool_arguments_and_finish_reason_consistency() -> None:
@@ -1656,12 +1811,47 @@ def test_every_finish_reason_with_missing_or_malformed_message_is_parse_error(
     assert replay._derive_outcome_class(response) == "parse_error"
 
 
+def _response_tool_call(call_id: str = "call-1") -> dict[str, object]:
+    return {
+        "id": call_id, "type": "function",
+        "function": {"name": "python", "arguments": "{\"code\":\"print(1)\"}"},
+    }
+
+
+@pytest.mark.parametrize(("message", "finish_reason"), [
+    ({}, "stop"),
+    ({"role": "user", "content": "x"}, "stop"),
+    ({"role": "assistant", "content": []}, "stop"),
+    ({"content": "x"}, "length"),
+    ({"role": "assistant", "content": "x", "unknown": "value"}, "stop"),
+    ({"role": "assistant", "content": "x", "reasoning": []}, "stop"),
+    ({"role": "assistant", "content": None}, "stop"),
+    ({"role": "user", "content": None,
+      "tool_calls": [_response_tool_call()]}, "tool_calls"),
+    ({"role": "assistant", "content": None,
+      "tool_calls": [_response_tool_call(), _response_tool_call()]}, "tool_calls"),
+    ({"role": "assistant", "content": None,
+      "tool_calls": [_response_tool_call(f"call-{index}") for index in range(9)]},
+     "tool_calls"),
+])
+def test_outcome_requires_exact_assistant_message_schema(
+    message: dict[str, object], finish_reason: str,
+) -> None:
+    response = _response()
+    response["choices"][0]["message"] = message
+    response["choices"][0]["finish_reason"] = finish_reason
+    assert replay._derive_outcome_class(response) == "parse_error"
+
+
 @pytest.mark.parametrize("arguments", [
     "[]",
     "{}",
     "{\"script\":\"print(1)\"}",
     "{\"code\":1}",
     "{\"code\":\"print(1)\",\"extra\":true}",
+    "{\"code\":\"\"}",
+    "{\"code\":\" \"}",
+    "{\"code\":\"\\n\"}",
 ])
 def test_success_tool_call_requires_exact_python_code_arguments(arguments: str) -> None:
     response = _response()

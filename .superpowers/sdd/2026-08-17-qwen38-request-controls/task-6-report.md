@@ -437,3 +437,112 @@ Fresh five-suite regression after the final exact request-argument change:
 
 Changed-file syntax, Ruff, and whitespace checks passed. No network, GPU,
 Modal, Kaggle, deployment, shared-state write, or push was performed.
+
+---
+
+# Task 6 report — round 4 closed public artifacts and response messages
+
+## Status and scope
+
+Closed the expanded round-4 findings on top of Task 7 commits `2ded21d` and
+`5bb8bbc`. This round changed only:
+
+- `offkaggle/qwen38_replay_trace.py`
+- `offkaggle/test_qwen38_replay_trace.py`
+- this report
+
+No Task 7 transport or Modal server code was edited or staged. Existing dirty
+ledger, result, and harness-artifact paths remain untouched.
+
+## Round-4 closure
+
+### Explicit public-string authority
+
+- Public-synthetic authority is no longer only a corpus digest plus a text
+  heuristic. Its exact schema now requires `allowed_string_sha256s`, the
+  sorted unique SHA-256 allowlist of every persisted string value in the
+  corpus. Legacy/self-incomplete authority documents fail closed. Changing any
+  persisted public string therefore requires a separately audited authority
+  update as well as a corpus-digest update.
+- Defense-in-depth scanning now reaches prompt IDs, string strata, assistant
+  tool-call IDs, matching tool-result IDs, message/reasoning/tool text, and the
+  parsed Python `code` string. Flexible separator/spelling cases for
+  authorization, API keys, `secret`, `passwd`, client secrets, GitHub tokens,
+  and existing private-key/token patterns reject. Benign policy discussion
+  remains accepted.
+- Existing public-synthetic authorities from before this round are
+  intentionally invalid and must be regenerated and independently audited.
+  Protected/default replay corpus contracts are unchanged.
+
+### Metadata-free strict PNG state machine
+
+- Only `IHDR`, validated `PLTE`, one or more consecutive `IDAT` chunks, and
+  terminal `IEND` are accepted. Text, compressed text, international text,
+  EXIF, unknown ancillary, and unknown critical chunks are rejected rather
+  than retained in the ordinary public artifact.
+- `PLTE` must occur at most once before IDAT, has an exact nonempty RGB-triplet
+  length, is required for indexed color, forbidden for grayscale types, and
+  cannot exceed the indexed bit-depth capacity. IDAT chunks cannot be
+  interleaved with any other chunk.
+- Indexed scanlines are unfiltered for all PNG filter types and Adam7 passes;
+  every decoded palette index must refer to an actual palette entry. The prior
+  exact zlib-size, filter-byte, dimension, and decompression bounds remain.
+
+### Exact response assistant messages
+
+- Outcome derivation requires `role="assistant"`, required `content`, only the
+  allowed `role/content/reasoning/tool_calls` keys, exact content/reasoning
+  types, and finish-compatible tool calls. Missing role/content, user role,
+  list content, unknown fields, invalid reasoning, non-tool null content, and
+  content mixed with tool calls become `parse_error`.
+- Tool-call responses are bounded to 1–8 exact calls with unique IDs. Python
+  arguments remain the exact `{code: string}` schema and code must now contain
+  at least one non-whitespace character, matching the scored dispatch path.
+
+## Fresh RED evidence
+
+The combined expanded attack selection was run before production changes:
+
+```text
+33 failed, 21 passed, 113 deselected
+```
+
+Those failures covered five alternate low-entropy credential strings, two
+secret tool IDs, two secret corpus identifiers, five metadata/unknown PNG
+chunks, nonconsecutive IDAT, five palette violations, ten malformed assistant
+message dictionaries, and three blank Python programs. The separate explicit
+authority test also failed against the legacy three-field authority:
+
+```text
+1 failed, 167 deselected
+```
+
+## Final GREEN and verification evidence
+
+Expanded round-4 focused selection:
+
+```text
+55 passed, 113 deselected
+```
+
+Complete Task 6 replay suite:
+
+```text
+.venv/bin/python -m pytest -q offkaggle/test_qwen38_replay_trace.py
+168 passed in 20.37s
+```
+
+Fresh five-suite regression:
+
+```text
+.venv/bin/python -m pytest -q \
+  offkaggle/test_qwen38_replay_trace.py \
+  offkaggle/test_qwen38_request_controls.py \
+  offkaggle/test_qwen38_result_contract.py \
+  offkaggle/test_qwen38_server_identity.py \
+  offkaggle/test_offkaggle.py
+488 passed in 26.22s
+```
+
+Changed-file `py_compile`, Ruff, and repository whitespace checks passed. No
+network, GPU, Modal, Kaggle, deployment, shared-state write, or push occurred.
