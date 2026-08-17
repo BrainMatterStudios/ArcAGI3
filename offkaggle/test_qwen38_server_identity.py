@@ -130,8 +130,9 @@ def _handler(serve, token: str, identity: dict, *, authorization: str = "",
     }
     handler.rfile = io.BytesIO()
     replies = []
-    handler._reply = lambda code, body, ctype="application/json": replies.append(
-        (code, body, ctype)
+    handler._reply = lambda code, body, ctype="application/json", replay_challenge=None: replies.append(
+        ((code, body, ctype) if replay_challenge is None
+         else (code, body, ctype, replay_challenge))
     )
     return handler, replies
 
@@ -153,6 +154,30 @@ def test_identity_endpoint_is_authenticated_and_returns_only_allowlisted_identit
     serialized = allowed[0][1].decode("ascii")
     for forbidden in ("top-secret", "Authorization", "Bearer", "http://", "TOKEN"):
         assert forbidden not in serialized
+
+
+def test_authenticated_identity_echoes_and_consumes_exact_replay_challenge_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ARC3_REPLAY_CHALLENGE_LEDGER", str(tmp_path / "ledger"))
+    serve = _load("qwen38_identity_replay_challenge", "modal_vllm_serve_qwen38.py")
+    handler, replies = _handler(
+        serve, "top-secret", _identity(), authorization="Bearer top-secret")
+    handler.headers["X-ARC3-Replay-Challenge"] = "a" * 64
+    handler._handle()
+
+    assert replies == [(
+        200,
+        json.dumps(_identity(), sort_keys=True, separators=(",", ":"),
+                   ensure_ascii=True).encode("ascii"),
+        "application/json",
+        "a" * 64,
+    )]
+    reused, denied = _handler(
+        serve, "top-secret", _identity(), authorization="Bearer top-secret")
+    reused.headers["X-ARC3-Replay-Challenge"] = "a" * 64
+    reused._handle()
+    assert denied == [(409, b'{"error":"replay rejected"}', "application/json")]
 
 
 @pytest.mark.parametrize("authorization", [

@@ -58,6 +58,7 @@ import hmac
 import importlib.metadata
 import json
 import os
+import stat
 import subprocess
 import sys
 import threading
@@ -262,6 +263,33 @@ def _auth_proxy_handler(token: str, server_identity: dict[str, object]):
         server_identity, sort_keys=True, separators=(",", ":"),
         ensure_ascii=True,
     ).encode("ascii")
+    replay_ledger_dir = os.environ.get(
+        "ARC3_REPLAY_CHALLENGE_LEDGER", "/cache/arc3-replay-challenges")
+
+    def consume_replay_challenge(challenge: str) -> str:
+        """Persistently consume one identity challenge, failing closed."""
+        try:
+            os.makedirs(replay_ledger_dir, mode=0o700, exist_ok=True)
+            directory_stat = os.lstat(replay_ledger_dir)
+            if not stat.S_ISDIR(directory_stat.st_mode):
+                return "unavailable"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            marker = os.path.join(replay_ledger_dir, challenge)
+            fd = os.open(marker, flags, 0o600)
+            try:
+                payload = hashlib.sha256(identity_body).hexdigest().encode("ascii")
+                if os.write(fd, payload) != len(payload):
+                    return "unavailable"
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except FileExistsError:
+            return "duplicate"
+        except OSError:
+            return "unavailable"
+        return "consumed"
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -270,15 +298,26 @@ def _auth_proxy_handler(token: str, server_identity: dict[str, object]):
             pass
 
         def _reply(self, code: int, body: bytes,
-                   ctype: str = "application/json") -> None:
+                   ctype: str = "application/json",
+                   replay_challenge: str | None = None) -> None:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            if replay_challenge is not None:
+                self.send_header("X-ARC3-Replay-Challenge", replay_challenge)
             self.end_headers()
             self.wfile.write(body)
 
         def _handle(self) -> None:
             path_only = self.path.split("?", 1)[0]
+            replay_challenge = self.headers.get("X-ARC3-Replay-Challenge")
+            if replay_challenge is not None and (
+                type(replay_challenge) is not str
+                or len(replay_challenge) != 64
+                or any(char not in "0123456789abcdef" for char in replay_challenge)
+            ):
+                self._reply(400, b'{"error":"invalid request"}')
+                return
             if (self.command, path_only) not in AUTH_EXEMPT:
                 if not token:
                     self._reply(503, b'{"error":"service unavailable"}')
@@ -301,7 +340,15 @@ def _auth_proxy_handler(token: str, server_identity: dict[str, object]):
                 if self.command != "GET":
                     self._reply(405, b'{"error":"method not allowed"}')
                     return
-                self._reply(200, identity_body)
+                if replay_challenge is not None:
+                    challenge_status = consume_replay_challenge(replay_challenge)
+                    if challenge_status == "duplicate":
+                        self._reply(409, b'{"error":"replay rejected"}')
+                        return
+                    if challenge_status != "consumed":
+                        self._reply(503, b'{"error":"service unavailable"}')
+                        return
+                self._reply(200, identity_body, replay_challenge=replay_challenge)
                 return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
@@ -319,10 +366,14 @@ def _auth_proxy_handler(token: str, server_identity: dict[str, object]):
                 with urllib.request.urlopen(
                         req, timeout=PROXY_UPSTREAM_TIMEOUT_S) as r:
                     data = r.read()
-                    self._reply(r.status, data,
-                                r.headers.get("Content-Type", "application/json"))
+                    self._reply(
+                        r.status, data,
+                        r.headers.get("Content-Type", "application/json"),
+                        replay_challenge=replay_challenge)
             except urllib.error.HTTPError as error:
-                self._reply(error.code, error.read() or b"{}")
+                self._reply(
+                    error.code, error.read() or b"{}",
+                    replay_challenge=replay_challenge)
             except Exception:  # noqa: BLE001
                 self._reply(502, b'{"error":"upstream unavailable"}')
 
