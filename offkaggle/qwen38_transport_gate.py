@@ -41,10 +41,10 @@ EXPECTED_SERVER_IDENTITY_V1: dict[str, object] = {
     "mtp": {"enabled": False, "num_speculative_tokens": 0},
 }
 
-VALID_PNG_DATA_URL = (
+RGB_GRID_PNG_DATA_URL = (
     "data:image/png;base64,"
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
-    "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAF0lEQVR4nGP8//+//BQG"
+    "hp82hv/vMAAANt0G83UmpZEAAAAASUVORK5CYII="
 )
 _EFFORTS = ("omit", "xhigh", "medium", "low")
 _HISTORY_NAMES = ("first_text", "first_vision_png", "continuation", "tool_history")
@@ -54,7 +54,7 @@ class LoopbackClient(Protocol):
     """Minimal authenticated loopback transport; no URL or bearer is exposed."""
 
     def request(
-        self, method: str, path: str, payload: object, *, authenticated: bool,
+        self, method: str, path: str, payload: object, *, auth_mode: str,
     ) -> tuple[int, object]: ...
 
 
@@ -73,35 +73,50 @@ def expected_identity_sha256() -> str:
     return hashlib.sha256(_canonical_bytes(EXPECTED_SERVER_IDENTITY_V1)).hexdigest()
 
 
-def _base_payload(messages: list[dict[str, object]]) -> dict[str, object]:
-    return {
-        "model": SERVED_MODEL_NAME,
-        "messages": messages,
-        "stream": False,
-        "return_token_ids": True,
-        "temperature": 0.0,
-        "max_tokens": 1,
-        "chat_template_kwargs": {"enable_thinking": True},
-    }
-
-
-def _tool_definition() -> list[dict[str, object]]:
+def scored_tools_fixture() -> list[dict[str, object]]:
+    """Safe copy of the scored client's sole Python-tool declaration."""
     return [{
         "type": "function",
         "function": {
             "name": "python",
-            "description": "Run a short Python expression.",
+            "description": (
+                "Run one ephemeral Python snippet against preloaded ASCII game state. "
+                "Available globals: `current_frame`, `previous_frame`, `history`, "
+                "`transitions`, `last_transition`, `valid_actions`, `last_action_result`, "
+                "and `action(actions)` for executing one or more real environment actions."
+            ),
             "parameters": {
                 "type": "object",
-                "properties": {"code": {"type": "string", "description": "Python code."}},
+                "properties": {"code": {"type": "string", "description": (
+                    "Python code to run. The snippet is ephemeral and is not saved across tool calls."
+                )}},
                 "required": ["code"],
             },
         },
     }]
 
 
+def _base_payload(messages: list[dict[str, object]]) -> dict[str, object]:
+    """Scored vLLM envelope plus the narrow native-token trace opt-in."""
+    return {
+        "model": SERVED_MODEL_NAME,
+        "messages": messages,
+        "stream": False,
+        "return_token_ids": True,
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "max_tokens": 1,
+        "tools": scored_tools_fixture(),
+        "tool_choice": "auto",
+        "chat_template_kwargs": {"enable_thinking": True},
+    }
+
+
 def _history_payloads() -> dict[str, dict[str, object]]:
+    system = {"role": "system", "content": "You are an ARC analyzer. Work carefully."}
     tool_history = _base_payload([
+        system,
         {"role": "user", "content": "request a small calculation"},
         {"role": "assistant", "content": None, "tool_calls": [{
             "id": "call_gate_1", "type": "function",
@@ -110,20 +125,29 @@ def _history_payloads() -> dict[str, dict[str, object]]:
         {"role": "tool", "tool_call_id": "call_gate_1", "content": "2"},
         {"role": "user", "content": "tool-history"},
     ])
-    tool_history["tools"] = _tool_definition()
     return {
-        "first_text": _base_payload([{"role": "user", "content": "first-text"}]),
-        "first_vision_png": _base_payload([{"role": "user", "content": [
+        "first_text": _base_payload([system, {"role": "user", "content": "first-text"}]),
+        "first_vision_png": _base_payload([system, {"role": "user", "content": [
             {"type": "text", "text": "vision-png"},
-            {"type": "image_url", "image_url": {"url": VALID_PNG_DATA_URL}},
+            {"type": "image_url", "image_url": {"url": RGB_GRID_PNG_DATA_URL}},
         ]}]),
         "continuation": _base_payload([
+            system,
             {"role": "user", "content": "begin a short exchange"},
             {"role": "assistant", "content": "acknowledged"},
             {"role": "user", "content": "continuation"},
         ]),
         "tool_history": tool_history,
     }
+
+
+def vision_text_only_payload() -> dict[str, object]:
+    """Scored-envelope no-image twin used to prove multimodal token expansion."""
+    payload = copy.deepcopy(_history_payloads()["first_vision_png"])
+    content = payload["messages"][-1]["content"]
+    assert type(content) is list and type(content[0]) is dict
+    payload["messages"][-1]["content"] = content[0]["text"]
+    return payload
 
 
 def gate_payloads() -> dict[str, dict[str, dict[str, object]]]:
@@ -157,8 +181,9 @@ def _exact_prompt_ids(extractor: TokenExtractor, request: object, response: obje
         raise RuntimeError("native prompt token ids were not returned")
     prompt_ids = evidence.get("raw_prompt_token_ids")
     if (type(prompt_ids) is not list
+            or not prompt_ids
             or any(type(token) is not int or token < 0 for token in prompt_ids)):
-        raise RuntimeError("native prompt token ids were not returned")
+        raise RuntimeError("nonempty native prompt token ids were not returned")
     return list(prompt_ids)
 
 
@@ -172,11 +197,40 @@ def _require_nonempty_identity(value: object) -> dict[str, object]:
     return copy.deepcopy(value)
 
 
+def _semantic_schema_rejection(status: int, body: object) -> dict[str, object]:
+    """Accept only the expected vLLM bad-request schema, never infrastructure errors."""
+    if status != 400 or _contains_token_fields(body) or type(body) is not dict:
+        raise RuntimeError("semantic schema rejection was not returned")
+    error = body.get("error")
+    if type(error) is dict:
+        error_type = error.get("type")
+        valid = error_type == "BadRequestError" and type(error.get("message")) is str
+    else:
+        error_type = body.get("type")
+        valid = (
+            set(body) == {"object", "message", "type", "param", "code"}
+            and body.get("object") == "error"
+            and error_type == "BadRequestError"
+            and body.get("code") == 400
+            and type(body.get("message")) is str
+            and body.get("param") is None
+        )
+    if not valid:
+        raise RuntimeError("semantic schema rejection was not returned")
+    return {
+        "status": status,
+        "schema_error_sha256": hashlib.sha256(_canonical_bytes({
+            "status": status, "type": error_type,
+        })).hexdigest(),
+    }
+
+
 def _strict_receipt(receipt: dict[str, object]) -> dict[str, object]:
     """Enforce the intentionally small receipt schema before returning it."""
     expected_keys = {
-        "schema_version", "gate", "identity", "identity_sha256", "bad_bearer_status",
-        "top_level_xhigh_status", "histories",
+        "schema_version", "gate", "identity", "identity_sha256", "bad_bearer_statuses",
+        "top_level_xhigh", "vision_prompt_differs_from_text_only",
+        "vision_text_only_prompt_token_count", "vision_text_only_prompt_token_sha256", "histories",
     }
     if set(receipt) != expected_keys or receipt["schema_version"] != 1:
         raise RuntimeError("transport receipt is invalid")
@@ -185,7 +239,7 @@ def _strict_receipt(receipt: dict[str, object]) -> dict[str, object]:
         raise RuntimeError("transport receipt is invalid")
     for outcome in histories.values():
         if type(outcome) is not dict or set(outcome) != {
-            "accepted_statuses", "nested_high_status", "prompt_token_counts",
+            "accepted_statuses", "nested_high", "prompt_token_counts",
             "prompt_token_sha256", "omit_equals_xhigh", "medium_differs_from_omit",
             "low_differs_from_omit",
         }:
@@ -201,40 +255,43 @@ def _strict_receipt(receipt: dict[str, object]) -> dict[str, object]:
 
 
 def run_transport_gate(client: LoopbackClient, extractor: TokenExtractor) -> dict[str, object]:
-    """Run the 23 local transport checks and return redacted, native-ID evidence."""
-    identity_status, identity = client.request("GET", "/v1/identity", None, authenticated=True)
+    """Run the local transport checks and return redacted, native-ID evidence."""
+    identity_status, identity = client.request("GET", "/v1/identity", None, auth_mode="valid")
     if identity_status != 200:
         raise RuntimeError("identity endpoint did not return success")
     realized_identity = _require_nonempty_identity(identity)
     payload_sets = gate_payloads()
-    bad_bearer_status, bad_bearer_body = client.request(
-        "POST", "/v1/chat/completions", payload_sets["first_text"]["omit"], authenticated=False,
-    )
-    if bad_bearer_status != 401 or _contains_token_fields(bad_bearer_body):
-        raise RuntimeError("bad bearer was not rejected without token evidence")
+    bad_bearer_statuses: dict[str, int] = {}
+    for auth_mode in ("invalid", "missing"):
+        status, body = client.request(
+            "POST", "/v1/chat/completions", payload_sets["first_text"]["omit"],
+            auth_mode=auth_mode,
+        )
+        if status != 401 or _contains_token_fields(body):
+            raise RuntimeError("bad bearer was not rejected without token evidence")
+        bad_bearer_statuses[auth_mode] = status
     outcomes: dict[str, object] = {}
     for history in _HISTORY_NAMES:
         traces: dict[str, list[int]] = {}
         statuses: dict[str, int] = {}
         for effort in _EFFORTS:
             status, response = client.request(
-                "POST", "/v1/chat/completions", payload_sets[history][effort], authenticated=True,
+                "POST", "/v1/chat/completions", payload_sets[history][effort], auth_mode="valid",
             )
             if status < 200 or status >= 300:
                 raise RuntimeError("accepted nested effort did not return success")
             statuses[effort] = status
             traces[effort] = _exact_prompt_ids(extractor, payload_sets[history][effort], response)
         high_status, high_body = client.request(
-            "POST", "/v1/chat/completions", payload_sets[history]["high"], authenticated=True,
+            "POST", "/v1/chat/completions", payload_sets[history]["high"], auth_mode="valid",
         )
-        if 200 <= high_status < 300 or _contains_token_fields(high_body):
-            raise RuntimeError("nested high was not rejected without token evidence")
+        high_rejection = _semantic_schema_rejection(high_status, high_body)
         if traces["omit"] != traces["xhigh"]:
             raise RuntimeError("omitted effort does not equal nested xhigh")
         if traces["omit"] == traces["medium"] or traces["omit"] == traces["low"]:
             raise RuntimeError("medium or low did not differ from omitted effort")
         outcomes[history] = {
-            "accepted_statuses": statuses, "nested_high_status": high_status,
+            "accepted_statuses": statuses, "nested_high": high_rejection,
             "prompt_token_counts": {effort: len(traces[effort]) for effort in _EFFORTS},
             "prompt_token_sha256": {effort: _digest_prompt_ids(traces[effort]) for effort in _EFFORTS},
             "omit_equals_xhigh": True, "medium_differs_from_omit": True,
@@ -243,14 +300,32 @@ def run_transport_gate(client: LoopbackClient, extractor: TokenExtractor) -> dic
     top_level = copy.deepcopy(payload_sets["first_text"]["omit"])
     top_level["reasoning_effort"] = "xhigh"
     top_level_status, top_level_body = client.request(
-        "POST", "/v1/chat/completions", top_level, authenticated=True,
+        "POST", "/v1/chat/completions", top_level, auth_mode="valid",
     )
-    if 200 <= top_level_status < 300 or _contains_token_fields(top_level_body):
-        raise RuntimeError("top-level xhigh was not rejected without token evidence")
+    top_level_rejection = _semantic_schema_rejection(top_level_status, top_level_body)
+    vision_payload = payload_sets["first_vision_png"]["omit"]
+    vision_text_payload = vision_text_only_payload()
+    vision_status, vision_response = client.request(
+        "POST", "/v1/chat/completions", vision_text_payload, auth_mode="valid",
+    )
+    if vision_status < 200 or vision_status >= 300:
+        raise RuntimeError("vision text-only control did not return success")
+    vision_text_only_ids = _exact_prompt_ids(extractor, vision_text_payload, vision_response)
+    vision_ids_status, vision_ids_response = client.request(
+        "POST", "/v1/chat/completions", vision_payload, auth_mode="valid",
+    )
+    if vision_ids_status < 200 or vision_ids_status >= 300:
+        raise RuntimeError("vision multimodal evidence did not return success")
+    vision_ids = _exact_prompt_ids(extractor, vision_payload, vision_ids_response)
+    if vision_ids == vision_text_only_ids:
+        raise RuntimeError("vision request did not prove multimodal token processing")
     return _strict_receipt({
         "schema_version": 1, "gate": "qwen38_vllm_transport_gate_v1",
         "identity": realized_identity, "identity_sha256": expected_identity_sha256(),
-        "bad_bearer_status": bad_bearer_status, "top_level_xhigh_status": top_level_status,
+        "bad_bearer_statuses": bad_bearer_statuses, "top_level_xhigh": top_level_rejection,
+        "vision_prompt_differs_from_text_only": True,
+        "vision_text_only_prompt_token_count": len(vision_text_only_ids),
+        "vision_text_only_prompt_token_sha256": _digest_prompt_ids(vision_text_only_ids),
         "histories": outcomes,
     })
 
@@ -258,6 +333,7 @@ def run_transport_gate(client: LoopbackClient, extractor: TokenExtractor) -> dic
 __all__ = [
     "CHAT_TEMPLATE_SHA256", "EXPECTED_SERVER_IDENTITY_V1", "FLASHINFER_VERSION",
     "LoopbackClient", "MODEL_REVISION", "SERVED_MODEL_NAME", "TOKENIZER_SHA256",
-    "TORCH_VERSION", "VLLM_VERSION", "expected_identity_sha256", "gate_payloads",
+    "RGB_GRID_PNG_DATA_URL", "TORCH_VERSION", "VLLM_VERSION", "expected_identity_sha256", "gate_payloads",
+    "scored_tools_fixture", "vision_text_only_payload",
     "run_transport_gate",
 ]

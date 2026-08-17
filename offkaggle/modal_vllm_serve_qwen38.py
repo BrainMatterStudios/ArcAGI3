@@ -60,6 +60,7 @@ import importlib.metadata
 import json
 import os
 import secrets
+import signal
 import stat
 import subprocess
 import sys
@@ -284,19 +285,29 @@ def _start_lifetime_watchdog() -> None:
 
 
 def _terminate_transport_process(process: "subprocess.Popen | None") -> None:
-    """Always reap the one-shot gate's vLLM child before returning."""
-    if process is None or process.poll() is not None:
+    """Terminate and reap the isolated vLLM process group, including workers."""
+    if process is None:
         return
-    process.terminate()
+    # ``start_new_session=True`` makes the leader PID the process-group ID,
+    # which remains addressable even after a crashing leader leaves workers.
+    process_group = process.pid
     try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        process.kill()
+        os.killpg(process_group, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    if process.poll() is None:
         try:
             process.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            # The Modal function timeout remains the final hard backstop.
-            pass
+            try:
+                os.killpg(process_group, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                # The Modal function timeout remains the final hard backstop.
+                pass
 
 
 def _auth_proxy_handler(
@@ -729,7 +740,7 @@ def _auth_proxy_handler(
 def _run_auth_proxy(
     server_identity: dict[str, object], *, persistence_hook=None,
     bind_host: str = "0.0.0.0",
-) -> None:
+) -> tuple[object, threading.Thread]:
     """Bearer-token reverse proxy in front of vLLM, stdlib only.
 
     The harness never streams (build_chat_payload pins "stream": False), so a
@@ -747,9 +758,20 @@ def _run_auth_proxy(
         persistence_hook=persistence_hook)
     srv = http.server.ThreadingHTTPServer((bind_host, PROXY_PORT), Handler)
     srv.daemon_threads = True
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
     print(f"[arc3-vllm38] auth proxy on :{PROXY_PORT} "
           f"(exempt: {sorted(AUTH_EXEMPT)})", flush=True)
+    return srv, thread
+
+
+def _stop_auth_proxy(server: object | None, thread: threading.Thread | None) -> None:
+    """Release the server/handler closure, including its mounted-secret token."""
+    if server is not None:
+        server.shutdown()
+        server.server_close()
+    if thread is not None:
+        thread.join(timeout=10)
 
 
 # Env the scored setup exports around vLLM (vllm_env() in the blob), plus HF
@@ -831,6 +853,7 @@ if modal is not None:
         secrets=[modal.Secret.from_name(SECRET_NAME)],
         timeout=TRANSPORT_GATE_FUNCTION_TIMEOUT_S,
         max_containers=1,
+        single_use_containers=True,
     )
     def transport_gate() -> dict[str, object]:
         """Run Task 7 wholly inside one private H100 container.
@@ -858,12 +881,20 @@ if modal is not None:
             raise RuntimeError("transport gate TOKEN secret is unavailable")
         deadline = time.monotonic() + TRANSPORT_GATE_INTERNAL_DEADLINE_S
         process: subprocess.Popen | None = None
+        proxy_server = None
+        proxy_thread = None
 
         class _LoopbackClient:
             """Authenticated transport whose bearer remains in this closure."""
 
+            def __init__(self, bearer: str) -> None:
+                self._bearer = bearer
+
+            def close(self) -> None:
+                self._bearer = ""
+
             def request(
-                self, method: str, path: str, payload: object, *, authenticated: bool,
+                self, method: str, path: str, payload: object, *, auth_mode: str,
             ) -> tuple[int, object]:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -878,9 +909,13 @@ if modal is not None:
                 request.add_header("Accept", "application/json")
                 if data is not None:
                     request.add_header("Content-Type", "application/json")
-                if authenticated:
-                    request.add_header("Authorization", f"Bearer {token}")
-                timeout = min(120.0, max(1.0, remaining))
+                if auth_mode == "valid":
+                    request.add_header("Authorization", f"Bearer {self._bearer}")
+                elif auth_mode == "invalid":
+                    request.add_header("Authorization", "Bearer transport-gate-invalid")
+                elif auth_mode != "missing":
+                    raise ValueError("invalid transport auth mode")
+                timeout = remaining
                 try:
                     with urllib.request.urlopen(request, timeout=timeout) as response:
                         status, raw = response.status, response.read()
@@ -892,6 +927,8 @@ if modal is not None:
                     body = {}
                 return status, body
 
+        client = _LoopbackClient(token)
+        token = ""
         try:
             model_path = _download_snapshot()
             server_identity = _realized_server_identity(model_path)
@@ -901,14 +938,16 @@ if modal is not None:
                 raise TimeoutError("transport gate internal deadline elapsed")
             cmd = vllm_cmd(model_path)
             print("[arc3-vllm38] Task 7 local transport gate starting vLLM", flush=True)
-            process = subprocess.Popen(cmd)
+            process = subprocess.Popen(cmd, start_new_session=True)
             remaining_startup = deadline - time.monotonic()
             if remaining_startup <= 0:
                 raise TimeoutError("transport gate internal deadline elapsed")
             _wait_for_vllm(min(TRANSPORT_GATE_STARTUP_TIMEOUT_S, remaining_startup), process)
-            _run_auth_proxy(server_identity, bind_host=VLLM_HOST)
-            return run_transport_gate(_LoopbackClient(), extract_exact_vllm_token_ids)
+            proxy_server, proxy_thread = _run_auth_proxy(server_identity, bind_host=VLLM_HOST)
+            return run_transport_gate(client, extract_exact_vllm_token_ids)
         finally:
+            client.close()
+            _stop_auth_proxy(proxy_server, proxy_thread)
             _terminate_transport_process(process)
 
     @app.local_entrypoint()
