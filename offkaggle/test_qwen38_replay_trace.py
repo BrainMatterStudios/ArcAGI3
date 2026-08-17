@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import http.server
@@ -8,8 +9,10 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import struct
 import sys
 import threading
+import zlib
 
 import pytest
 
@@ -47,6 +50,19 @@ VALID_PNG_DATA_URL = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
     "+A8AAQUBAScY42YAAAAASUVORK5CYII="
 )
+
+
+def _png_data_url(
+    *, idat: bytes, width: int = 1, height: int = 1, interlace: int = 0,
+) -> str:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 4, 0, 0, interlace)
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+           + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
+    return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
 
 
 def _base_request(index: int = 0) -> dict[str, object]:
@@ -1333,7 +1349,8 @@ def test_outcome_is_derived_from_response_and_cannot_be_caller_overridden(tmp_pa
         response["choices"][0]["message"] = {
             "role": "assistant", "content": None,
             "tool_calls": [{"id": "call-1", "type": "function",
-                            "function": {"name": "python", "arguments": "{}"}}],
+                            "function": {"name": "python", "arguments": (
+                                "{\"code\":\"print(1)\"}")}}],
         }
         return response
 
@@ -1448,6 +1465,83 @@ def test_request_projection_accepts_real_scored_first_and_tool_continuation_shap
     assert replay._validate_base_request(continuation) == continuation
 
 
+@pytest.mark.parametrize("arguments", ["[]", "{}", "{\"code\":1}"])
+def test_request_projection_rejects_non_dispatchable_python_arguments(
+    arguments: str,
+) -> None:
+    request = {
+        "model": "Qwen/Qwen3.8-27B-FP8",
+        "messages": [
+            {"role": "user", "content": "Synthetic request."},
+            {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "call-1", "type": "function",
+                "function": {"name": "python", "arguments": arguments},
+            }]},
+            {"role": "tool", "tool_call_id": "call-1", "content": "result"},
+        ],
+        "tools": [_scored_tool()],
+        "tool_choice": "auto",
+    }
+    with pytest.raises(ReplayContractError):
+        replay._validate_base_request(request)
+
+
+@pytest.mark.parametrize("messages", [
+    [
+        {"role": "user", "content": "Synthetic request."},
+        {
+            "role": "assistant", "content": None,
+            "tool_calls": [{
+                "id": "call-1", "type": "function",
+                "function": {"name": "python", "arguments": "{\"code\":\"a\"}"},
+            }],
+        },
+    ],
+    [
+        {"role": "user", "content": "Synthetic request."},
+        {
+            "role": "assistant", "content": None,
+            "tool_calls": [
+                {"id": "call-1", "type": "function", "function": {
+                    "name": "python", "arguments": "{\"code\":\"a\"}"}},
+                {"id": "call-2", "type": "function", "function": {
+                    "name": "python", "arguments": "{\"code\":\"b\"}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call-2", "content": "second"},
+        {"role": "tool", "tool_call_id": "call-1", "content": "first"},
+    ],
+    [
+        {"role": "user", "content": "Synthetic request."},
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "call-1", "type": "function", "function": {
+                "name": "python", "arguments": "{\"code\":\"a\"}"},
+        }]},
+        {"role": "user", "content": "Inserted before tool result."},
+        {"role": "tool", "tool_call_id": "call-1", "content": "late"},
+    ],
+    [
+        {"role": "user", "content": "Synthetic request."},
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "call-1", "type": "function", "function": {
+                "name": "python", "arguments": "{\"code\":\"a\"}"},
+        }]},
+        {"role": "tool", "tool_call_id": "call-1", "content": "first"},
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "call-1", "type": "function", "function": {
+                "name": "python", "arguments": "{\"code\":\"b\"}"},
+        }]},
+        {"role": "tool", "tool_call_id": "call-1", "content": "reused"},
+    ],
+])
+def test_request_projection_rejects_unresolved_and_out_of_order_tool_history(
+    messages: list[dict[str, object]],
+) -> None:
+    request = {"model": "Qwen/Qwen3.8-27B-FP8", "messages": messages}
+    with pytest.raises(ReplayContractError):
+        replay._validate_base_request(request)
+
+
 def test_manifest_requires_exactly_ten_prompts_and_120_rows() -> None:
     with pytest.raises(ReplayContractError):
         _manifest_for_corpus(_protected_corpus(11))
@@ -1462,10 +1556,40 @@ def test_png_validation_requires_complete_crc_checked_positive_bounded_image() -
         replay._validate_data_image("data:image/png;base64,iVBORw0KGgo=")
 
 
+@pytest.mark.parametrize("idat", [
+    b"",
+    zlib.compress(b""),
+    zlib.compress(b"\x05\x00\x00"),
+    zlib.compress(b"\x00\x00"),
+])
+def test_png_validation_rejects_undecodable_or_invalid_scanlines(idat: bytes) -> None:
+    with pytest.raises(ReplayContractError):
+        replay._validate_data_image(_png_data_url(idat=idat))
+
+
+def test_png_validation_rejects_decompression_expansion() -> None:
+    expanded = zlib.compress(b"\x00" * 1_100_000)
+    with pytest.raises(ReplayContractError):
+        replay._validate_data_image(_png_data_url(idat=expanded))
+
+
+def test_png_validation_accepts_exact_bounded_adam7_scanlines() -> None:
+    replay._validate_data_image(_png_data_url(
+        idat=zlib.compress(b"\x00\x11\x22"), interlace=1))
+
+
 @pytest.mark.parametrize("secret_text", [
     "Authorization: Bearer synthetic-credential",
+    "Authorization=Basic dXNlcjpwYXNz",
     "api_key=sk-synthetic-secret",
+    "api key = synthetic-value",
     "password: synthetic-password",
+    "passphrase = synthetic-passphrase",
+    "credentials: synthetic-user:synthetic-password",
+    "private key: synthetic-private-material",
+    "-----BEGIN PRIVATE KEY-----\nsynthetic-material\n-----END PRIVATE KEY-----",
+    "token=Q2hhdEdQVF9yZXBsYXlfdG9rZW5fMTIzNDU2Nzg5MA==",
+    "Q2hhdEdQVF9yZXBsYXlfdG9rZW5fMTIzNDU2Nzg5MA==",
 ])
 def test_public_synthetic_message_policy_rejects_secret_bearing_strings(
     secret_text: str,
@@ -1474,6 +1598,19 @@ def test_public_synthetic_message_policy_rejects_secret_bearing_strings(
                "messages": [{"role": "user", "content": secret_text}]}
     with pytest.raises(ReplayContractError):
         replay._validate_base_request(request, public_synthetic=True)
+
+
+@pytest.mark.parametrize("benign_text", [
+    "Document an API key rotation policy.",
+    "Credentials should never be stored in public artifacts.",
+    "Explain Basic authorization concepts without including a value.",
+])
+def test_public_synthetic_secret_policy_keeps_benign_discussion(
+    benign_text: str,
+) -> None:
+    request = {"model": "Qwen/Qwen3.8-27B-FP8",
+               "messages": [{"role": "user", "content": benign_text}]}
+    assert replay._validate_base_request(request, public_synthetic=True) == request
 
 
 def test_outcome_derivation_parses_tool_arguments_and_finish_reason_consistency() -> None:
@@ -1499,6 +1636,48 @@ def test_outcome_derivation_parses_tool_arguments_and_finish_reason_consistency(
     filtered_content = _response()
     filtered_content["choices"][0]["finish_reason"] = "content_filter"
     assert replay._derive_outcome_class(filtered_content) == "parse_error"
+
+
+@pytest.mark.parametrize("finish_reason", [
+    "stop", "length", "tool_calls", "content_filter",
+])
+@pytest.mark.parametrize("malformation", ["missing", "null", "list", "string"])
+def test_every_finish_reason_with_missing_or_malformed_message_is_parse_error(
+    finish_reason: str, malformation: str,
+) -> None:
+    response = _response()
+    response["choices"][0]["finish_reason"] = finish_reason
+    if malformation == "missing":
+        response["choices"][0].pop("message")
+    else:
+        response["choices"][0]["message"] = {
+            "null": None, "list": [], "string": "malformed",
+        }[malformation]
+    assert replay._derive_outcome_class(response) == "parse_error"
+
+
+@pytest.mark.parametrize("arguments", [
+    "[]",
+    "{}",
+    "{\"script\":\"print(1)\"}",
+    "{\"code\":1}",
+    "{\"code\":\"print(1)\",\"extra\":true}",
+])
+def test_success_tool_call_requires_exact_python_code_arguments(arguments: str) -> None:
+    response = _response()
+    response["choices"][0]["finish_reason"] = "tool_calls"
+    response["choices"][0]["message"] = {
+        "role": "assistant", "content": None,
+        "tool_calls": [{
+            "id": "call-1", "type": "function",
+            "function": {"name": "python", "arguments": arguments},
+        }],
+    }
+    assert replay._derive_outcome_class(response) == "parse_error"
+
+    response["choices"][0]["message"]["tool_calls"][0]["function"][
+        "arguments"] = "{\"code\":\"print(1)\"}"
+    assert replay._derive_outcome_class(response) == "success_tool_call"
 
 
 def test_safe_read_rejects_symlinked_ancestor(tmp_path: Path) -> None:

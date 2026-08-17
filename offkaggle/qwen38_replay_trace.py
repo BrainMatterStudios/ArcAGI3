@@ -67,9 +67,13 @@ _FORBIDDEN_RAW_KEYS = frozenset({
 })
 _SAFE_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
 _PUBLIC_SECRET_RE = re.compile(
-    r"(?i)(?:authorization\s*:|bearer\s+[A-Za-z0-9._~+/=-]+|"
-    r"api[_-]?key\s*[:=]|password\s*[:=]|sk-[A-Za-z0-9_-]{8,}|"
-    r"access[_-]?token\s*[:=])")
+    r"(?i)(?:authorization\s*[:=]|bearer\s+[A-Za-z0-9._~+/=-]+|"
+    r"api[\s_-]*key\s*[:=]|pass(?:word|phrase|code)\s*[:=]|"
+    r"credentials?\s*[:=]|(?:private|secret|client)[\s_-]*key\s*[:=]|"
+    r"client[\s_-]*secret\s*[:=]|-{5}begin\s+(?:[a-z]+\s+)*private\s+key-{5}|"
+    r"sk-[A-Za-z0-9_-]{8,}|(?:access[\s_-]*)?token\s*[:=])")
+_PUBLIC_HIGH_ENTROPY_RE = re.compile(
+    r"(?<![A-Za-z0-9+/=_-])([A-Za-z0-9+/=_-]{32,})(?![A-Za-z0-9+/=_-])")
 _MAX_TEXT_CHARS = 131_072
 _MAX_JSON_DEPTH = 16
 _MAX_JSON_NODES = 2_048
@@ -167,6 +171,48 @@ def _validate_strata(value: object) -> dict[str, object]:
     return dict(value)
 
 
+def _png_scanline_widths(
+    width: int, height: int, bit_depth: int, color_type: int, interlace: int,
+) -> list[int]:
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
+    bits_per_pixel = channels * bit_depth
+    passes = ([(0, 0, 1, 1)] if interlace == 0 else [
+        (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8),
+        (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2),
+    ])
+    scanline_widths: list[int] = []
+    for x_start, y_start, x_step, y_step in passes:
+        pass_width = max(0, (width - x_start + x_step - 1) // x_step)
+        pass_height = max(0, (height - y_start + y_step - 1) // y_step)
+        if pass_width and pass_height:
+            row_bytes = (pass_width * bits_per_pixel + 7) // 8
+            scanline_widths.extend([row_bytes] * pass_height)
+    if (not scanline_widths
+            or sum(row_bytes + 1 for row_bytes in scanline_widths)
+            > MAX_RAW_CORPUS_BYTES):
+        _fail()
+    return scanline_widths
+
+
+def _validate_png_scanlines(compressed: bytes, scanline_widths: list[int]) -> None:
+    expected_size = sum(row_bytes + 1 for row_bytes in scanline_widths)
+    decompressor = zlib.decompressobj()
+    try:
+        raw = decompressor.decompress(compressed, expected_size + 1)
+    except zlib.error:
+        _fail()
+    if (len(raw) != expected_size or not decompressor.eof
+            or decompressor.unused_data or decompressor.unconsumed_tail):
+        _fail()
+    offset = 0
+    for row_bytes in scanline_widths:
+        if raw[offset] > 4:
+            _fail()
+        offset += row_bytes + 1
+    if offset != len(raw):
+        _fail()
+
+
 def _validate_data_image(value: object) -> None:
     if type(value) is not str or not value.startswith("data:image/png;base64,"):
         _fail()
@@ -183,6 +229,8 @@ def _validate_data_image(value: object) -> None:
     chunk_index = 0
     saw_idat = False
     saw_iend = False
+    scanline_widths: list[int] | None = None
+    idat_parts: list[bytes] = []
     while offset < len(decoded):
         if len(decoded) - offset < 12:
             _fail()
@@ -214,10 +262,13 @@ def _validate_data_image(value: object) -> None:
                     or compression != 0 or filtering != 0
                     or interlace not in {0, 1}):
                 _fail()
+            scanline_widths = _png_scanline_widths(
+                width, height, bit_depth, color_type, interlace)
         elif chunk_type == b"IHDR":
             _fail()
         if chunk_type == b"IDAT":
             saw_idat = True
+            idat_parts.append(data)
         if chunk_type == b"IEND":
             if length != 0 or end != len(decoded):
                 _fail()
@@ -226,17 +277,37 @@ def _validate_data_image(value: object) -> None:
             _fail()
         offset = end
         chunk_index += 1
-    if not saw_idat or not saw_iend or offset != len(decoded):
+    if (not saw_idat or not saw_iend or offset != len(decoded)
+            or scanline_widths is None):
         _fail()
+    _validate_png_scanlines(b"".join(idat_parts), scanline_widths)
 
 
 def _validate_text(value: object, *, public_synthetic: bool, allow_empty: bool = True) -> str:
     if (type(value) is not str or len(value) > _MAX_TEXT_CHARS
             or (not allow_empty and not value)
             or any(ord(char) < 32 and char not in "\t\n\r" for char in value)
-            or (public_synthetic and _PUBLIC_SECRET_RE.search(value))):
+            or (public_synthetic and _contains_public_secret(value))):
         _fail()
     return value
+
+
+def _contains_public_secret(value: str) -> bool:
+    if _PUBLIC_SECRET_RE.search(value):
+        return True
+    for match in _PUBLIC_HIGH_ENTROPY_RE.finditer(value):
+        candidate = match.group(1)
+        character_classes = sum((
+            any(char.islower() for char in candidate),
+            any(char.isupper() for char in candidate),
+            any(char.isdigit() for char in candidate),
+            any(char in "+/=_-" for char in candidate),
+        ))
+        frequencies = (candidate.count(char) / len(candidate) for char in set(candidate))
+        entropy = -sum(frequency * math.log2(frequency) for frequency in frequencies)
+        if character_classes >= 3 and entropy >= 4.0:
+            return True
+    return False
 
 
 def _validate_bounded_json(value: object, *, depth: int = 0, budget: list[int] | None = None) -> None:
@@ -284,6 +355,9 @@ def _validate_tool_call(value: object, *, public_synthetic: bool) -> str:
     except (TypeError, ValueError, json.JSONDecodeError):
         _fail()
     _validate_bounded_json(parsed)
+    if (type(parsed) is not dict or set(parsed) != {"code"}
+            or type(parsed.get("code")) is not str):
+        _fail()
     return value["id"]
 
 
@@ -324,11 +398,14 @@ def _validate_messages(value: object, *, public_synthetic: bool) -> int:
     if type(value) is not list or not value:
         _fail()
     images = 0
-    pending_tool_calls: set[str] = set()
+    pending_tool_calls: list[str] = []
+    seen_tool_calls: set[str] = set()
     for index, message in enumerate(value):
         if type(message) is not dict or type(message.get("role")) is not str:
             _fail()
         role = message["role"]
+        if pending_tool_calls and role != "tool":
+            _fail()
         if role in {"system", "user"}:
             if set(message) != {"role", "content"} or (role == "system" and index != 0):
                 _fail()
@@ -349,19 +426,21 @@ def _validate_messages(value: object, *, public_synthetic: bool) -> int:
                     _validate_text(message[key], public_synthetic=public_synthetic)
             for call in message.get("tool_calls", []):
                 call_id = _validate_tool_call(call, public_synthetic=public_synthetic)
-                if call_id in pending_tool_calls:
+                if call_id in seen_tool_calls:
                     _fail()
-                pending_tool_calls.add(call_id)
+                seen_tool_calls.add(call_id)
+                pending_tool_calls.append(call_id)
         elif role == "tool":
             if (set(message) != {"role", "tool_call_id", "content"}
                     or not _is_safe_identifier(message.get("tool_call_id"))
-                    or message["tool_call_id"] not in pending_tool_calls):
+                    or not pending_tool_calls
+                    or message["tool_call_id"] != pending_tool_calls[0]):
                 _fail()
             _validate_text(message.get("content"), public_synthetic=public_synthetic)
-            pending_tool_calls.remove(message["tool_call_id"])
+            pending_tool_calls.pop(0)
         else:
             _fail()
-    if images > MAX_IMAGES_PER_PROMPT:
+    if pending_tool_calls or images > MAX_IMAGES_PER_PROMPT:
         _fail()
     return images
 
@@ -962,7 +1041,7 @@ def _derive_outcome_class(response_payload: object) -> str:
         _fail()
     message = choice.get("message")
     if type(message) is not dict:
-        return "parse_error" if finish_reason == "tool_calls" else "empty_response"
+        return "parse_error"
     tool_calls = message.get("tool_calls")
     if tool_calls is not None:
         if type(tool_calls) is not list or not tool_calls or finish_reason != "tool_calls":

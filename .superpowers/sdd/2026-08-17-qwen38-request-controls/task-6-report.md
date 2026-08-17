@@ -332,3 +332,108 @@ All checks passed!
 - Existing artifacts remain replay-ineligible. A newly approved exact ten-
   prompt corpus, fresh never-reused parent challenge, live authenticated
   identity, and 120 fresh endpoint responses remain required for R1.
+
+---
+
+# Task 6 report — round 3 exact request/outcome validation
+
+## Status and scope
+
+Closed the round-3 validation findings on top of the signed persistent replay
+implementation. This round changed only:
+
+- `offkaggle/qwen38_replay_trace.py`
+- `offkaggle/test_qwen38_replay_trace.py`
+- this report
+
+Task 7 commit `2ded21d` landed concurrently. No Task 7 transport-gate or Modal
+server code was edited or staged by this round. The pre-existing dirty ledger,
+results, and harness artifacts remain untouched.
+
+## Round-3 closure
+
+### Exact scored tool history
+
+- Pending assistant tool calls are now an ordered queue. While it is nonempty,
+  only the next exact tool result is legal. Every call ID is unique across the
+  complete history, calls cannot be resolved out of order, and the request may
+  not end or continue to another role with unresolved calls.
+- Python arguments in both scored request history and response outcomes must be
+  exact JSON objects containing only a string `code` field. Lists, missing or
+  unknown keys, additional keys, and non-string code are rejected; they can no
+  longer become `success_tool_call`.
+
+### Fail-closed response outcomes
+
+- A response choice with a missing or non-object `message` is always
+  `parse_error`, for every allowed finish reason. A valid `empty_response`
+  therefore still requires a structurally valid message object.
+- Tool-call outcome classification reuses the exact dispatchable Python
+  argument validator before returning success.
+
+### Bounded public-artifact content
+
+- Public-synthetic text detection now covers colon/equal and whitespace,
+  underscore, or hyphen separators for authorization, API keys, passwords,
+  passphrases/passcodes, credentials, private/client/secret keys, client
+  secrets, token assignments, PEM private-key markers, and common `sk-`
+  values.
+- An additional conservative detector rejects unlabeled 32+-character token
+  candidates only when they span at least three character classes and have at
+  least 4.0 bits/character of Shannon entropy. Benign discussion such as API
+  key rotation or credential-handling guidance remains accepted. Public
+  requests are still bound byte-for-byte to the separately supplied audited
+  corpus authority digest.
+
+### Real PNG image streams
+
+- PNG validation derives exact decompressed row widths from IHDR color type,
+  bit depth, dimensions, and either non-interlaced or all seven Adam7 passes.
+- The concatenated IDAT data must be one complete zlib stream with no trailing
+  or unconsumed data, its output must equal the exact bounded scanline length,
+  and every row filter byte must be 0–4. Empty IDAT, invalid zlib, truncated or
+  oversized scanlines, invalid filters, and decompression expansion now fail.
+
+## Fresh RED evidence
+
+The first focused round-3 attack selection against the round-2 implementation
+produced:
+
+```text
+16 failed, 4 passed, 84 deselected
+```
+
+After reading the full review, the attack matrix was expanded and observed
+failing before its corresponding implementation:
+
+```text
+unresolved/out-of-order/user-interleaved/reused tool IDs: 4 failed
+missing/non-object message across every finish reason: 8 failed, 8 passed
+passphrase/private-key/PEM/high-entropy credential variants: 4 failed
+decompression-expansion PNG: 1 failed, 1 passed
+non-dispatchable request-history Python arguments: 3 failed
+```
+
+## Final GREEN and verification evidence
+
+Complete Task 6 replay suite:
+
+```text
+.venv/bin/python -m pytest -q offkaggle/test_qwen38_replay_trace.py
+132 passed in 21.13s
+```
+
+Fresh five-suite regression after the final exact request-argument change:
+
+```text
+.venv/bin/python -m pytest -q \
+  offkaggle/test_qwen38_replay_trace.py \
+  offkaggle/test_qwen38_request_controls.py \
+  offkaggle/test_qwen38_result_contract.py \
+  offkaggle/test_qwen38_server_identity.py \
+  offkaggle/test_offkaggle.py
+452 passed in 26.07s
+```
+
+Changed-file syntax, Ruff, and whitespace checks passed. No network, GPU,
+Modal, Kaggle, deployment, shared-state write, or push was performed.
