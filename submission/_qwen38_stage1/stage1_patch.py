@@ -20,7 +20,7 @@ import secrets
 import struct
 import threading
 import unicodedata
-from typing import Any
+from typing import Any, Final
 
 from submission._qwen38_stage1.evidence_store import (
     EvidenceStore,
@@ -83,6 +83,222 @@ _MAX_COMPAT_ASCII = 4 * 1024
 _MAX_QUERY_TREE_DEPTH = 8
 _MAX_QUERY_TREE_NODES = 2_048
 _MAX_RESULT_TREE_NODES = 131_072
+MAX_SEALED_GRAPH_BYTES: Final = 512 * 1024 * 1024
+_SESSION_SEAL_DOMAIN: Final = b"arcagi3.qwen38.stage1-session-seal.v1\x00"
+_REGISTRY_VERIFIER_GUARD: Final = object()
+_ROOT_ENTRIES: Final = frozenset(
+    {
+        "attempts.jsonl",
+        "turns.jsonl",
+        "issued_receipt_registry.json",
+        "evidence_owners.json",
+        "events.jsonl",
+        "evidence",
+        "manifest.json",
+    }
+)
+_EVIDENCE_ENTRIES: Final = frozenset({"evidence.sqlite3", "evidence.seal.json"})
+_SESSION_ARTIFACTS: Final = (
+    ("attempts.jsonl", "jsonl", True),
+    ("turns.jsonl", "jsonl", True),
+    ("issued_receipt_registry.json", "json", False),
+    ("evidence_owners.json", "json", False),
+    ("events.jsonl", "jsonl", True),
+    ("evidence/evidence.sqlite3", "sqlite3", False),
+    ("evidence/evidence.seal.json", "json", False),
+)
+
+
+class ProjectionNotReady(RuntimeError):
+    """No projection was consumed because at least one session is still open."""
+
+
+class ProjectionUnavailable(RuntimeError):
+    """A ready projection attempt failed and consumed all live authorities."""
+
+
+class LiveHmacAuthority:
+    """One-session, domain-restricted HMAC authority with mutable owned state."""
+
+    __slots__ = (
+        "_secret",
+        "_state",
+        "_seal_verified",
+        "_registry_verified",
+    )
+
+    ISSUING = "ISSUING"
+    SEALED = "SEALED"
+    DESTROYED = "DESTROYED"
+
+    def __init__(self, secret: bytes | bytearray) -> None:
+        if type(secret) not in {bytes, bytearray} or len(secret) != 32:
+            raise ValueError("HMAC authority requires exactly 32 bytes")
+        object.__setattr__(self, "_secret", bytearray(secret))
+        object.__setattr__(self, "_state", self.ISSUING)
+        object.__setattr__(self, "_seal_verified", False)
+        object.__setattr__(self, "_registry_verified", False)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("HMAC authority state is host-owned")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("HMAC authority state is host-owned")
+
+    @classmethod
+    def generate(cls) -> "LiveHmacAuthority":
+        return cls(secrets.token_bytes(32))
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    def __repr__(self) -> str:
+        return f"<LiveHmacAuthority state={self._state}>"
+
+    def __copy__(self) -> object:
+        raise TypeError("HMAC authority cannot be copied")
+
+    def __deepcopy__(self, memo: object) -> object:
+        raise TypeError("HMAC authority cannot be copied")
+
+    def __reduce_ex__(self, protocol: int) -> object:
+        raise TypeError("HMAC authority cannot be serialized")
+
+    def _mac(self, domain: bytes, payload: bytes) -> str:
+        secret = self._secret
+        if type(secret) is not bytearray or self._state == self.DESTROYED:
+            raise RuntimeError("HMAC authority is unavailable")
+        return hmac.new(secret, domain + payload, hashlib.sha256).hexdigest()
+
+    def issue_registry_mac(self, body: object) -> str:
+        if self._state != self.ISSUING:
+            raise RuntimeError("registry issuance is unavailable")
+        return self._mac(b"arcagi3.qwen38.stage1-registry.v1\x00", _json_bytes(body))
+
+    def seal_session(self, payload: object) -> dict[str, object]:
+        if self._state != self.ISSUING:
+            raise RuntimeError("session sealing is unavailable")
+        mac = self._mac(_SESSION_SEAL_DOMAIN, _json_bytes(payload))
+        object.__setattr__(self, "_state", self.SEALED)
+        return {"schema_version": 1, "algorithm": "hmac-sha256", "mac": mac}
+
+    def verify_session_seal(self, payload: object, seal: object) -> bool:
+        if self._state != self.SEALED or self._seal_verified:
+            raise RuntimeError("session-seal verification is unavailable")
+        object.__setattr__(self, "_seal_verified", True)
+        if (
+            type(seal) is not dict
+            or set(seal) != {"schema_version", "algorithm", "mac"}
+            or seal.get("schema_version") != 1
+            or seal.get("algorithm") != "hmac-sha256"
+            or type(seal.get("mac")) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", seal["mac"]) is None
+        ):
+            return False
+        expected = self._mac(_SESSION_SEAL_DOMAIN, _json_bytes(payload))
+        return hmac.compare_digest(expected, seal["mac"])
+
+    def verify_registry(
+        self, registry: object, session_seal_sha256: object
+    ) -> str | None:
+        if self._state != self.SEALED or not self._seal_verified or self._registry_verified:
+            raise RuntimeError("registry verification is unavailable")
+        object.__setattr__(self, "_registry_verified", True)
+        if (
+            type(session_seal_sha256) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", session_seal_sha256) is None
+            or type(registry) is not dict
+            or set(registry)
+            != {
+                "schema_version",
+                "authority",
+                "authority_version",
+                "query_receipts",
+                "action_outcomes",
+                "engine_events",
+                "registry_mac",
+            }
+            or type(registry.get("registry_mac")) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", registry["registry_mac"]) is None
+        ):
+            return None
+        body = {key: value for key, value in registry.items() if key != "registry_mac"}
+        try:
+            expected = self._mac(
+                b"arcagi3.qwen38.stage1-registry.v1\x00", _json_bytes(body)
+            )
+        except Exception:
+            return None
+        return (
+            session_seal_sha256
+            if hmac.compare_digest(expected, registry["registry_mac"])
+            else None
+        )
+
+    def destroy(self) -> None:
+        secret = self._secret
+        if type(secret) is bytearray:
+            secret[:] = b"\x00" * len(secret)
+        object.__setattr__(self, "_secret", None)
+        object.__setattr__(self, "_state", self.DESTROYED)
+
+
+class _RegistryVerifier:
+    """Evaluator-facing capability exposing only one registry verification."""
+
+    __slots__ = ("_expected_registry_sha256", "_session_seal_sha256", "_used")
+
+    def __init__(
+        self,
+        expected_registry_sha256: str,
+        session_seal_sha256: str,
+        guard: object,
+    ) -> None:
+        if (
+            guard is not _REGISTRY_VERIFIER_GUARD
+            or type(expected_registry_sha256) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", expected_registry_sha256) is None
+            or type(session_seal_sha256) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", session_seal_sha256) is None
+        ):
+            raise TypeError("registry verifier is host-constructed")
+        object.__setattr__(self, "_expected_registry_sha256", expected_registry_sha256)
+        object.__setattr__(self, "_session_seal_sha256", session_seal_sha256)
+        object.__setattr__(self, "_used", False)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("registry verifier state is host-owned")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("registry verifier state is host-owned")
+
+    def verify_registry(self, registry: object) -> str | None:
+        if self._used:
+            raise RuntimeError("registry verification is unavailable")
+        object.__setattr__(self, "_used", True)
+        try:
+            _require_exact_json(registry)
+            digest = hashlib.sha256(_json_bytes(registry)).hexdigest()
+        except Exception:
+            return None
+        return (
+            self._session_seal_sha256
+            if hmac.compare_digest(digest, self._expected_registry_sha256)
+            else None
+        )
+
+    def __repr__(self) -> str:
+        return "<one-use Stage1 registry verifier>"
+
+    def __copy__(self) -> object:
+        raise TypeError("registry verifier cannot be copied")
+
+    def __deepcopy__(self, memo: object) -> object:
+        raise TypeError("registry verifier cannot be copied")
+
+    def __reduce_ex__(self, protocol: int) -> object:
+        raise TypeError("registry verifier cannot be serialized")
 
 
 _STATE_UPDATE_SCHEMA: dict[str, Any] = {
@@ -604,8 +820,10 @@ class _SessionState:
     registry_path: Path | None = None
     owners_path: Path | None = None
     evidence: EvidenceStore | None = None
-    recovery_key: bytes | None = field(default=None, repr=False)
-    verifier_key: bytes | None = field(default=None, repr=False)
+    recovery_key: bytearray | None = field(default=None, repr=False)
+    authority: LiveHmacAuthority | None = field(default=None, repr=False)
+    root_descriptor: int | None = field(default=None, repr=False)
+    root_identity: tuple[int, int] | None = field(default=None, repr=False)
     batch_capability: object | None = field(default=None, repr=False)
     game_id: str = "game-unbound"
     next_turn_id: int = 0
@@ -631,10 +849,13 @@ class _Context:
         self.sessions: dict[Path, _SessionState] = {}
         self.sequence = 0
         self.event_sequence = 0
+        self.lifecycle = "OPEN"
 
     def session(self, state_path: Path) -> _SessionState:
         key = Path(state_path).resolve(strict=False)
         with self.lock:
+            if self.lifecycle != "OPEN":
+                raise RuntimeError("Stage 1 context no longer accepts sessions")
             state = self.sessions.get(key)
             if state is None:
                 # The path-derived identifier is authority only inside this
@@ -648,6 +869,8 @@ class _Context:
         if state.event_path is None:
             raise RuntimeError("Stage 1 session artifacts are not initialized")
         with self.lock:
+            if self.lifecycle != "OPEN":
+                raise RuntimeError("Stage 1 context no longer accepts events")
             self.event_sequence += 1
             event = {
                 "schema_version": 1,
@@ -656,10 +879,7 @@ class _Context:
                 "event_type": event_type,
                 "payload": payload,
             }
-            encoded = (
-                json.dumps(event, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
-                + "\n"
-            ).encode("utf-8")
+            encoded = _json_bytes(event) + b"\n"
             descriptor = os.open(
                 state.event_path,
                 os.O_APPEND | os.O_CREAT | os.O_WRONLY,
@@ -676,8 +896,123 @@ class _Context:
         """Reserve one host-authored logical instant without serializing a secret."""
 
         with self.lock:
+            if self.lifecycle != "OPEN":
+                raise RuntimeError("Stage 1 context no longer accepts mutations")
             self.sequence += 1
             return self.sequence
+
+    def _destroy_all(self) -> BaseException | None:
+        first_error: BaseException | None = None
+        for state in self.sessions.values():
+            if state.authority is not None:
+                try:
+                    state.authority.destroy()
+                except BaseException as error:
+                    if first_error is None:
+                        first_error = error
+                    secret = getattr(state.authority, "_secret", None)
+                    if type(secret) is bytearray:
+                        secret[:] = b"\x00" * len(secret)
+                    object.__setattr__(state.authority, "_secret", None)
+                    object.__setattr__(
+                        state.authority, "_state", LiveHmacAuthority.DESTROYED
+                    )
+            state.batch_capability = None
+            if state.recovery_key is not None:
+                state.recovery_key[:] = b"\x00" * len(state.recovery_key)
+                state.recovery_key = None
+            if state.root_descriptor is not None:
+                try:
+                    os.close(state.root_descriptor)
+                except OSError as error:
+                    if first_error is None:
+                        first_error = error
+                state.root_descriptor = None
+        return first_error
+
+    def project_sealed_sessions(self, evaluator: object) -> dict[str, object]:
+        evaluate = getattr(evaluator, "evaluate_candidate_adoption", None)
+        aggregate = getattr(evaluator, "aggregate_candidate_reports", None)
+        if not callable(evaluate) or not callable(aggregate):
+            raise TypeError("projection evaluator adapter is unavailable")
+        with self.lock:
+            if self.lifecycle != "OPEN":
+                raise ProjectionUnavailable("Stage 1 projection is unavailable")
+            if not self.sessions or any(not state.sealed for state in self.sessions.values()):
+                raise ProjectionNotReady("Stage 1 sessions are not all sealed")
+            self.lifecycle = "PROJECTING"
+        opened: list[int] = []
+        live_bindings: list[tuple[_SessionState, list[tuple[int, str, int, tuple[int, ...]]]]] = []
+        reports: list[object] = []
+        projection: dict[str, object] | None = None
+        failure: BaseException | None = None
+        try:
+            identities: set[tuple[int, int]] = set()
+            ordered = sorted(
+                self.sessions.values(), key=lambda state: (state.game_id, state.session_id)
+            )
+            for state in ordered:
+                loaded, descriptors, graph_identities, bindings = _load_live_sealed_graph(state)
+                opened.extend(descriptors)
+                live_bindings.append((state, bindings))
+                if identities.intersection(graph_identities):
+                    raise ValueError("sealed sessions share an inode")
+                identities.update(graph_identities)
+                session_seal_sha256 = loaded.pop("session_seal_sha256")
+                if state.authority is None:
+                    raise ValueError("live HMAC authority is unavailable")
+                authenticated_digest = state.authority.verify_registry(
+                    loaded["registry"], session_seal_sha256
+                )
+                if authenticated_digest is None:
+                    raise ValueError("registry authentication failed")
+                registry_sha256 = hashlib.sha256(
+                    _json_bytes(loaded["registry"])
+                ).hexdigest()
+                registry_verifier = _RegistryVerifier(
+                    registry_sha256,
+                    authenticated_digest,
+                    _REGISTRY_VERIFIER_GUARD,
+                )
+                report = evaluate(
+                    loaded["attempts"],
+                    loaded["turns"],
+                    loaded["registry"],
+                    loaded["evidence_owners"],
+                    registry_verifier,
+                )
+                if not registry_verifier._used:
+                    raise ValueError("candidate evaluator did not authenticate the registry")
+                _revalidate_live_bindings(state, bindings)
+                reports.append(report)
+            projection = aggregate(reports)
+            for state, bindings in live_bindings:
+                _revalidate_live_bindings(state, bindings)
+            _require_exact_json(projection)
+            if type(projection) is not dict or _json_decode(_json_bytes(projection)) != projection:
+                raise ValueError("candidate projection is not exact canonical JSON")
+        except BaseException as error:
+            failure = error
+        finally:
+            cleanup_error: BaseException | None = None
+            for descriptor in reversed(opened):
+                try:
+                    os.close(descriptor)
+                except OSError as error:
+                    if cleanup_error is None:
+                        cleanup_error = error
+            with self.lock:
+                destroy_error = self._destroy_all()
+                if cleanup_error is None:
+                    cleanup_error = destroy_error
+                if failure is None:
+                    failure = cleanup_error
+                self.lifecycle = "FAILED" if failure is not None else "PROJECTED"
+        if failure is not None:
+            raise ProjectionUnavailable("Stage 1 projection is unavailable") from None
+        if projection is None:
+            raise ProjectionUnavailable("Stage 1 projection is unavailable")
+        return projection
 
 
 @dataclass(slots=True)
@@ -695,6 +1030,9 @@ class _ContextHolder:
     def reserve_sequence(self) -> int:
         return self.context.reserve_sequence()
 
+    def project_sealed_sessions(self, evaluator: object) -> dict[str, object]:
+        return self.context.project_sealed_sessions(evaluator)
+
     @property
     def artifact_root(self) -> Path | None:
         return self.context.artifact_root
@@ -702,8 +1040,42 @@ class _ContextHolder:
 
 def _json_bytes(value: object) -> bytes:
     return json.dumps(
-        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
     ).encode("utf-8")
+
+
+def _require_exact_json(value: object, *, depth: int = 0) -> None:
+    if depth > 64:
+        raise ValueError("JSON tree is too deep")
+    if value is None or type(value) in {str, int, bool}:
+        return
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError("JSON number is not finite")
+        return
+    if type(value) is list:
+        for item in value:
+            _require_exact_json(item, depth=depth + 1)
+        return
+    if type(value) is dict and all(type(key) is str for key in value):
+        for item in value.values():
+            _require_exact_json(item, depth=depth + 1)
+        return
+    raise ValueError("value is not made from exact built-in JSON types")
+
+
+def _json_decode(raw: bytes) -> object:
+    return json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_strict_object,
+        parse_constant=lambda value: (_ for _ in ()).throw(
+            ValueError(f"non-finite JSON constant: {value}")
+        ),
+    )
 
 
 def _write_all(descriptor: int, data: bytes) -> None:
@@ -751,6 +1123,21 @@ def _publish_json(path: Path, value: object) -> None:
     _fsync_parent(path)
 
 
+def _publish_json_exclusive(path: Path, value: object) -> None:
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        _write_all(descriptor, _json_bytes(value))
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    try:
+        os.link(temporary, path, follow_symlinks=False)
+    finally:
+        temporary.unlink(missing_ok=True)
+    _fsync_parent(path)
+
+
 def _publish_jsonl(path: Path, values: list[dict[str, Any]]) -> None:
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
     descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -776,6 +1163,294 @@ def _artifact_record(path: Path, *, count: int | None = None) -> dict[str, objec
     return record
 
 
+def _sealed_record(
+    relative_path: str, kind: str, raw: bytes, *, record_count: int | None = None
+) -> dict[str, object]:
+    record: dict[str, object] = {
+        "relative_path": relative_path,
+        "kind": kind,
+        "byte_size": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    if record_count is not None:
+        record["record_count"] = record_count
+    return record
+
+
+def _stat_identity(stat_result: os.stat_result) -> tuple[int, int]:
+    return (stat_result.st_dev, stat_result.st_ino)
+
+
+def _require_posix_artifact_support() -> None:
+    required = ("O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC")
+    if (
+        os.name != "posix"
+        or any(not hasattr(os, name) for name in required)
+        or os.open not in os.supports_dir_fd
+    ):
+        raise RuntimeError("secure POSIX artifact descriptors are unavailable")
+
+
+def _stable_stat_tuple(stat_result: os.stat_result) -> tuple[int, ...]:
+    return (
+        stat_result.st_dev,
+        stat_result.st_ino,
+        stat_result.st_mode,
+        stat_result.st_nlink,
+        stat_result.st_size,
+        stat_result.st_mtime_ns,
+        stat_result.st_ctime_ns,
+    )
+
+
+def _read_descriptor_bounded(descriptor: int, expected_size: int) -> bytes:
+    if type(expected_size) is not int or not 0 <= expected_size <= MAX_SEALED_GRAPH_BYTES:
+        raise ValueError("sealed artifact size is invalid")
+    chunks: list[bytes] = []
+    total = 0
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    while True:
+        chunk = os.read(descriptor, min(1024 * 1024, expected_size + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > expected_size or total > MAX_SEALED_GRAPH_BYTES:
+            raise ValueError("sealed artifact changed size while reading")
+    if total != expected_size:
+        raise ValueError("sealed artifact size changed while reading")
+    return b"".join(chunks)
+
+
+def _parse_canonical_json(raw: bytes) -> object:
+    value = _json_decode(raw)
+    _require_exact_json(value)
+    if _json_bytes(value) != raw:
+        raise ValueError("JSON authority is not canonically encoded")
+    return value
+
+
+def _parse_canonical_jsonl(raw: bytes) -> list[object]:
+    if raw and not raw.endswith(b"\n"):
+        raise ValueError("JSONL authority has a partial final line")
+    lines = raw[:-1].split(b"\n") if raw else []
+    if any(not line for line in lines):
+        raise ValueError("JSONL authority contains a blank line")
+    values = [_parse_canonical_json(line) for line in lines]
+    if b"".join(_json_bytes(value) + b"\n" for value in values) != raw:
+        raise ValueError("JSONL authority is not canonically encoded")
+    return values
+
+
+def _open_regular_at(directory_fd: int, name: str) -> tuple[int, os.stat_result]:
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(name, flags, dir_fd=directory_fd)
+    stat_result = os.fstat(descriptor)
+    if not __import__("stat").S_ISREG(stat_result.st_mode) or stat_result.st_nlink != 1:
+        os.close(descriptor)
+        raise ValueError("sealed authority is not a unique single-link regular file")
+    return descriptor, stat_result
+
+
+def _load_live_sealed_graph(
+    state: _SessionState,
+) -> tuple[
+    dict[str, object],
+    list[int],
+    set[tuple[int, int]],
+    list[tuple[int, str, int, tuple[int, ...]]],
+]:
+    _require_posix_artifact_support()
+    root_fd = state.root_descriptor
+    if root_fd is None or state.root_identity is None or state.authority is None:
+        raise ValueError("live session authority is unavailable")
+    root_stat = os.fstat(root_fd)
+    if _stat_identity(root_stat) != state.root_identity:
+        raise ValueError("artifact root identity changed")
+    if state.artifact_dir is None:
+        raise ValueError("artifact root path is unavailable")
+    path_stat = os.stat(state.artifact_dir, follow_symlinks=False)
+    if _stat_identity(path_stat) != state.root_identity:
+        raise ValueError("artifact root path was copied or repointed")
+    if frozenset(os.listdir(root_fd)) != _ROOT_ENTRIES:
+        raise ValueError("artifact root entry set is not exact")
+
+    directory_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    evidence_fd = os.open("evidence", directory_flags, dir_fd=root_fd)
+    try:
+        evidence_stat = os.fstat(evidence_fd)
+        evidence_identity = _stat_identity(evidence_stat)
+        evidence_entry = os.stat("evidence", dir_fd=root_fd, follow_symlinks=False)
+        if _stat_identity(evidence_entry) != evidence_identity:
+            raise ValueError("evidence directory entry changed while opening")
+    except BaseException:
+        os.close(evidence_fd)
+        raise
+    descriptors = [evidence_fd]
+    bindings: list[tuple[int, str, int, tuple[int, ...]]] = [
+        (root_fd, "evidence", evidence_fd, _stable_stat_tuple(evidence_stat))
+    ]
+    identities: set[tuple[int, int]] = {state.root_identity, evidence_identity}
+    try:
+        if frozenset(os.listdir(evidence_fd)) != _EVIDENCE_ENTRIES:
+            raise ValueError("evidence directory entry set is not exact")
+        raw_by_path: dict[str, bytes] = {}
+        records: list[dict[str, object]] = []
+        total_bytes = 0
+        parsed: dict[str, object] = {}
+        for relative_path, kind, counted in _SESSION_ARTIFACTS:
+            directory = evidence_fd if relative_path.startswith("evidence/") else root_fd
+            name = relative_path.rsplit("/", 1)[-1]
+            descriptor, before = _open_regular_at(directory, name)
+            descriptors.append(descriptor)
+            bindings.append((directory, name, descriptor, _stable_stat_tuple(before)))
+            identity = _stat_identity(before)
+            if identity in identities:
+                raise ValueError("sealed artifact graph reuses an inode")
+            identities.add(identity)
+            total_bytes += before.st_size
+            if total_bytes > MAX_SEALED_GRAPH_BYTES:
+                raise ValueError("sealed artifact graph exceeds its byte ceiling")
+            raw = _read_descriptor_bounded(descriptor, before.st_size)
+            after = os.fstat(descriptor)
+            entry_after = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if (
+                _stable_stat_tuple(before) != _stable_stat_tuple(after)
+                or _stat_identity(entry_after) != identity
+            ):
+                raise ValueError("sealed authority changed while reading")
+            raw_by_path[relative_path] = raw
+            record_count: int | None = None
+            if kind == "jsonl":
+                value = _parse_canonical_jsonl(raw)
+                record_count = len(value)
+                parsed[relative_path] = value
+            elif kind == "json":
+                parsed[relative_path] = _parse_canonical_json(raw)
+            records.append(
+                _sealed_record(
+                    relative_path,
+                    kind,
+                    raw,
+                    record_count=record_count if counted else None,
+                )
+            )
+
+        manifest_fd, manifest_before = _open_regular_at(root_fd, "manifest.json")
+        descriptors.append(manifest_fd)
+        bindings.append(
+            (root_fd, "manifest.json", manifest_fd, _stable_stat_tuple(manifest_before))
+        )
+        manifest_identity = _stat_identity(manifest_before)
+        if manifest_identity in identities:
+            raise ValueError("sealed manifest reuses an inode")
+        identities.add(manifest_identity)
+        total_bytes += manifest_before.st_size
+        if total_bytes > MAX_SEALED_GRAPH_BYTES:
+            raise ValueError("sealed artifact graph exceeds its byte ceiling")
+        manifest_raw = _read_descriptor_bounded(manifest_fd, manifest_before.st_size)
+        manifest_entry_after = os.stat(
+            "manifest.json", dir_fd=root_fd, follow_symlinks=False
+        )
+        if (
+            _stable_stat_tuple(manifest_before) != _stable_stat_tuple(os.fstat(manifest_fd))
+            or _stat_identity(manifest_entry_after) != manifest_identity
+        ):
+            raise ValueError("sealed manifest changed while reading")
+        manifest = _parse_canonical_json(manifest_raw)
+        if (
+            type(manifest) is not dict
+            or set(manifest)
+            != {"schema_version", "status", "session_seal_payload", "session_seal"}
+            or manifest.get("schema_version") != 1
+            or manifest.get("status") != "sealed"
+        ):
+            raise ValueError("sealed manifest schema is invalid")
+        payload = {
+            "schema_version": 1,
+            "session_id": state.session_id,
+            "game_id": state.game_id,
+            "artifact_root_basename": state.artifact_dir.name,
+            "transition_count": state.transition_count,
+            "event_count": state.event_count,
+            "artifacts": records,
+        }
+        if manifest["session_seal_payload"] != payload:
+            raise ValueError("session-seal payload does not match the artifact graph")
+        if not state.authority.verify_session_seal(payload, manifest["session_seal"]):
+            raise ValueError("session-seal authentication failed")
+        session_seal_sha256 = hashlib.sha256(manifest_raw).hexdigest()
+
+        receipt = parsed["evidence/evidence.seal.json"]
+        database = raw_by_path["evidence/evidence.sqlite3"]
+        if (
+            type(receipt) is not dict
+            or set(receipt) != {"schema_version", "path", "size", "sha256", "wal"}
+            or receipt.get("schema_version") != 1
+            or receipt.get("path") != "evidence.sqlite3"
+            or receipt.get("size") != len(database)
+            or receipt.get("sha256") != hashlib.sha256(database).hexdigest()
+            or receipt.get("wal") != {"present": False}
+        ):
+            raise ValueError("evidence receipt does not match the database")
+        events = parsed["events.jsonl"]
+        if len(events) != state.event_count:
+            raise ValueError("event count does not match the sealed payload")
+        return (
+            {
+                "attempts": parsed["attempts.jsonl"],
+                "turns": parsed["turns.jsonl"],
+                "registry": parsed["issued_receipt_registry.json"],
+                "evidence_owners": parsed["evidence_owners.json"],
+                "session_seal_sha256": session_seal_sha256,
+            },
+            descriptors,
+            identities,
+            bindings,
+        )
+    except BaseException:
+        for descriptor in reversed(descriptors):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        raise
+
+
+def _revalidate_live_bindings(
+    state: _SessionState, bindings: list[tuple[int, str, int, tuple[int, ...]]]
+) -> None:
+    root_fd = state.root_descriptor
+    if root_fd is None or state.root_identity is None or state.artifact_dir is None:
+        raise ValueError("live root binding is unavailable")
+    if (
+        _stat_identity(os.fstat(root_fd)) != state.root_identity
+        or _stat_identity(os.stat(state.artifact_dir, follow_symlinks=False))
+        != state.root_identity
+        or frozenset(os.listdir(root_fd)) != _ROOT_ENTRIES
+    ):
+        raise ValueError("live root binding changed during evaluation")
+    evidence_fd = next(
+        (descriptor for _, name, descriptor, _ in bindings if name == "evidence"),
+        None,
+    )
+    if evidence_fd is None or frozenset(os.listdir(evidence_fd)) != _EVIDENCE_ENTRIES:
+        raise ValueError("live evidence binding changed during evaluation")
+    for directory, name, descriptor, initial in bindings:
+        current = os.fstat(descriptor)
+        entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if (
+            _stable_stat_tuple(current) != initial
+            or _stat_identity(entry) != _stat_identity(current)
+        ):
+            raise ValueError("live file binding changed during evaluation")
+
+
 def _publish_invalid_marker(root: Path, phase: str) -> None:
     marker = root / "INVALID"
     if marker.exists():
@@ -787,61 +1462,61 @@ def _publish_invalid_marker(root: Path, phase: str) -> None:
 
 
 def load_sealed_adoption_artifacts(root: Path) -> dict[str, object]:
-    """Load only a digest-bound immutable sealed artifact set."""
+    """Structurally load a sealed bundle; live HMAC verification is context-only."""
 
     artifact_root = Path(root)
     if (artifact_root / "INVALID").exists():
         raise ValueError("sealed artifact has an invalid marker")
-    manifest_path = artifact_root / "manifest.json"
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except Exception as error:
-        raise ValueError("sealed manifest is unavailable") from error
-    if type(manifest) is not dict or manifest.get("status") != "sealed":
-        raise ValueError("artifact is not sealed valid")
-    adoption = manifest.get("adoption")
-    expected = {
-        "attempts": "attempts.jsonl",
-        "turns": "turns.jsonl",
-        "registry": "issued_receipt_registry.json",
-        "evidence_owners": "evidence_owners.json",
-    }
-    if type(adoption) is not dict or set(adoption) != set(expected):
-        raise ValueError("sealed adoption manifest schema is invalid")
-    loaded: dict[str, object] = {}
-    for name, filename in expected.items():
-        authority = adoption[name]
-        if type(authority) is not dict or authority.get("path") != filename:
-            raise ValueError("sealed adoption path binding is invalid")
-        path = artifact_root / filename
-        raw = path.read_bytes()
-        if (
-            authority.get("size") != len(raw)
-            or authority.get("sha256") != hashlib.sha256(raw).hexdigest()
-        ):
-            raise ValueError("sealed adoption size or digest mismatch")
-        if name in {"attempts", "turns"}:
-            lines = raw.splitlines()
-            if authority.get("count") != len(lines):
-                raise ValueError("sealed adoption count mismatch")
-            try:
-                loaded[name] = [json.loads(line) for line in lines]
-            except Exception as error:
-                raise ValueError("sealed JSONL is malformed") from error
-        else:
-            try:
-                loaded[name] = json.loads(raw)
-            except Exception as error:
-                raise ValueError("sealed JSON authority is malformed") from error
-    event_authority = manifest.get("events")
-    event_raw = (artifact_root / "events.jsonl").read_bytes()
+    if frozenset(path.name for path in artifact_root.iterdir()) != _ROOT_ENTRIES:
+        raise ValueError("artifact root entry set is not exact")
+    if frozenset(path.name for path in (artifact_root / "evidence").iterdir()) != _EVIDENCE_ENTRIES:
+        raise ValueError("evidence directory entry set is not exact")
+    manifest_raw = (artifact_root / "manifest.json").read_bytes()
+    manifest = _parse_canonical_json(manifest_raw)
     if (
-        type(event_authority) is not dict
-        or event_authority.get("size") != len(event_raw)
-        or event_authority.get("sha256") != hashlib.sha256(event_raw).hexdigest()
+        type(manifest) is not dict
+        or set(manifest)
+        != {"schema_version", "status", "session_seal_payload", "session_seal"}
+        or manifest.get("schema_version") != 1
+        or manifest.get("status") != "sealed"
     ):
-        raise ValueError("sealed event size or digest mismatch")
-    return loaded
+        raise ValueError("sealed manifest schema is invalid")
+    payload = manifest["session_seal_payload"]
+    if type(payload) is not dict or type(payload.get("artifacts")) is not list:
+        raise ValueError("session-seal payload schema is invalid")
+    records: list[dict[str, object]] = []
+    parsed: dict[str, object] = {}
+    for relative_path, kind, counted in _SESSION_ARTIFACTS:
+        path = artifact_root / relative_path
+        stat_result = path.stat(follow_symlinks=False)
+        if not __import__("stat").S_ISREG(stat_result.st_mode) or stat_result.st_nlink != 1:
+            raise ValueError("sealed authority is not a unique regular file")
+        raw = path.read_bytes()
+        if kind == "jsonl":
+            value = _parse_canonical_jsonl(raw)
+            parsed[relative_path] = value
+            count = len(value)
+        elif kind == "json":
+            parsed[relative_path] = _parse_canonical_json(raw)
+            count = None
+        else:
+            count = None
+        records.append(
+            _sealed_record(
+                relative_path,
+                kind,
+                raw,
+                record_count=count if counted else None,
+            )
+        )
+    if payload.get("artifacts") != records:
+        raise ValueError("sealed artifact digest, size, or count mismatch")
+    return {
+        "attempts": parsed["attempts.jsonl"],
+        "turns": parsed["turns.jsonl"],
+        "registry": parsed["issued_receipt_registry.json"],
+        "evidence_owners": parsed["evidence_owners.json"],
+    }
 
 
 def _identifier(value: object, fallback: str) -> str:
@@ -1251,7 +1926,7 @@ def _is_exact_unchanged_transition(transition: dict[str, object]) -> bool:
 
 
 def _registry_value(state: _SessionState) -> dict[str, object]:
-    if state.verifier_key is None:
+    if state.authority is None:
         raise RuntimeError("Stage 1 verifier authority is unavailable")
     body = {
         "schema_version": 1,
@@ -1263,9 +1938,7 @@ def _registry_value(state: _SessionState) -> dict[str, object]:
     }
     return {
         **body,
-        "registry_mac": hmac.new(
-            state.verifier_key, _json_bytes(body), hashlib.sha256
-        ).hexdigest(),
+        "registry_mac": state.authority.issue_registry_mac(body),
     }
 
 
@@ -1787,6 +2460,7 @@ def _initialize_artifacts(
     if state.initialized:
         session._stage1_artifact_dir = state.artifact_dir
         return
+    _require_posix_artifact_support()
     base = context.artifact_root or state.state_path.parent
     root = Path(base) / f"{state.state_path.stem}.stage1-{secrets.token_hex(16)}"
     root.mkdir(parents=True, exist_ok=False, mode=0o700)
@@ -1797,15 +2471,29 @@ def _initialize_artifacts(
     state.turn_path = root / "turns.jsonl"
     state.registry_path = root / "issued_receipt_registry.json"
     state.owners_path = root / "evidence_owners.json"
-    state.recovery_key = secrets.token_bytes(32)
-    state.verifier_key = secrets.token_bytes(32)
+    directory_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    state.root_descriptor = os.open(root, directory_flags)
+    root_stat = os.fstat(state.root_descriptor)
+    state.root_identity = _stat_identity(root_stat)
+    state.recovery_key = bytearray(secrets.token_bytes(32))
+    state.authority = LiveHmacAuthority.generate()
     state.game_id = _game_id(session, state)
     _publish_jsonl(state.attempt_path, [])
-    state.evidence = EvidenceStore(
-        root / "evidence",
-        state.session_id,
-        recovery_key=state.recovery_key,
-    )
+    try:
+        state.evidence = EvidenceStore(
+            root / "evidence",
+            state.session_id,
+            recovery_key=state.recovery_key,
+        )
+    finally:
+        if state.recovery_key is not None:
+            state.recovery_key[:] = b"\x00" * len(state.recovery_key)
+            state.recovery_key = None
     recorded = state.evidence.record_initial_frame(
         _grid(session), _initial_metadata(session, solver_module)
     )
@@ -1848,7 +2536,7 @@ def _write_manifest(context: _Context, state: _SessionState) -> None:
             state.turn_path is None
             or state.registry_path is None
             or state.owners_path is None
-            or state.verifier_key is None
+            or state.authority is None
         ):
             raise RuntimeError("Stage 1 adoption artifact authority is unavailable")
         _publish_jsonl(state.turn_path, [_public_turn(turn) for turn in state.finalized_turns])
@@ -1885,35 +2573,62 @@ def _write_manifest(context: _Context, state: _SessionState) -> None:
             )
         except Exception:
             state.invalid = True
-    event_bytes = state.event_path.read_bytes() if state.event_path.exists() else b""
-    adoption = {
-        "attempts": _artifact_record(
-            state.attempt_path,
-            count=len(state.attempt_path.read_bytes().splitlines()),
-        ),
-        "turns": _artifact_record(state.turn_path, count=len(state.finalized_turns)),
-        "registry": _artifact_record(state.registry_path),
-        "evidence_owners": _artifact_record(state.owners_path),
-    }
-    manifest = {
-        "schema_version": 1,
-        "status": "invalid" if state.invalid else "sealed",
-        "session_id": state.session_id,
-        "transition_count": state.transition_count,
-        "event_count": state.event_count,
-        "events": {
-            "size": len(event_bytes),
-            "sha256": hashlib.sha256(event_bytes).hexdigest(),
-        },
-        "evidence": evidence_receipt,
-        "adoption": adoption,
-    }
+    if state.invalid:
+        _publish_invalid_marker(state.artifact_dir, "session_finalization")
+        if state.authority is not None:
+            state.authority.destroy()
+        state.batch_capability = None
+        state.sealed = True
+        return
     try:
-        _publish_json(manifest_path, manifest)
+        evidence_dir = state.artifact_dir / "evidence"
+        for directory in (evidence_dir, state.artifact_dir):
+            descriptor = os.open(
+                directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            )
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        records: list[dict[str, object]] = []
+        for relative_path, kind, counted in _SESSION_ARTIFACTS:
+            raw = (state.artifact_dir / relative_path).read_bytes()
+            count = len(_parse_canonical_jsonl(raw)) if kind == "jsonl" else None
+            if kind == "json":
+                _parse_canonical_json(raw)
+            records.append(
+                _sealed_record(
+                    relative_path,
+                    kind,
+                    raw,
+                    record_count=count if counted else None,
+                )
+            )
+        payload = {
+            "schema_version": 1,
+            "session_id": state.session_id,
+            "game_id": state.game_id,
+            "artifact_root_basename": state.artifact_dir.name,
+            "transition_count": state.transition_count,
+            "event_count": state.event_count,
+            "artifacts": records,
+        }
+        manifest = {
+            "schema_version": 1,
+            "status": "sealed",
+            "session_seal_payload": payload,
+            "session_seal": state.authority.seal_session(payload),
+        }
+        _publish_json_exclusive(manifest_path, manifest)
+        state.batch_capability = None
         state.sealed = True
     except Exception:
         state.invalid = True
+        if state.authority is not None:
+            state.authority.destroy()
+        state.batch_capability = None
         _publish_invalid_marker(state.artifact_dir, "manifest_write")
+        state.sealed = True
         raise
 
 
@@ -1942,7 +2657,7 @@ def _install_solver_wrappers(context: _Context, solver_module: Any) -> None:
                     if state.artifact_dir is not None:
                         _publish_invalid_marker(state.artifact_dir, "play_finalization")
 
-    def execute_action(session: Any, action: Any, *args: Any, **kwargs: Any) -> Any:
+    def _execute_action_impl(session: Any, action: Any, *args: Any, **kwargs: Any) -> Any:
         state = context.session(session.state_path)
         analyzer = getattr(session, "analyzer", None)
         if (
@@ -2152,7 +2867,7 @@ def _install_solver_wrappers(context: _Context, solver_module: Any) -> None:
                 state.last_terminal = False
         return payload
 
-    def execute_auto_reset(session: Any, *args: Any, **kwargs: Any) -> Any:
+    def _execute_auto_reset_impl(session: Any, *args: Any, **kwargs: Any) -> Any:
         state = context.session(session.state_path)
         if state.pending_terminal_turn is None:
             _mark_invalid(context, state, "auto_reset_without_game_over")
@@ -2170,7 +2885,7 @@ def _install_solver_wrappers(context: _Context, solver_module: Any) -> None:
         finally:
             session._stage1_auto_reset_active = False
 
-    def step_env(session: Any, arguments: dict[str, Any]) -> Any:
+    def _step_env_impl(session: Any, arguments: dict[str, Any]) -> Any:
         raw_actions = arguments.get("actions") if type(arguments) is dict else None
         count = len(raw_actions) if type(raw_actions) is list else 1
         if count > 32:
@@ -2240,6 +2955,24 @@ def _install_solver_wrappers(context: _Context, solver_module: Any) -> None:
                         _mark_invalid(context, state, "batch_finalization_event")
                         raise
         return result
+
+    def execute_action(session: Any, action: Any, *args: Any, **kwargs: Any) -> Any:
+        with context.context.lock:
+            if context.context.lifecycle != "OPEN":
+                raise RuntimeError("Stage 1 context no longer accepts actions")
+            return _execute_action_impl(session, action, *args, **kwargs)
+
+    def execute_auto_reset(session: Any, *args: Any, **kwargs: Any) -> Any:
+        with context.context.lock:
+            if context.context.lifecycle != "OPEN":
+                raise RuntimeError("Stage 1 context no longer accepts resets")
+            return _execute_auto_reset_impl(session, *args, **kwargs)
+
+    def step_env(session: Any, arguments: dict[str, Any]) -> Any:
+        with context.context.lock:
+            if context.context.lifecycle != "OPEN":
+                raise RuntimeError("Stage 1 context no longer accepts action batches")
+            return _step_env_impl(session, arguments)
 
     for wrapper, original in (
         (play, original_play),

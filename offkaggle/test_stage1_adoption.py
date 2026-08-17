@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import asdict, replace
 import hashlib
 import hmac
+import inspect
 import json
 import math
 import random
 
 import pytest
 
+import offkaggle.stage1_adoption as adoption
 from offkaggle.stage1_adoption import evaluate_adoption
 
 
 _TEST_VERIFIER_KEY = hashlib.sha256(b"ephemeral-test-receipt-authority").digest()
+_SESSION_SEAL_SHA256 = hashlib.sha256(b"sealed-session-a").hexdigest()
 
 
 def _digest(value: object) -> str:
@@ -396,6 +400,100 @@ def _evaluate(
         attempts if control is None else control,
         _TEST_VERIFIER_KEY,
     )
+
+
+class _RegistryVerifier:
+    def __init__(
+        self,
+        key: bytes = _TEST_VERIFIER_KEY,
+        session_seal_sha256: str | None = _SESSION_SEAL_SHA256,
+    ) -> None:
+        self._key = key
+        self._session_seal_sha256 = session_seal_sha256
+        self.calls = 0
+
+    def verify_registry(self, registry: object) -> str | None:
+        self.calls += 1
+        assert self.calls == 1
+        body = {key: value for key, value in registry.items() if key != "registry_mac"}
+        encoded = json.dumps(
+            body,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode()
+        expected = hmac.new(self._key, encoded, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(registry["registry_mac"], expected):
+            return None
+        return self._session_seal_sha256
+
+
+def _evaluate_candidate(
+    attempts: object,
+    turns: object,
+    receipts: object | None = None,
+    owners: object | None = None,
+    outcomes: object | None = None,
+    engine_events: object | None = None,
+    verifier: object | None = None,
+):
+    prepared_turns = copy.deepcopy(turns)
+    if type(prepared_turns) is list:
+        completed_by_session: dict[str, int] = {}
+        for turn in prepared_turns:
+            if turn.pop("_auto_observed", False):
+                observed = max(0, completed_by_session.get(turn["session_id"], -1))
+                turn["observed_through_transition"] = observed
+                if turn["accepted_update"] is not None:
+                    turn["accepted_update"]["observed_through_transition"] = observed
+            completed_by_session[turn["session_id"]] = completed_by_session.get(
+                turn["session_id"], -1
+            ) + len(turn["executed_actions"])
+    generated_outcomes = (
+        [
+            _outcome(turn, action_index)
+            for turn in prepared_turns
+            for action_index in range(len(turn["executed_actions"]))
+        ]
+        if outcomes is None and type(prepared_turns) is list
+        else outcomes
+    )
+    if outcomes is None and type(generated_outcomes) is list:
+        next_transition: dict[str, int] = {}
+        for outcome in generated_outcomes:
+            session = outcome["session_id"]
+            transition = next_transition.get(session, 0)
+            outcome["result_payload"]["transition_index"] = transition
+            outcome["result_digest"] = _digest(outcome["result_payload"])
+            next_transition[session] = transition + 1
+    if owners is None and type(prepared_turns) is list:
+        owner_records = {
+            (
+                outcome["result_payload"]["transition_index"],
+                outcome["session_id"],
+                outcome["game_id"],
+            )
+            for outcome in generated_outcomes
+        }
+        owners = [
+            {"transition_index": index, "session_id": session, "game_id": game}
+            for index, session, game in sorted(
+                owner_records, key=lambda record: (record[1], record[2], record[0])
+            )
+        ]
+    authority = _RegistryVerifier() if verifier is None else verifier
+    report = adoption.evaluate_candidate_adoption(
+        attempts,
+        prepared_turns,
+        _registry(
+            [] if receipts is None else receipts,
+            generated_outcomes,
+            [] if engine_events is None else engine_events,
+        ),
+        owners,
+        authority,
+    )
+    return report, authority
 
 
 def test_attempts_are_distinct_from_finalized_turns_and_count_282_over_220() -> None:
@@ -1659,3 +1757,692 @@ def test_inputs_are_not_mutated() -> None:
     before = copy.deepcopy((attempts, turns))
     _evaluate(attempts, turns)
     assert (attempts, turns) == before
+
+
+def test_legacy_evaluate_adoption_golden_output_is_frozen() -> None:
+    report = _evaluate([_attempt(0)], [_turn(0)])
+    assert report.valid is True
+    assert report.validation_errors == ()
+    assert (
+        report.attempt_count,
+        report.finalized_turn_count,
+        report.eligible_turns,
+        report.useful_turns,
+        report.overall_rate,
+    ) == (1, 1, 1, 0, 0.0)
+    assert dict(report.per_game_rates) == {"game-a": 0.0}
+    assert report.direct_useful_turn_ids == ()
+    assert report.retrospective_useful_turn_ids == ()
+    assert dict(report.counters) == {
+        "raw_responses": 1,
+        "missing_tool_calls": 0,
+        "malformed_args": 0,
+        "invalid_python": 0,
+        "unknown_tools": 0,
+        "markup_recoveries": 0,
+        "invalid_markup_calls": 0,
+        "schema_rejections": 0,
+        "request_errors": 0,
+        "context_retries": 0,
+        "actionless_turns": 0,
+    }
+    assert dict(report.control_counters) == dict(report.counters)
+    assert report.malformed_calls == report.control_malformed_calls == 0
+    assert dict(report.gates) == {
+        "overall_usefulness": False,
+        "per_game_usefulness": True,
+        "early_usefulness": True,
+        "candidate_malformed": True,
+        "missing_response_noninferiority": False,
+    }
+    assert report.passed is False
+
+
+def test_legacy_validation_error_precedence_is_frozen() -> None:
+    report = evaluate_adoption(
+        [{"bad": True}],
+        [],
+        {"bad": True},
+        [],
+        [],
+        b"short",
+    )
+    assert report.validation_errors == (
+        "attempt_events[0] does not match its exact schema",
+    )
+
+
+def test_legacy_rich_causal_projection_golden_is_frozen() -> None:
+    item = _item()
+    create = _update(0, [_add(item)])
+    reuse = _update(1, [], used=["rule-1"])
+    receipt = _receipt(item, reuse, turn_id=2, issued_sequence=203)
+    report = _evaluate(
+        [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1)],
+        [
+            _turn(0),
+            _turn(1, update=create),
+            _turn(
+                2,
+                accepted_attempt=0,
+                action_attempt=1,
+                update=reuse,
+                receipt_ids=["receipt-1"],
+            ),
+        ],
+        [receipt],
+    )
+    assert report.valid
+    assert (
+        report.attempt_count,
+        report.finalized_turn_count,
+        report.eligible_turns,
+        report.useful_turns,
+        report.overall_rate,
+    ) == (4, 3, 3, 2, 2 / 3)
+    assert dict(report.per_game_rates) == {"game-a": 2 / 3}
+    assert report.direct_useful_turn_ids == ("session-a:2",)
+    assert report.retrospective_useful_turn_ids == ("session-a:1",)
+    assert dict(report.gates) == {
+        "overall_usefulness": False,
+        "per_game_usefulness": True,
+        "early_usefulness": True,
+        "candidate_malformed": True,
+        "missing_response_noninferiority": False,
+    }
+    assert report.passed is False
+
+
+def test_candidate_evaluator_has_no_control_and_never_compares(monkeypatch) -> None:
+    assert tuple(inspect.signature(adoption.evaluate_candidate_adoption).parameters) == (
+        "attempt_events",
+        "finalized_turn_events",
+        "issued_receipt_registry",
+        "evidence_owners",
+        "registry_verifier",
+    )
+    monkeypatch.setattr(
+        adoption,
+        "_compare",
+        lambda *_args, **_kwargs: pytest.fail("candidate-local evaluation compared control"),
+    )
+    report, verifier = _evaluate_candidate([_attempt(0)], [_turn(0)])
+    assert report.valid
+    assert verifier.calls == 1
+    assert not hasattr(report, "passed")
+    assert not hasattr(report, "control_counters")
+    assert not hasattr(report, "missing_response_comparison")
+    assert not hasattr(report, "overall_rate")
+
+
+def test_candidate_evaluator_rejects_raw_key_and_is_total() -> None:
+    report, _ = _evaluate_candidate(
+        [_attempt(0)],
+        [_turn(0)],
+        verifier=_TEST_VERIFIER_KEY,
+    )
+    assert not report.valid
+    assert report.validation_errors == ("candidate registry verification unavailable",)
+
+    sentinel = "verifier-secret-sentinel"
+    for failure in (
+        RuntimeError(sentinel),
+        adoption._InvalidEvidence(sentinel),
+        KeyboardInterrupt(sentinel),
+        SystemExit(sentinel),
+    ):
+        explosive = type(
+            "ExplosiveVerifier",
+            (),
+            {"verify_registry": lambda self, registry, error=failure: (_ for _ in ()).throw(error)},
+        )()
+        report, _ = _evaluate_candidate([_attempt(0)], [_turn(0)], verifier=explosive)
+        assert not report.valid
+        assert report.validation_errors == (
+            "candidate registry verification unavailable",
+        )
+        assert sentinel not in repr(report)
+
+
+@pytest.mark.parametrize(
+    "digest",
+    [
+        None,
+        "0" * 63,
+        "A" * 64,
+        str.__new__(type("DigestSubclass", (str,), {}), "0" * 64),
+    ],
+    ids=["none", "short", "uppercase", "str-subclass"],
+)
+def test_candidate_verifier_requires_exact_builtin_session_seal_digest(digest) -> None:
+    report, verifier = _evaluate_candidate(
+        [_attempt(0)],
+        [_turn(0)],
+        verifier=_RegistryVerifier(session_seal_sha256=digest),
+    )
+    assert verifier.calls == 1
+    assert not report.valid
+    assert report.validation_errors == (
+        "candidate registry verification unavailable",
+    )
+
+
+def test_candidate_outer_registry_is_prevalidated_before_capability() -> None:
+    class MustNotRun:
+        calls = 0
+
+        def verify_registry(self, registry):
+            self.calls += 1
+            raise AssertionError("capability reached malformed outer registry")
+
+    malformed = _registry([])
+    malformed["extra"] = True
+    authority = MustNotRun()
+    turn = _turn(0)
+    turn.pop("_auto_observed")
+    report = adoption.evaluate_candidate_adoption(
+        [_attempt(0)], [turn], malformed, _owner(), authority
+    )
+    assert not report.valid
+    assert authority.calls == 0
+    assert report.validation_errors == (
+        "issued_receipt_registry does not match its exact schema",
+    )
+
+
+@pytest.mark.parametrize("second_game", [False, True], ids=["second-session", "second-game"])
+def test_candidate_evaluator_requires_exactly_one_session_and_game(second_game: bool) -> None:
+    attempts = [
+        _attempt(0),
+        _attempt(0, session="session-b", game="game-b" if second_game else "game-a"),
+    ]
+    turns = [
+        _turn(0),
+        _turn(0, session="session-b", game="game-b" if second_game else "game-a"),
+    ]
+    report, verifier = _evaluate_candidate(attempts, turns)
+    assert not report.valid
+    assert verifier.calls == 1
+    assert report.validation_errors == (
+        "candidate projection requires exactly one session and one game",
+    )
+
+
+def test_candidate_report_is_integer_authoritative_and_candidate_local() -> None:
+    report, _ = _evaluate_candidate([_attempt(0)], [_turn(0)])
+    assert report.valid
+    assert report.session_id == "session-a"
+    assert report.game_id == "game-a"
+    assert report.session_seal_sha256 == _SESSION_SEAL_SHA256
+    assert report.attempt_count == 1
+    assert report.finalized_turn_count == 1
+    assert report.eligible_turns == 1
+    assert report.useful_turns == 0
+    assert report.eligible_turn_ids == ("session-a:0",)
+    assert report.eligible_completion_order == ((95, "session-a:0"),)
+    assert report.useful_turn_ids == ()
+    assert dict(report.local_gates) == {
+        "overall_usefulness": False,
+        "per_game_usefulness": True,
+        "early_usefulness": True,
+    }
+    assert all(type(value) is int for value in report.counters.values())
+    assert all(type(value) is bool for value in report.local_gates.values())
+
+
+def test_candidate_registry_is_authenticated_and_consumed_exactly_once() -> None:
+    item = _item()
+    reuse = _update(1, [], used=["rule-1"])
+    unused = _receipt(item, reuse, turn_id=2, issued_sequence=203)
+    report, verifier = _evaluate_candidate(
+        [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1)],
+        [
+            _turn(0),
+            _turn(1, update=_update(0, [_add(item)])),
+            _turn(2, accepted_attempt=1, update=reuse),
+        ],
+        receipts=[unused],
+    )
+    assert verifier.calls == 1
+    assert not report.valid
+    assert report.validation_errors == (
+        "issued receipt registry is not consumed exactly once",
+    )
+
+
+def _candidate_report(
+    session_id: str,
+    game_id: str,
+    *,
+    eligible: int,
+    useful_ids: tuple[str, ...],
+    malformed: int = 0,
+    completion_start: int | None = None,
+):
+    counters = {
+        "raw_responses": eligible,
+        "missing_tool_calls": 0,
+        "malformed_args": malformed,
+        "invalid_python": 0,
+        "unknown_tools": 0,
+        "markup_recoveries": 0,
+        "invalid_markup_calls": 0,
+        "schema_rejections": 0,
+        "request_errors": 0,
+        "context_retries": 0,
+        "actionless_turns": 0,
+    }
+    eligible_ids = tuple(f"{session_id}:{index}" for index in range(eligible))
+    if completion_start is None:
+        completion_start = int(hashlib.sha256(session_id.encode()).hexdigest()[:8], 16) * 100
+    useful = len(useful_ids)
+    return adoption.CandidateAdoptionReport(
+        valid=True,
+        validation_errors=(),
+        session_id=session_id,
+        game_id=game_id,
+        session_seal_sha256=hashlib.sha256(
+            f"{session_id}:{game_id}".encode()
+        ).hexdigest(),
+        attempt_count=eligible,
+        finalized_turn_count=eligible,
+        eligible_turns=eligible,
+        useful_turns=useful,
+        eligible_turn_ids=eligible_ids,
+        eligible_completion_order=tuple(
+            (completion_start + index, turn_id)
+            for index, turn_id in enumerate(eligible_ids)
+        ),
+        direct_useful_turn_ids=useful_ids,
+        retrospective_useful_turn_ids=(),
+        useful_turn_ids=useful_ids,
+        counters=counters,
+        local_gates={
+            "overall_usefulness": eligible > 0 and 5 * useful >= 4 * eligible,
+            "per_game_usefulness": eligible < 10 or 10 * useful >= 7 * eligible,
+            "early_usefulness": eligible < 3 or bool(set(eligible_ids[:3]) & set(useful_ids)),
+        },
+    )
+
+
+def test_candidate_aggregation_uses_exact_weighted_integer_counts_and_overlap_once() -> None:
+    first = _candidate_report("session-z", "game-a", eligible=1, useful_ids=("session-z:0",))
+    second = _candidate_report("session-a", "game-a", eligible=9, useful_ids=())
+    overlapping = adoption.CandidateAdoptionReport(
+        **{
+            **asdict(_candidate_report("session-b", "game-b", eligible=1, useful_ids=("session-b:0",))),
+            "direct_useful_turn_ids": ("session-b:0",),
+            "retrospective_useful_turn_ids": ("session-b:0",),
+            "useful_turn_ids": ("session-b:0",),
+        }
+    )
+    projection = adoption.aggregate_candidate_reports([first, second, overlapping])
+    assert projection["totals"] == {
+        "attempts": 11,
+        "finalized_turns": 11,
+        "eligible_turns": 11,
+        "useful_turns": 2,
+        "counters": {
+            "raw_responses": 11,
+            "missing_tool_calls": 0,
+            "malformed_args": 0,
+            "invalid_python": 0,
+            "unknown_tools": 0,
+            "markup_recoveries": 0,
+            "invalid_markup_calls": 0,
+            "schema_rejections": 0,
+            "request_errors": 0,
+            "context_retries": 0,
+            "actionless_turns": 0,
+        },
+    }
+    assert projection["games"][0]["game_id"] == "game-a"
+    assert projection["games"][0]["eligible_turns"] == 10
+    assert projection["games"][0]["useful_turns"] == 1
+    assert projection["games"][0]["local_gates"]["per_game_usefulness"] is False
+    assert projection["local_gates"]["overall_usefulness"] is False
+    assert projection["useful_turn_ids"]["union"] == ["session-b:0", "session-z:0"]
+
+
+def test_candidate_projection_has_exact_json_schema_order_and_builtin_types() -> None:
+    reports = [
+        _candidate_report("session-z", "game-b", eligible=1, useful_ids=("session-z:0",)),
+        _candidate_report("session-a", "game-a", eligible=1, useful_ids=()),
+    ]
+    projection = adoption.aggregate_candidate_reports(reversed(reports))
+    assert set(projection) == {
+        "schema_version",
+        "projection_type",
+        "sessions",
+        "games",
+        "totals",
+        "useful_turn_ids",
+        "local_gates",
+    }
+    assert projection["projection_type"] == "candidate_local"
+    assert [(item["game_id"], item["session_id"]) for item in projection["sessions"]] == [
+        ("game-a", "session-a"),
+        ("game-b", "session-z"),
+    ]
+    assert [item["game_id"] for item in projection["games"]] == ["game-a", "game-b"]
+    assert all(
+        set(item) == {"session_id", "game_id", "session_seal_sha256"}
+        for item in projection["sessions"]
+    )
+    assert all(
+        set(item) == {"game_id", "eligible_turns", "useful_turns", "local_gates"}
+        for item in projection["games"]
+    )
+    assert set(projection["totals"]) == {
+        "attempts",
+        "finalized_turns",
+        "eligible_turns",
+        "useful_turns",
+        "counters",
+    }
+    assert set(projection["useful_turn_ids"]) == {
+        "direct",
+        "retrospective",
+        "union",
+    }
+    assert set(projection["local_gates"]) == {
+        "overall_usefulness",
+        "per_game_usefulness",
+        "early_usefulness",
+    }
+    encoded = json.dumps(
+        projection,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    assert json.loads(encoded) == projection
+    assert all(
+        forbidden not in encoded
+        for forbidden in (
+            '"passed"',
+            '"control',
+            '"noninferiority',
+            '"overall_rate"',
+            '"candidate_malformed"',
+        )
+    )
+
+    def assert_exact_json(value: object) -> None:
+        assert type(value) in (type(None), bool, int, str, list, dict)
+        assert type(value) is not float
+        if type(value) is list:
+            for item in value:
+                assert_exact_json(item)
+        elif type(value) is dict:
+            assert all(type(key) is str for key in value)
+            for item in value.values():
+                assert_exact_json(item)
+
+    assert_exact_json(projection)
+
+
+def test_candidate_projection_literal_schema_and_permutation_canonical_bytes() -> None:
+    report = _candidate_report(
+        "session-a", "game-a", eligible=1, useful_ids=(), completion_start=7
+    )
+    expected = {
+        "schema_version": 1,
+        "projection_type": "candidate_local",
+        "sessions": [
+            {
+                "session_id": "session-a",
+                "game_id": "game-a",
+                "session_seal_sha256": hashlib.sha256(
+                    b"session-a:game-a"
+                ).hexdigest(),
+            }
+        ],
+        "games": [
+            {
+                "game_id": "game-a",
+                "eligible_turns": 1,
+                "useful_turns": 0,
+                "local_gates": {
+                    "per_game_usefulness": True,
+                    "early_usefulness": True,
+                },
+            }
+        ],
+        "totals": {
+            "attempts": 1,
+            "finalized_turns": 1,
+            "eligible_turns": 1,
+            "useful_turns": 0,
+            "counters": {
+                "raw_responses": 1,
+                "missing_tool_calls": 0,
+                "malformed_args": 0,
+                "invalid_python": 0,
+                "unknown_tools": 0,
+                "markup_recoveries": 0,
+                "invalid_markup_calls": 0,
+                "schema_rejections": 0,
+                "request_errors": 0,
+                "context_retries": 0,
+                "actionless_turns": 0,
+            },
+        },
+        "useful_turn_ids": {"direct": [], "retrospective": [], "union": []},
+        "local_gates": {
+            "overall_usefulness": False,
+            "per_game_usefulness": True,
+            "early_usefulness": True,
+        },
+    }
+    assert adoption.aggregate_candidate_reports([report]) == expected
+
+    other = _candidate_report(
+        "session-b", "game-b", eligible=1, useful_ids=(), completion_start=8
+    )
+    projections = [
+        adoption.aggregate_candidate_reports(order)
+        for order in ([report, other], [other, report])
+    ]
+    canonical = [
+        json.dumps(
+            value,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode()
+        for value in projections
+    ]
+    assert projections[0] == projections[1]
+    assert canonical[0] == canonical[1]
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda report: replace(report, attempt_count=0),
+        lambda report: replace(report, finalized_turn_count=2),
+        lambda report: replace(report, eligible_turns=0),
+        lambda report: replace(report, useful_turns=2),
+        lambda report: replace(
+            report,
+            counters={**dict(report.counters), "raw_responses": 0},
+        ),
+        lambda report: replace(
+            report,
+            counters={**dict(report.counters), "request_errors": True},
+        ),
+        lambda report: replace(
+            report,
+            counters={**dict(report.counters), "missing_tool_calls": 2},
+        ),
+        lambda report: replace(
+            report,
+            counters={
+                **dict(report.counters),
+                "markup_recoveries": 1,
+                "invalid_markup_calls": 1,
+            },
+        ),
+        lambda report: replace(
+            report,
+            counters={**dict(report.counters), "context_retries": 2},
+        ),
+        lambda report: replace(report, attempt_count=adoption.MAX_EVENTS + 1),
+        lambda report: replace(
+            report,
+            eligible_turn_ids=(
+                str.__new__(type("TurnIdSubclass", (str,), {}), "session-a:0"),
+            ),
+        ),
+        lambda report: replace(
+            report,
+            eligible_completion_order=((7, "session-a:wrong"),),
+        ),
+        lambda report: replace(
+            report,
+            eligible_completion_order=((True, "session-a:0"),),
+        ),
+        lambda report: replace(report, session_seal_sha256="A" * 64),
+        lambda report: replace(
+            report,
+            session_seal_sha256=str.__new__(
+                type("SealSubclass", (str,), {}), "0" * 64
+            ),
+        ),
+    ],
+    ids=[
+        "attempt-vs-counter",
+        "finalized-over-attempt",
+        "eligible-vs-actionless",
+        "useful-over-eligible",
+        "raw-response-accounting",
+        "bool-counter",
+        "outcome-statuses-over-raw",
+        "markup-statuses-over-raw",
+        "context-retries-over-attempts",
+        "event-bound",
+        "str-subclass-id",
+        "completion-id-mismatch",
+        "bool-completion-sequence",
+        "uppercase-seal-digest",
+        "str-subclass-seal-digest",
+    ],
+)
+def test_candidate_aggregate_rejects_cross_field_inconsistency(mutation) -> None:
+    report = _candidate_report(
+        "session-a", "game-a", eligible=1, useful_ids=(), completion_start=7
+    )
+    with pytest.raises(ValueError):
+        adoption.aggregate_candidate_reports([mutation(report)])
+
+
+def test_candidate_aggregation_rejects_one_session_bound_to_two_games() -> None:
+    reports = [
+        _candidate_report("session-a", "game-a", eligible=1, useful_ids=()),
+        _candidate_report("session-a", "game-b", eligible=1, useful_ids=()),
+    ]
+    with pytest.raises(ValueError, match="repeat a session"):
+        adoption.aggregate_candidate_reports(reports)
+
+
+def test_candidate_early_gate_uses_turn_order_while_serializing_ids_lexically() -> None:
+    report = _candidate_report(
+        "session-a", "game-a", eligible=11, useful_ids=("session-a:2",)
+    )
+    report = adoption.CandidateAdoptionReport(
+        **{
+            **asdict(report),
+            "eligible_turn_ids": tuple(sorted(report.eligible_turn_ids)),
+            "eligible_completion_order": tuple(
+                sorted(report.eligible_completion_order)
+            ),
+            "local_gates": {
+                **dict(report.local_gates),
+                "early_usefulness": True,
+            },
+        }
+    )
+    projection = adoption.aggregate_candidate_reports([report])
+    assert projection["games"][0]["local_gates"]["early_usefulness"] is True
+
+
+def test_candidate_early_gate_is_recomputed_per_game_not_averaged_per_session() -> None:
+    early = _candidate_report(
+        "session-a",
+        "game-a",
+        eligible=3,
+        useful_ids=("session-a:0",),
+        completion_start=100,
+    )
+    late = _candidate_report(
+        "session-z", "game-a", eligible=3, useful_ids=(), completion_start=200
+    )
+    projection = adoption.aggregate_candidate_reports([late, early])
+    assert projection["games"][0]["local_gates"]["early_usefulness"] is True
+    assert projection["local_gates"]["early_usefulness"] is True
+
+
+def test_candidate_early_gate_uses_authenticated_completion_not_lexical_session_order() -> None:
+    lexical_first_but_late = _candidate_report(
+        "session-a", "game-a", eligible=3, useful_ids=(), completion_start=200
+    )
+    lexical_last_but_early = _candidate_report(
+        "session-z",
+        "game-a",
+        eligible=3,
+        useful_ids=("session-z:0",),
+        completion_start=100,
+    )
+    projection = adoption.aggregate_candidate_reports(
+        [lexical_first_but_late, lexical_last_but_early]
+    )
+    assert projection["games"][0]["local_gates"]["early_usefulness"] is True
+
+
+def test_candidate_aggregation_rejects_duplicate_global_completion_sequence() -> None:
+    reports = [
+        _candidate_report(
+            "session-a", "game-a", eligible=1, useful_ids=(), completion_start=7
+        ),
+        _candidate_report(
+            "session-b", "game-b", eligible=1, useful_ids=(), completion_start=7
+        ),
+    ]
+    with pytest.raises(ValueError, match="completion sequences"):
+        adoption.aggregate_candidate_reports(reports)
+
+
+def test_candidate_aggregation_rejects_misordered_or_duplicate_report_completion_order() -> None:
+    report = _candidate_report(
+        "session-a", "game-a", eligible=2, useful_ids=(), completion_start=7
+    )
+    for order in (
+        tuple(reversed(report.eligible_completion_order)),
+        ((7, "session-a:0"), (7, "session-a:1")),
+    ):
+        with pytest.raises(ValueError, match="completion order"):
+            adoption.aggregate_candidate_reports(
+                [replace(report, eligible_completion_order=order)]
+            )
+
+
+def test_candidate_aggregation_rejects_one_seal_digest_claimed_by_two_sessions() -> None:
+    first = _candidate_report(
+        "session-a", "game-a", eligible=1, useful_ids=(), completion_start=7
+    )
+    second = _candidate_report(
+        "session-b", "game-b", eligible=1, useful_ids=(), completion_start=8
+    )
+    with pytest.raises(ValueError, match="seal digest"):
+        adoption.aggregate_candidate_reports(
+            [second, replace(first, session_seal_sha256=second.session_seal_sha256)]
+        )
+
+
+def test_candidate_evaluator_adapter_exposes_both_injected_operations() -> None:
+    adapter = adoption.CandidateAdoptionEvaluator()
+    assert adapter.evaluate_candidate_adoption is adoption.evaluate_candidate_adoption
+    assert adapter.aggregate_candidate_reports is adoption.aggregate_candidate_reports

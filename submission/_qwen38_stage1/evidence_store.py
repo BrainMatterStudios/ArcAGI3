@@ -387,11 +387,13 @@ class EvidenceStore:
         root: str | os.PathLike[str],
         session_id: str,
         *,
-        recovery_key: bytes | None = None,
+        recovery_key: bytes | bytearray | None = None,
     ) -> None:
         if type(session_id) is not str or not session_id or len(session_id.encode("utf-8")) > 128:
             raise ValueError("session_id must be a nonempty bounded string")
-        if recovery_key is not None and (type(recovery_key) is not bytes or len(recovery_key) != 32):
+        if recovery_key is not None and (
+            type(recovery_key) not in {bytes, bytearray} or len(recovery_key) != 32
+        ):
             raise ValueError("recovery_key must be exactly 32 host-owned bytes")
         self._root = Path(root)
         self._root.mkdir(parents=True, exist_ok=True)
@@ -417,48 +419,56 @@ class EvidenceStore:
         elif persisted[0] != session_id:
             self._connection.close()
             raise ValueError("session identity does not match durable evidence")
-        authority_key = recovery_key if recovery_key is not None else secrets.token_bytes(32)
-        authority_digest = _sha256(authority_key)
-        persisted_authority = self._connection.execute(
-            "SELECT value FROM store_meta WHERE key='recovery_authority_hash'"
-        ).fetchone()
-        if persisted_authority is None:
-            if not new_store:
-                self._connection.close()
-                raise ValueError("recovery authority metadata is missing")
-            self._connection.execute(
-                "INSERT INTO store_meta(key,value) VALUES('recovery_authority_hash',?)",
-                (authority_digest,),
-            )
-            persisted_authority = (authority_digest,)
-        elif recovery_key is not None and not hmac.compare_digest(persisted_authority[0], authority_digest):
-            self._connection.close()
-            raise ValueError("recovery authority does not match durable evidence")
-        persisted_nonce = self._connection.execute(
-            "SELECT value FROM store_meta WHERE key='store_instance_nonce'"
-        ).fetchone()
-        if persisted_nonce is None:
-            if not new_store:
-                self._connection.close()
-                raise ValueError("store instance nonce is missing")
-            nonce = secrets.token_hex(32)
-            self._connection.execute(
-                "INSERT INTO store_meta(key,value) VALUES('store_instance_nonce',?)", (nonce,)
-            )
-            persisted_nonce = (nonce,)
-        elif not _is_digest(persisted_nonce[0]):
-            self._connection.close()
-            raise ValueError("store instance nonce is invalid")
-        self._session_id = session_id
-        self._recovery_key = authority_key
-        self._recovery_authority_hash = persisted_authority[0]
-        self._store_instance_nonce = persisted_nonce[0]
-        self._sealed = presealed
+        authority_key = bytearray(
+            recovery_key if recovery_key is not None else secrets.token_bytes(32)
+        )
         try:
-            self._audit_database()
-            if presealed:
-                self._read_seal_receipt()
+            authority_digest = _sha256(authority_key)
+            persisted_authority = self._connection.execute(
+                "SELECT value FROM store_meta WHERE key='recovery_authority_hash'"
+            ).fetchone()
+            if persisted_authority is None:
+                if not new_store:
+                    raise ValueError("recovery authority metadata is missing")
+                self._connection.execute(
+                    "INSERT INTO store_meta(key,value) VALUES('recovery_authority_hash',?)",
+                    (authority_digest,),
+                )
+                persisted_authority = (authority_digest,)
+            elif recovery_key is not None and not hmac.compare_digest(
+                persisted_authority[0], authority_digest
+            ):
+                raise ValueError("recovery authority does not match durable evidence")
+            persisted_nonce = self._connection.execute(
+                "SELECT value FROM store_meta WHERE key='store_instance_nonce'"
+            ).fetchone()
+            if persisted_nonce is None:
+                if not new_store:
+                    raise ValueError("store instance nonce is missing")
+                nonce = secrets.token_hex(32)
+                self._connection.execute(
+                    "INSERT INTO store_meta(key,value) VALUES('store_instance_nonce',?)",
+                    (nonce,),
+                )
+                persisted_nonce = (nonce,)
+            elif not _is_digest(persisted_nonce[0]):
+                raise ValueError("store instance nonce is invalid")
+            self._session_id = session_id
+            self._recovery_key = authority_key
+            self._recovery_authority_hash = persisted_authority[0]
+            self._store_instance_nonce = persisted_nonce[0]
+            self._sealed = presealed
+            try:
+                self._audit_database()
+                if presealed:
+                    self._read_seal_receipt()
+            except Exception:
+                self._destroy_recovery_authority()
+                raise
         except Exception:
+            if type(getattr(self, "_recovery_key", None)) is bytearray:
+                self._destroy_recovery_authority()
+            authority_key[:] = b"\x00" * len(authority_key)
             self._connection.close()
             raise
 
@@ -561,7 +571,7 @@ class EvidenceStore:
         raw = self._database_path.read_bytes()
         wal_path = Path(str(self._database_path) + "-wal")
         if (
-            receipt["path"] != str(self._database_path.resolve())
+            receipt["path"] != "evidence.sqlite3"
             or type(receipt["size"]) is not int
             or receipt["size"] != len(raw)
             or not _is_digest(receipt["sha256"])
@@ -992,7 +1002,16 @@ class EvidenceStore:
         return _is_int(value, minimum=1, maximum=MAX_BATCH_SIZE)
 
     def close(self) -> None:
-        self._connection.close()
+        try:
+            self._connection.close()
+        finally:
+            self._destroy_recovery_authority()
+
+    def _destroy_recovery_authority(self) -> None:
+        authority = self._recovery_key
+        if type(authority) is bytearray:
+            authority[:] = b"\x00" * len(authority)
+        object.__setattr__(self, "_recovery_key", None)
 
     def _mutation_failure(self, message: str) -> MutationResult:
         return MutationResult(False, self._revision, (message,))
@@ -2003,7 +2022,7 @@ class EvidenceStore:
             raw = self._database_path.read_bytes()
             artifact = {
                 "schema_version": SCHEMA_VERSION,
-                "path": str(self._database_path.resolve()),
+                "path": "evidence.sqlite3",
                 "size": len(raw),
                 "sha256": _sha256(raw),
                 "wal": {"present": False},
@@ -2011,7 +2030,9 @@ class EvidenceStore:
             self._publish_seal_receipt(artifact)
             self._connection.execute("COMMIT")
             self._sealed = True
-            return self._read_seal_receipt()
+            receipt = self._read_seal_receipt()
+            self._destroy_recovery_authority()
+            return receipt
         except Exception:
             if self._connection.in_transaction:
                 self._connection.execute("ROLLBACK")
@@ -2022,6 +2043,7 @@ class EvidenceStore:
                     self._seal_path.unlink(missing_ok=True)
                 else:
                     self._sealed = True
+                    self._destroy_recovery_authority()
                     return artifact
             self._sealed = False
             raise
@@ -2037,6 +2059,12 @@ class EvidenceStore:
         wal_path = Path(str(self._database_path) + "-wal")
         if wal_path.exists() and wal_path.stat().st_size:
             raise ValueError("sealed artifact retained a WAL sidecar")
+        self._lock_path.unlink(missing_ok=True)
+        directory_fd = os.open(self._root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
         return artifact
 
     def resident_metadata_bytes(self) -> int:

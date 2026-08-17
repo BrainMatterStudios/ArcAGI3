@@ -21,7 +21,7 @@ import json
 import math
 import re
 from types import MappingProxyType
-from typing import Final, Mapping
+from typing import Final, Mapping, Protocol, cast
 import unicodedata
 
 from submission._qwen38_stage1.typed_state import StateItem, TypedStateLedger
@@ -39,6 +39,7 @@ MAX_TREE_NODES: Final = 1_000_000
 MAX_ACTIONS: Final = 32
 MAX_RECEIPTS_PER_TURN: Final = 12
 MAX_STRING: Final = 512
+_MAPPING_PROXY_TYPE: Final = type(MappingProxyType({}))
 
 ATTEMPT_STATUSES: Final = frozenset(
     {
@@ -251,6 +252,12 @@ class _InvalidEvidence(ValueError):
     pass
 
 
+class RegistryVerifier(Protocol):
+    """Narrow, domain-fixed, one-use registry authentication capability."""
+
+    def verify_registry(self, registry: object) -> str | None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class MissingResponseComparison:
     candidate_missing: int
@@ -289,6 +296,28 @@ class AdoptionReport:
     missing_response_comparison: MissingResponseComparison
     gates: Mapping[str, bool]
     passed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateAdoptionReport:
+    """One authenticated session/game's candidate-local integer projection."""
+
+    valid: bool
+    validation_errors: tuple[str, ...]
+    session_id: str
+    game_id: str
+    session_seal_sha256: str
+    attempt_count: int
+    finalized_turn_count: int
+    eligible_turns: int
+    useful_turns: int
+    eligible_turn_ids: tuple[str, ...]
+    eligible_completion_order: tuple[tuple[int, str], ...]
+    direct_useful_turn_ids: tuple[str, ...]
+    retrospective_useful_turn_ids: tuple[str, ...]
+    useful_turn_ids: tuple[str, ...]
+    counters: Mapping[str, int]
+    local_gates: Mapping[str, bool]
 
 
 @dataclass(frozen=True, slots=True)
@@ -512,6 +541,28 @@ def _invalid(error: object) -> AdoptionReport:
         missing_response_comparison=_empty_comparison(),
         gates=MappingProxyType({}),
         passed=False,
+    )
+
+
+def _invalid_candidate(error: object) -> CandidateAdoptionReport:
+    message = str(error) if isinstance(error, (_InvalidEvidence, str)) else type(error).__name__
+    return CandidateAdoptionReport(
+        valid=False,
+        validation_errors=(message or "invalid evidence",),
+        session_id="",
+        game_id="",
+        session_seal_sha256="",
+        attempt_count=0,
+        finalized_turn_count=0,
+        eligible_turns=0,
+        useful_turns=0,
+        eligible_turn_ids=(),
+        eligible_completion_order=(),
+        direct_useful_turn_ids=(),
+        retrospective_useful_turn_ids=(),
+        useful_turn_ids=(),
+        counters=MappingProxyType(_counts_template()),
+        local_gates=MappingProxyType({}),
     )
 
 
@@ -1087,6 +1138,56 @@ def _parse_registry(
     )
     if not hmac.compare_digest(supplied_mac, expected_mac):
         raise _InvalidEvidence("issued receipt registry authentication failed")
+    return _parse_registry_records(data)
+
+
+def _parse_registry_with_verifier(
+    value: object, registry_verifier: object
+) -> tuple[
+    tuple[_Receipt, ...],
+    tuple[_ActionOutcome, ...],
+    tuple[_EngineEvent, ...],
+    str,
+]:
+    _bounded_tree(value)
+    data = _keys(value, _REGISTRY_KEYS, "issued_receipt_registry")
+    if _integer(data["schema_version"], "issued_receipt_registry.schema_version") != SCHEMA_VERSION:
+        raise _InvalidEvidence("issued receipt registry schema is unsupported")
+    if data["authority"] != RECEIPT_AUTHORITY or _integer(
+        data["authority_version"], "issued_receipt_registry.authority_version"
+    ) != RECEIPT_AUTHORITY_VERSION:
+        raise _InvalidEvidence("issued receipt registry authority is untrusted")
+    _digest_text(data["registry_mac"], "issued_receipt_registry.registry_mac")
+    try:
+        if type(registry_verifier) is bytes:
+            raise TypeError
+        verify = getattr(registry_verifier, "verify_registry", None)
+        if not callable(verify):
+            raise TypeError
+        session_seal_sha256 = verify(value)
+        if (
+            type(session_seal_sha256) is not str
+            or _DIGEST_RE.fullmatch(session_seal_sha256) is None
+        ):
+            raise TypeError
+    except BaseException:
+        raise _InvalidEvidence(
+            "candidate registry verification unavailable"
+        ) from None
+    query_receipts, action_outcomes, engine_events = _parse_registry_records(data)
+    return (
+        query_receipts,
+        action_outcomes,
+        engine_events,
+        session_seal_sha256,
+    )
+
+
+def _parse_registry_records(
+    data: Mapping[str, object],
+) -> tuple[
+    tuple[_Receipt, ...], tuple[_ActionOutcome, ...], tuple[_EngineEvent, ...]
+]:
     query_receipts = _parse_list(
         data["query_receipts"],
         "issued_receipt_registry.query_receipts",
@@ -1507,30 +1608,45 @@ def _malformed(counts: Mapping[str, int]) -> int:
     return sum(counts[key] for key in ("malformed_args", "invalid_python", "unknown_tools", "schema_rejections"))
 
 
-def evaluate_adoption(
+def _evaluate_projection(
     attempt_events: object,
     finalized_turn_events: object,
     issued_receipt_registry: object,
     evidence_owners: object,
-    control_attempt_events: object,
-    receipt_verifier_key: object,
-) -> AdoptionReport:
-    """Validate all authorities and project causal adoption without raising.
-
-    ``receipt_verifier_key`` is an exact 32-byte in-memory authority.  It is
-    used only for HMAC verification during this call and is never copied into
-    an event, report, error, artifact, or module-level value.
-    """
+    control_attempt_events: object | None,
+    registry_authority: object,
+    *,
+    candidate_only: bool,
+) -> AdoptionReport | CandidateAdoptionReport:
 
     try:
         attempts = _parse_list(attempt_events, "attempt_events", _parse_attempt, MAX_EVENTS)
         turns = _parse_list(finalized_turn_events, "finalized_turn_events", _parse_turn, MAX_EVENTS)
-        receipts, action_outcomes, engine_events = _parse_registry(
-            issued_receipt_registry, receipt_verifier_key
-        )
-        control_attempts = _parse_list(control_attempt_events, "control_attempt_events", _parse_attempt, MAX_EVENTS)
+        if candidate_only:
+            (
+                receipts,
+                action_outcomes,
+                engine_events,
+                session_seal_sha256,
+            ) = _parse_registry_with_verifier(issued_receipt_registry, registry_authority)
+            control_attempts: tuple[object, ...] = ()
+        else:
+            receipts, action_outcomes, engine_events = _parse_registry(
+                issued_receipt_registry, registry_authority
+            )
+            session_seal_sha256 = ""
+            control_attempts = _parse_list(
+                control_attempt_events,
+                "control_attempt_events",
+                _parse_attempt,
+                MAX_EVENTS,
+            )
         owners = _parse_owners(evidence_owners)
-        if not attempts or not turns or not control_attempts:
+        if not attempts or not turns or (not candidate_only and not control_attempts):
+            if candidate_only:
+                raise _InvalidEvidence(
+                    "candidate attempts and finalized turns must be nonempty"
+                )
             raise _InvalidEvidence("candidate attempts, finalized turns, and control attempts must be nonempty")
         session_games = _bind_sessions(
             attempts,
@@ -1540,9 +1656,16 @@ def evaluate_adoption(
             engine_events,
             owners=owners,
         )
-        _bind_sessions(control_attempts, owners={})
+        if candidate_only:
+            if len(session_games) != 1 or len(set(session_games.values())) != 1:
+                raise _InvalidEvidence(
+                    "candidate projection requires exactly one session and one game"
+                )
+        else:
+            _bind_sessions(control_attempts, owners={})
         candidate_groups = _validate_attempt_order(attempts, "attempt_events")
-        _validate_attempt_order(control_attempts, "control_attempt_events")
+        if not candidate_only:
+            _validate_attempt_order(control_attempts, "control_attempt_events")
         _validate_turn_attempt_binding(turns, candidate_groups)
         receipt_by_id: dict[str, _Receipt] = {}
         issued_sequences: set[int] = set()
@@ -1577,7 +1700,7 @@ def evaluate_adoption(
             issued_sequences.add(event.issued_sequence)
 
         candidate_counts = _attempt_counts(attempts, turns)
-        control_counts = _attempt_counts(control_attempts)
+        control_counts = _attempt_counts(control_attempts) if not candidate_only else None
         used_receipts: set[str] = set()
         used_outcomes: set[str] = set()
         used_engine_events: set[str] = set()
@@ -1916,12 +2039,57 @@ def evaluate_adoption(
         useful_ids = (direct | retrospective) & eligible_ids
         eligible_count = len(eligible_ids)
         useful_count = len(useful_ids)
+        malformed_candidate = _malformed(candidate_counts)
+        if candidate_only:
+            session_id, game_id = next(iter(session_games.items()))
+            local_gates = {
+                "overall_usefulness": eligible_count > 0
+                and 5 * useful_count >= 4 * eligible_count,
+                "per_game_usefulness": all(
+                    len(turn_ids) < 10
+                    or 10 * sum(turn_id in useful_ids for turn_id in turn_ids)
+                    >= 7 * len(turn_ids)
+                    for turn_ids in eligible_by_game.values()
+                ),
+                "early_usefulness": all(
+                    len(turn_ids) < 3
+                    or any(turn_id in useful_ids for turn_id in turn_ids[:3])
+                    for turn_ids in eligible_by_game.values()
+                ),
+            }
+            eligible_completion_order = tuple(
+                sorted(
+                    (turn.completion_sequence, turn.display_id)
+                    for turn in turns
+                    if turn.eligible
+                )
+            )
+            return CandidateAdoptionReport(
+                valid=True,
+                validation_errors=(),
+                session_id=session_id,
+                game_id=game_id,
+                session_seal_sha256=session_seal_sha256,
+                attempt_count=len(attempts),
+                finalized_turn_count=len(turns),
+                eligible_turns=eligible_count,
+                useful_turns=useful_count,
+                eligible_turn_ids=tuple(sorted(eligible_ids)),
+                eligible_completion_order=eligible_completion_order,
+                direct_useful_turn_ids=tuple(sorted(direct & eligible_ids)),
+                retrospective_useful_turn_ids=tuple(
+                    sorted(retrospective & eligible_ids)
+                ),
+                useful_turn_ids=tuple(sorted(useful_ids)),
+                counters=MappingProxyType(candidate_counts),
+                local_gates=MappingProxyType(local_gates),
+            )
         overall = useful_count / eligible_count if eligible_count else 0.0
         per_game = {
             game: sum(turn_id in useful_ids for turn_id in turn_ids) / len(turn_ids)
             for game, turn_ids in sorted(eligible_by_game.items())
         }
-        malformed_candidate = _malformed(candidate_counts)
+        assert control_counts is not None
         malformed_control = _malformed(control_counts)
         comparison = _compare(candidate_counts, control_counts)
         gates = {
@@ -1958,7 +2126,344 @@ def evaluate_adoption(
             passed=all(gates.values()),
         )
     except Exception as error:  # all supported evidence values are a total boundary
-        return _invalid(error)
+        return _invalid_candidate(error) if candidate_only else _invalid(error)
 
 
-__all__ = ["AdoptionReport", "MissingResponseComparison", "evaluate_adoption"]
+def evaluate_candidate_adoption(
+    attempt_events: object,
+    finalized_turn_events: object,
+    issued_receipt_registry: object,
+    evidence_owners: object,
+    registry_verifier: object,
+) -> CandidateAdoptionReport:
+    """Project one authenticated candidate session/game without comparison."""
+
+    return cast(
+        CandidateAdoptionReport,
+        _evaluate_projection(
+            attempt_events,
+            finalized_turn_events,
+            issued_receipt_registry,
+            evidence_owners,
+            None,
+            registry_verifier,
+            candidate_only=True,
+        ),
+    )
+
+
+def evaluate_adoption(
+    attempt_events: object,
+    finalized_turn_events: object,
+    issued_receipt_registry: object,
+    evidence_owners: object,
+    control_attempt_events: object,
+    receipt_verifier_key: object,
+) -> AdoptionReport:
+    """Validate all authorities and project causal adoption without raising.
+
+    ``receipt_verifier_key`` is an exact 32-byte in-memory authority.  It is
+    used only for HMAC verification during this call and is never copied into
+    an event, report, error, artifact, or module-level value.
+    """
+
+    return cast(
+        AdoptionReport,
+        _evaluate_projection(
+            attempt_events,
+            finalized_turn_events,
+            issued_receipt_registry,
+            evidence_owners,
+            control_attempt_events,
+            receipt_verifier_key,
+            candidate_only=False,
+        ),
+    )
+
+
+_CANDIDATE_GATE_KEYS: Final = frozenset(
+    {
+        "overall_usefulness",
+        "per_game_usefulness",
+        "early_usefulness",
+    }
+)
+
+
+def _validated_candidate_report(report: object) -> CandidateAdoptionReport:
+    if type(report) is not CandidateAdoptionReport or not report.valid:
+        raise ValueError("candidate report is unavailable")
+    if report.validation_errors:
+        raise ValueError("candidate report is inconsistent")
+    if (
+        type(report.session_id) is not str
+        or type(report.game_id) is not str
+        or _ID_RE.fullmatch(report.session_id) is None
+        or _ID_RE.fullmatch(report.game_id) is None
+    ):
+        raise ValueError("candidate report identity is invalid")
+    if (
+        type(report.session_seal_sha256) is not str
+        or _DIGEST_RE.fullmatch(report.session_seal_sha256) is None
+    ):
+        raise ValueError("candidate report seal digest is invalid")
+    counts = (
+        report.attempt_count,
+        report.finalized_turn_count,
+        report.eligible_turns,
+        report.useful_turns,
+    )
+    if any(
+        type(value) is not int or value < 0 or value > MAX_EVENTS
+        for value in counts
+    ):
+        raise ValueError("candidate report counts are invalid")
+    if not (
+        report.useful_turns
+        <= report.eligible_turns
+        <= report.finalized_turn_count
+        <= report.attempt_count
+    ):
+        raise ValueError("candidate report counts are inconsistent")
+    if (
+        type(report.counters) not in (dict, _MAPPING_PROXY_TYPE)
+        or set(report.counters) != set(_counts_template())
+        or any(type(key) is not str for key in report.counters)
+        or any(
+            type(value) is not int or value < 0
+            for value in report.counters.values()
+        )
+    ):
+        raise ValueError("candidate report counters are invalid")
+    if report.attempt_count != (
+        report.counters["raw_responses"] + report.counters["request_errors"]
+    ):
+        raise ValueError("candidate report attempt accounting is inconsistent")
+    if report.eligible_turns != (
+        report.finalized_turn_count - report.counters["actionless_turns"]
+    ):
+        raise ValueError("candidate report eligibility accounting is inconsistent")
+    if sum(
+        report.counters[key]
+        for key in (
+            "missing_tool_calls",
+            "malformed_args",
+            "invalid_python",
+            "unknown_tools",
+            "schema_rejections",
+        )
+    ) > report.counters["raw_responses"]:
+        raise ValueError("candidate report outcome counters are inconsistent")
+    if (
+        report.counters["markup_recoveries"]
+        + report.counters["invalid_markup_calls"]
+        > report.counters["raw_responses"]
+    ):
+        raise ValueError("candidate report markup counters are inconsistent")
+    if report.counters["context_retries"] > report.attempt_count:
+        raise ValueError("candidate report retry counter is inconsistent")
+    if (
+        set(report.local_gates) != _CANDIDATE_GATE_KEYS
+        or any(type(key) is not str for key in report.local_gates)
+        or any(type(value) is not bool for value in report.local_gates.values())
+    ):
+        raise ValueError("candidate report gates are invalid")
+    if type(report.local_gates) not in (dict, _MAPPING_PROXY_TYPE):
+        raise ValueError("candidate report gates are invalid")
+    id_groups = (
+        report.eligible_turn_ids,
+        report.direct_useful_turn_ids,
+        report.retrospective_useful_turn_ids,
+        report.useful_turn_ids,
+    )
+    prefix = f"{report.session_id}:"
+
+    def exact_turn_id(item: object) -> bool:
+        if type(item) is not str or not item.startswith(prefix):
+            return False
+        suffix = item[len(prefix) :]
+        return (
+            bool(suffix)
+            and suffix.isascii()
+            and suffix.isdigit()
+            and str(int(suffix)) == suffix
+        )
+
+    if any(
+        type(group) is not tuple
+        or tuple(sorted(set(group))) != group
+        or any(not exact_turn_id(item) for item in group)
+        for group in id_groups
+    ):
+        raise ValueError("candidate report turn IDs are invalid")
+    eligible = set(report.eligible_turn_ids)
+    direct = set(report.direct_useful_turn_ids)
+    retrospective = set(report.retrospective_useful_turn_ids)
+    useful = set(report.useful_turn_ids)
+    if (
+        len(eligible) != report.eligible_turns
+        or len(useful) != report.useful_turns
+        or useful != (direct | retrospective)
+        or not useful <= eligible
+    ):
+        raise ValueError("candidate report usefulness is inconsistent")
+    completion_order = report.eligible_completion_order
+    if (
+        type(completion_order) is not tuple
+        or len(completion_order) != report.eligible_turns
+        or any(
+            type(pair) is not tuple
+            or len(pair) != 2
+            or type(pair[0]) is not int
+            or pair[0] < 0
+            or not exact_turn_id(pair[1])
+            for pair in completion_order
+        )
+        or completion_order != tuple(sorted(completion_order))
+        or len({pair[0] for pair in completion_order}) != len(completion_order)
+        or {pair[1] for pair in completion_order} != eligible
+    ):
+        raise ValueError("candidate report completion order is invalid")
+    expected_gates = {
+        "overall_usefulness": report.eligible_turns > 0
+        and 5 * report.useful_turns >= 4 * report.eligible_turns,
+        "per_game_usefulness": report.eligible_turns < 10
+        or 10 * report.useful_turns >= 7 * report.eligible_turns,
+        "early_usefulness": report.eligible_turns < 3
+        or bool({pair[1] for pair in completion_order[:3]} & useful),
+    }
+    if dict(report.local_gates) != expected_gates:
+        raise ValueError("candidate report gates are inconsistent")
+    return report
+
+
+def aggregate_candidate_reports(reports: object) -> dict[str, object]:
+    """Create the deterministic, integer-authoritative signing projection."""
+
+    try:
+        values: list[CandidateAdoptionReport] = []
+        for report in reports:  # type: ignore[union-attr]
+            if len(values) >= MAX_EVENTS:
+                raise ValueError("candidate reports exceed their frozen bound")
+            values.append(_validated_candidate_report(report))
+    except TypeError as error:
+        raise ValueError("candidate reports must be iterable") from error
+    if not values:
+        raise ValueError("candidate reports must be nonempty")
+    session_ids = {report.session_id for report in values}
+    if len(session_ids) != len(values):
+        raise ValueError("candidate reports repeat a session")
+    seal_digests = {report.session_seal_sha256 for report in values}
+    if len(seal_digests) != len(values):
+        raise ValueError("candidate reports repeat a session seal digest")
+    all_completion_sequences = [
+        sequence
+        for report in values
+        for sequence, _ in report.eligible_completion_order
+    ]
+    if len(set(all_completion_sequences)) != len(all_completion_sequences):
+        raise ValueError("candidate reports repeat global completion sequences")
+    values.sort(key=lambda report: (report.game_id, report.session_id))
+    session_values = [
+        {
+            "session_id": report.session_id,
+            "game_id": report.game_id,
+            "session_seal_sha256": report.session_seal_sha256,
+        }
+        for report in values
+    ]
+    by_game: dict[str, list[CandidateAdoptionReport]] = {}
+    for report in values:
+        by_game.setdefault(report.game_id, []).append(report)
+    game_values: list[dict[str, object]] = []
+    for game_id in sorted(by_game):
+        game_reports = by_game[game_id]
+        eligible_turns = sum(report.eligible_turns for report in game_reports)
+        useful_turns = sum(report.useful_turns for report in game_reports)
+        useful_ids = {
+            item for report in game_reports for item in report.useful_turn_ids
+        }
+        completion_order = sorted(
+            pair
+            for report in game_reports
+            for pair in report.eligible_completion_order
+        )
+        game_values.append(
+            {
+                "game_id": game_id,
+                "eligible_turns": eligible_turns,
+                "useful_turns": useful_turns,
+                "local_gates": {
+                    "per_game_usefulness": eligible_turns < 10
+                    or 10 * useful_turns >= 7 * eligible_turns,
+                    "early_usefulness": eligible_turns < 3
+                    or bool(
+                        {turn_id for _, turn_id in completion_order[:3]}
+                        & useful_ids
+                    ),
+                },
+            }
+        )
+    totals = {
+        "attempts": sum(report.attempt_count for report in values),
+        "finalized_turns": sum(report.finalized_turn_count for report in values),
+        "eligible_turns": sum(report.eligible_turns for report in values),
+        "useful_turns": sum(report.useful_turns for report in values),
+        "counters": {
+            key: sum(report.counters[key] for report in values)
+            for key in _counts_template()
+        },
+    }
+    direct = sorted(
+        {item for report in values for item in report.direct_useful_turn_ids}
+    )
+    retrospective = sorted(
+        {
+            item
+            for report in values
+            for item in report.retrospective_useful_turn_ids
+        }
+    )
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "projection_type": "candidate_local",
+        "sessions": session_values,
+        "games": game_values,
+        "totals": totals,
+        "useful_turn_ids": {
+            "direct": direct,
+            "retrospective": retrospective,
+            "union": sorted(set(direct) | set(retrospective)),
+        },
+        "local_gates": {
+            "overall_usefulness": totals["eligible_turns"] > 0
+            and 5 * totals["useful_turns"] >= 4 * totals["eligible_turns"],
+            "per_game_usefulness": all(
+                game["local_gates"]["per_game_usefulness"]  # type: ignore[index]
+                for game in game_values
+            ),
+            "early_usefulness": all(
+                game["local_gates"]["early_usefulness"]  # type: ignore[index]
+                for game in game_values
+            ),
+        },
+    }
+
+
+class CandidateAdoptionEvaluator:
+    """Callable-friendly adapter for runtime dependency injection."""
+
+    evaluate_candidate_adoption = staticmethod(evaluate_candidate_adoption)
+    aggregate_candidate_reports = staticmethod(aggregate_candidate_reports)
+
+
+__all__ = [
+    "AdoptionReport",
+    "CandidateAdoptionEvaluator",
+    "CandidateAdoptionReport",
+    "MissingResponseComparison",
+    "RegistryVerifier",
+    "aggregate_candidate_reports",
+    "evaluate_adoption",
+    "evaluate_candidate_adoption",
+]

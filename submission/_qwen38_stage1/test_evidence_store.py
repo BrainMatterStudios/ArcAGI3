@@ -652,7 +652,7 @@ def test_stale_open_store_cannot_mutate_after_another_store_seals(tmp_path) -> N
     sealer.append_transition(_transition("UP"), [[2]])
     stale = EvidenceStore(root, "session-a")
     artifact = sealer.seal_and_close()
-    before = Path(artifact["path"]).read_bytes()
+    before = (root / artifact["path"]).read_bytes()
 
     rejected = stale.bind_roles({
         "schema_version": 1,
@@ -661,11 +661,11 @@ def test_stale_open_store_cannot_mutate_after_another_store_seals(tmp_path) -> N
     })
     stale.close()
 
-    after = Path(artifact["path"]).read_bytes()
+    after = (root / artifact["path"]).read_bytes()
     assert rejected.accepted is False and "sealed" in rejected.errors[0]
     assert after == before
     assert module.hashlib.sha256(after).hexdigest() == artifact["sha256"]
-    assert not Path(artifact["path"] + "-wal").exists()
+    assert not (root / (artifact["path"] + "-wal")).exists()
 
 
 def test_busy_checkpoint_leaves_store_unsealed_and_retryable(tmp_path) -> None:
@@ -683,7 +683,7 @@ def test_busy_checkpoint_leaves_store_unsealed_and_retryable(tmp_path) -> None:
     reader.rollback(); reader.close()
     assert store.append_transition(_transition("DOWN"), [[3]]).accepted
     artifact = store.seal_and_close()
-    assert module.hashlib.sha256(Path(artifact["path"]).read_bytes()).hexdigest() == artifact["sha256"]
+    assert module.hashlib.sha256((root / artifact["path"]).read_bytes()).hexdigest() == artifact["sha256"]
 
 
 def test_only_authenticated_engine_auto_reset_can_follow_game_over(tmp_path) -> None:
@@ -837,8 +837,8 @@ def test_capability_secret_is_absent_from_queries_repr_and_durable_artifacts(tmp
         copy.copy(receipt)
     assert store.finalize_batch(_finalization(receipt, declared_size=2)).accepted
     artifact = store.seal_and_close()
-    assert token not in Path(artifact["path"]).read_bytes()
-    assert receipt._token not in Path(artifact["path"]).read_bytes()
+    assert token not in (root / artifact["path"]).read_bytes()
+    assert receipt._token not in (root / artifact["path"]).read_bytes()
     assert token.hex() not in json.dumps(artifact)
     assert receipt._token.hex() not in json.dumps(artifact)
 
@@ -897,7 +897,7 @@ def test_finalized_partial_batch_can_be_sealed_and_tampering_is_detected(tmp_pat
     )
     assert store.finalize_batch(request).accepted
     artifact = store.seal_and_close()
-    assert module.hashlib.sha256(Path(artifact["path"]).read_bytes()).hexdigest() == artifact["sha256"]
+    assert module.hashlib.sha256((root / artifact["path"]).read_bytes()).hexdigest() == artifact["sha256"]
 
     # The external seal is authoritative even if SQLite's append-only trigger is bypassed.
     connection = module.sqlite3.connect(root / "evidence.sqlite3")
@@ -959,6 +959,85 @@ def test_finalization_receipt_becomes_stale_after_any_revision_change(tmp_path) 
         store, started.batch_capability, snapshot_revision=2
     )
     assert store.finalize_batch(current).accepted
+
+
+def test_recovery_authority_is_mutable_owned_and_destroyed_on_close(tmp_path) -> None:
+    supplied = bytearray(b"r" * 32)
+    store = EvidenceStore(tmp_path / "evidence", "session-a", recovery_key=supplied)
+    owned = store._recovery_key
+
+    assert type(owned) is bytearray
+    assert owned is not supplied
+    store.close()
+
+    assert owned == bytearray(32)
+    assert store._recovery_key is None
+
+
+def test_seal_destroys_recovery_authority_and_forgets_batch_capability(tmp_path) -> None:
+    store = EvidenceStore(tmp_path / "evidence", "session-a")
+    store.record_initial_frame([[1]], _initial())
+    started = store.append_transition(_transition("UP"), [[2]])
+    assert started.accepted
+    owned = store._recovery_key
+
+    store.seal()
+
+    assert owned == bytearray(32)
+    assert store._recovery_key is None
+
+
+def test_constructor_audit_failure_wipes_owned_recovery_authority(
+    tmp_path, monkeypatch
+) -> None:
+    captured: dict[str, object] = {}
+    original_destroy = module.EvidenceStore._destroy_recovery_authority
+
+    def record_destroy(self):
+        captured["owned"] = self._recovery_key
+        original_destroy(self)
+
+    monkeypatch.setattr(module.EvidenceStore, "_destroy_recovery_authority", record_destroy)
+    monkeypatch.setattr(
+        module.EvidenceStore,
+        "_audit_database",
+        lambda self: (_ for _ in ()).throw(ValueError("audit failed")),
+    )
+
+    with pytest.raises(ValueError, match="audit failed"):
+        EvidenceStore(
+            tmp_path / "evidence",
+            "session-a",
+            recovery_key=bytearray(b"r" * 32),
+        )
+
+    assert captured["owned"] == bytearray(32)
+
+
+def test_seal_receipt_recovery_return_still_destroys_authority(
+    tmp_path, monkeypatch
+) -> None:
+    store = EvidenceStore(tmp_path / "evidence", "session-a")
+    store.record_initial_frame([[1]], _initial())
+    owned = store._recovery_key
+    original_read = store._read_seal_receipt
+    calls = 0
+
+    def fail_first_read():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("post-publication read failed")
+        return original_read()
+
+    monkeypatch.setattr(module.EvidenceStore, "_read_seal_receipt", lambda self: fail_first_read())
+
+    receipt = store.seal()
+
+    assert receipt["path"] == "evidence.sqlite3"
+    assert calls == 2
+    assert owned == bytearray(32)
+    assert store._recovery_key is None
 
 
 def test_identical_independent_roots_cannot_cross_replay_finalization_receipts(tmp_path) -> None:

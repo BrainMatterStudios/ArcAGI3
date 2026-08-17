@@ -122,7 +122,7 @@ Commit: `feat(qwen38): precommit arm signing identities`
 - Modify: `submission/_qwen38_stage1/evidence_store.py`
 
 **Interfaces:**
-- Produces: `evaluate_candidate_adoption(attempts, turns, registry, owners, verifier_key) -> CandidateAdoptionReport`
+- Produces: `evaluate_candidate_adoption(attempts, turns, registry, owners, registry_verifier) -> CandidateAdoptionReport`
 - Produces: `aggregate_candidate_reports(reports) -> CandidateAdoptionProjection`
 - Produces: `project_sealed_sessions(evaluator) -> dict[str, object]` on the installed Stage 1 context
 - Retains: `evaluate_adoption(...)` as a compatibility composition over candidate projection plus control comparison
@@ -187,18 +187,41 @@ is computed.
 - Runtime `evaluate_candidate_adoption` is a total/no-raise evidence validator
   and receives a narrow `RegistryVerifier`, not key bytes. The legacy public
   `evaluate_adoption(..., receipt_verifier_key: bytes)` signature and exact
-  output/error precedence remain observationally compatible.
+  output/error precedence remain observationally compatible. The evaluator
+  validates the bounded exact outer registry/schema/authority/MAC shape before
+  invoking the capability exactly once. `RegistryVerifier.verify_registry`
+  returns the exact built-in lowercase 64-hex SHA-256 of the authenticated
+  sealed manifest on success or `None`; an invalid return or any verifier
+  `BaseException` totalizes to one generic non-secret invalid report.
 - Candidate reports and aggregate projections are integer-authoritative. Rates
   are never averaged. Overall usefulness is `eligible > 0 and 5*useful >=
   4*eligible`; per-game usefulness is `eligible < 10 or 10*useful >=
   7*eligible`; early usefulness is `eligible < 3` or at least one of the first
-  three eligible turns is useful. Direct/retrospective overlap counts once.
-- The signing-ready projection contains only exact candidate-local sessions,
-  games, totals/counters, useful-turn IDs, and local gates. It has no `passed`,
-  control, noninferiority, comparative-malformed field, floats, secrets,
-  dataclasses, tuples, sets, mapping proxies, paths, or bytes. Sessions sort by
+  three eligible turns by authenticated `completion_sequence` is useful.
+  Completion sequences are globally unique across aggregated reports;
+  direct/retrospective overlap counts once.
+- Each valid candidate report carries its authenticated
+  `session_seal_sha256` and an internal exact ordered tuple of
+  `(completion_sequence, display_id)` for eligible turns. Report invariants
+  require `attempts == raw_responses + request_errors`, `eligible == finalized
+  - actionless`, and `useful <= eligible <= finalized <= attempts <=
+  MAX_EVENTS`, with exact built-in canonical IDs. The sum of missing-tool,
+  malformed-args, invalid-Python, unknown-tool, and schema-rejection counters
+  cannot exceed raw responses; markup recoveries plus invalid markup calls
+  cannot exceed raw responses; context retries cannot exceed attempts.
+- The signing-ready projection has the exact top-level keys `schema_version`,
+  `projection_type` (`candidate_local`), `sessions`, `games`, `totals`,
+  `useful_turn_ids`, and `local_gates`. Session entries contain only
+  `session_id`, `game_id`, and `session_seal_sha256`; game entries contain only
+  `game_id`, integer `eligible_turns`, integer `useful_turns`, and the
+  per-game/early local gates. `totals` contains attempts, finalized/eligible/
+  useful turns, and the integer counters. Useful IDs contain only `direct`,
+  `retrospective`, and `union`; top-level local gates contain exactly overall,
+  per-game, and early usefulness. There is no candidate-malformed gate,
+  `passed`, control, noninferiority, comparative field, float, secret,
+  dataclass, tuple, set, mapping proxy, path, or bytes. Sessions sort by
   `(game_id, session_id)`, games by game ID, IDs lexicographically; canonical
-  encode/decode must reproduce the exact value.
+  encode/decode and report permutations reproduce the exact value and bytes.
 - The bounded guarantee is live-run path/inode binding inside one POSIX owner
   process. A perfect offline copy cannot be distinguished without an external
   path anchor; Task 4 therefore authenticates logical runtime identity while

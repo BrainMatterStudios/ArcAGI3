@@ -13,11 +13,16 @@ from pathlib import Path
 import sqlite3
 import struct
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
 
-from offkaggle.stage1_adoption import evaluate_adoption
+from offkaggle.stage1_adoption import (
+    CandidateAdoptionEvaluator,
+    evaluate_adoption,
+    evaluate_candidate_adoption,
+)
 
 
 class _Dispatch:
@@ -845,8 +850,8 @@ def test_play_records_and_seals_unique_append_only_session_artifacts(tmp_path: P
     for root in roots:
         manifest = json.loads((root / "manifest.json").read_text())
         assert manifest["status"] == "sealed"
-        assert manifest["transition_count"] == 1
-        assert manifest["event_count"] >= 3
+        assert manifest["session_seal_payload"]["transition_count"] == 1
+        assert manifest["session_seal_payload"]["event_count"] >= 3
         assert (root / "evidence" / "evidence.sqlite3").is_file()
         with sqlite3.connect(root / "evidence" / "evidence.sqlite3") as connection:
             assert connection.execute("SELECT COUNT(*) FROM transitions").fetchone()[0] == 1
@@ -994,8 +999,7 @@ def test_game_over_then_authenticated_auto_reset_records_cleanup(tmp_path: Path)
         session.play()
 
     root = session._stage1_artifact_dir
-    manifest = json.loads((root / "manifest.json").read_text())
-    assert manifest["status"] == "invalid"
+    assert json.loads((root / "INVALID").read_text())["status"] == "invalid"
     events = [json.loads(line) for line in (root / "events.jsonl").read_text().splitlines()]
     outcomes = [event["payload"] for event in events if event["event_type"] == "action_outcome"]
     assert [outcome["action_origin"] for outcome in outcomes] == ["model"]
@@ -1196,8 +1200,7 @@ def test_model_free_direct_action_fails_closed_before_engine_mutation(tmp_path: 
         session.play()
 
     assert Session.calls == 0
-    manifest = json.loads((session._stage1_artifact_dir / "manifest.json").read_text())
-    assert manifest["status"] == "invalid"
+    assert json.loads((session._stage1_artifact_dir / "INVALID").read_text())["status"] == "invalid"
 
 
 @pytest.mark.parametrize("failed_event", ["action_outcome", "clear_level"])
@@ -1271,9 +1274,7 @@ def test_post_action_event_failure_invalidates_instead_of_claiming_rollback(
 
     assert Session.calls == 1
     assert session.grid == [[1]]
-    manifest = json.loads((session._stage1_artifact_dir / "manifest.json").read_text())
-    assert manifest["status"] == "invalid"
-    assert manifest["transition_count"] == 1
+    assert json.loads((session._stage1_artifact_dir / "INVALID").read_text())["status"] == "invalid"
 
 
 def test_pinned_child_sandbox_exposes_recursively_readonly_agent_state(monkeypatch) -> None:
@@ -1672,7 +1673,8 @@ def test_host_grounded_precondition_query_earns_direct_and_retrospective_credit(
     state.artifact_dir = tmp_path / "artifacts"
     state.artifact_dir.mkdir()
     state.registry_path = state.artifact_dir / "issued_receipt_registry.json"
-    state.verifier_key = hashlib.sha256(b"memory-only-test-key").digest()
+    test_secret = hashlib.sha256(b"memory-only-test-key").digest()
+    state.authority = module.LiveHmacAuthority(test_secret)
     state.evidence = module.EvidenceStore(tmp_path / "evidence", state.session_id)
     state.evidence.record_initial_frame(
         [[1]],
@@ -1838,8 +1840,8 @@ def test_host_grounded_precondition_query_earns_direct_and_retrospective_credit(
     assert receipt["result_payload"]["role"] == "action"
     assert "verifier" not in json.dumps(causal).lower()
     registry_bytes = state.registry_path.read_bytes()
-    assert state.verifier_key not in registry_bytes
-    assert state.verifier_key.hex().encode() not in registry_bytes
+    assert test_secret not in registry_bytes
+    assert test_secret.hex().encode() not in registry_bytes
 
     def attempt(turn_id, attempt_index, request, response):
         return {
@@ -1923,13 +1925,25 @@ def test_host_grounded_precondition_query_earns_direct_and_retrospective_credit(
         {"transition_index": 1, "session_id": state.session_id, "game_id": state.game_id},
         {"transition_index": 2, "session_id": state.session_id, "game_id": state.game_id},
     ]
-    report = evaluate_adoption(
+    seal_payload = {"schema_version": 1, "artifacts": []}
+    seal = state.authority.seal_session(seal_payload)
+    assert state.authority.verify_session_seal(seal_payload, seal)
+    session_seal_sha256 = hashlib.sha256(b"isolated-session-seal").hexdigest()
+    assert (
+        state.authority.verify_registry(registry, session_seal_sha256)
+        == session_seal_sha256
+    )
+    registry_verifier = module._RegistryVerifier(
+        hashlib.sha256(module._json_bytes(registry)).hexdigest(),
+        session_seal_sha256,
+        module._REGISTRY_VERIFIER_GUARD,
+    )
+    report = evaluate_candidate_adoption(
         attempts,
         [turn0, turn1, turn2],
         registry,
         owners,
-        attempts,
-        state.verifier_key,
+        registry_verifier,
     )
 
     assert report.valid, report.validation_errors
@@ -2213,14 +2227,8 @@ def test_live_pinned_adapter_seals_reachable_action_role_receipt_and_scores_it(
 
     root = session._stage1_artifact_dir
     loaded = module.load_sealed_adoption_artifacts(root)
-    verifier_key = session.analyzer._stage1_session_state.verifier_key
-    report = evaluate_adoption(
-        loaded["attempts"],
-        loaded["turns"],
-        loaded["registry"],
-        loaded["evidence_owners"],
-        loaded["attempts"],
-        verifier_key,
+    projection = Session._qwen38_stage1_context_holder.project_sealed_sessions(
+        CandidateAdoptionEvaluator()
     )
     query_payload = session.analyzer.tool_payloads[2]["result"]
     reset_query_payload = session.analyzer.tool_payloads[6]["result"]
@@ -2228,10 +2236,9 @@ def test_live_pinned_adapter_seals_reachable_action_role_receipt_and_scores_it(
     assert query_payload["ok"] is True and query_payload["receipt_id"]
     assert reset_query_payload["ok"] is True and reset_query_payload["receipt_id"] is None
     assert loaded["registry"]["query_receipts"][0]["result_payload"]["role"] == "action"
-    assert report.valid, report.validation_errors
     session_id = session.analyzer._stage1_session_state.session_id
-    assert report.direct_useful_turn_ids == (f"{session_id}:2",)
-    assert report.retrospective_useful_turn_ids == (f"{session_id}:1",)
+    assert projection["useful_turn_ids"]["direct"] == [f"{session_id}:2"]
+    assert projection["useful_turn_ids"]["retrospective"] == [f"{session_id}:1"]
 
 
 def test_game_over_and_engine_auto_reset_transitions_stay_public_but_noncausal(
@@ -3103,8 +3110,7 @@ def test_batch_finalization_event_oserror_forces_invalid_manifest(
 
     session.play()
 
-    manifest = json.loads((session._stage1_artifact_dir / "manifest.json").read_text())
-    assert manifest["status"] == "invalid"
+    assert json.loads((session._stage1_artifact_dir / "INVALID").read_text())["status"] == "invalid"
 
 
 def test_sealed_adoption_artifacts_are_exact_and_evaluator_consumable(tmp_path: Path) -> None:
@@ -3187,11 +3193,7 @@ def test_sealed_adoption_artifacts_are_exact_and_evaluator_consumable(tmp_path: 
     turns = [json.loads(line) for line in (root / "turns.jsonl").read_text().splitlines()]
     registry = json.loads((root / "issued_receipt_registry.json").read_text())
     owners = json.loads((root / "evidence_owners.json").read_text())
-    verifier_key = session.analyzer._stage1_session_state.verifier_key
 
-    report = evaluate_adoption(attempts, turns, registry, owners, attempts, verifier_key)
-
-    assert report.valid, report.validation_errors
     assert turns[0]["accepted_update"] == update
     assert turns[0]["accepted_attempt_index"] == 0
     assert turns[0]["action_attempt_index"] == 0
@@ -3205,7 +3207,6 @@ def test_sealed_adoption_artifacts_are_exact_and_evaluator_consumable(tmp_path: 
     assert turns[0]["terminal"] is False
     assert registry["query_receipts"] == []
     assert len(registry["action_outcomes"]) == 1
-    assert report.direct_useful_turn_ids == ()
     assert "verifier" not in json.dumps(json.loads((root / "manifest.json").read_text())).lower()
 
     distinct = json.loads(json.dumps(update))
@@ -3220,20 +3221,14 @@ def test_sealed_adoption_artifacts_are_exact_and_evaluator_consumable(tmp_path: 
     second_turns = [
         json.loads(line) for line in (second_root / "turns.jsonl").read_text().splitlines()
     ]
-    second_attempts = [
-        json.loads(line) for line in (second_root / "attempts.jsonl").read_text().splitlines()
-    ]
-    second_report = evaluate_adoption(
-        second_attempts,
-        second_turns,
-        json.loads((second_root / "issued_receipt_registry.json").read_text()),
-        json.loads((second_root / "evidence_owners.json").read_text()),
-        second_attempts,
-        second.analyzer._stage1_session_state.verifier_key,
-    )
-    assert second_report.valid, second_report.validation_errors
     assert second_turns[0]["accepted_update"] == distinct
     assert turns[0]["accepted_update"] != second_turns[0]["accepted_update"]
+
+    projection = Session._qwen38_stage1_context_holder.project_sealed_sessions(
+        CandidateAdoptionEvaluator()
+    )
+    assert len(projection["sessions"]) == 2
+    assert projection["useful_turn_ids"]["direct"] == []
 
     loaded = module.load_sealed_adoption_artifacts(root)
     assert loaded["turns"] == turns
@@ -3331,16 +3326,11 @@ def test_game_over_turn_waits_for_real_auto_reset_and_sealed_trace_replays(
     registry = json.loads((root / "issued_receipt_registry.json").read_text())
     owners = json.loads((root / "evidence_owners.json").read_text())
 
-    report = evaluate_adoption(
-        attempts,
-        turns,
-        registry,
-        owners,
-        attempts,
-        session.analyzer._stage1_session_state.verifier_key,
+    projection = Session._qwen38_stage1_context_holder.project_sealed_sessions(
+        CandidateAdoptionEvaluator()
     )
 
-    assert report.valid, report.validation_errors
+    assert len(projection["sessions"]) == 1
     assert session.reset_count == 1
     assert turns[0]["terminal"] is True
     assert turns[0]["lifecycle_events"][0]["reason"] == "engine_auto_reset"
@@ -3479,17 +3469,444 @@ def test_action_then_sandbox_raise_commits_shadow_and_records_exact_failure(
     events = [json.loads(line) for line in state.event_path.read_text().splitlines()]
     assert any(event["event_type"] == "execution_failure" for event in events)
     root = session._stage1_artifact_dir
-    turns = [json.loads(line) for line in (root / "turns.jsonl").read_text().splitlines()]
-    report = evaluate_adoption(
-        attempts,
-        turns,
-        json.loads((root / "issued_receipt_registry.json").read_text()),
-        json.loads((root / "evidence_owners.json").read_text()),
-        attempts,
-        state.verifier_key,
+    assert json.loads((root / "INVALID").read_text())["status"] == "invalid"
+
+
+def _sealed_projection_fixture(module, tmp_path: Path):
+    holder = _transaction_modules()
+
+    class Session:
+        def __init__(self, state_path: Path) -> None:
+            self.state_path = state_path
+            self.grid = [[0]]
+
+        def current_frame(self):
+            return SimpleNamespace(grid=self.grid, level=1)
+
+        def play(self):
+            return "played"
+
+        def _execute_action(self, action, **kwargs):
+            raise AssertionError("fixture executes no actions")
+
+        def _execute_auto_reset(self):
+            raise AssertionError("fixture executes no reset")
+
+        def step_env(self, arguments):
+            raise AssertionError("fixture executes no batch")
+
+    holder["solver"]._HarnessGameSession = Session
+    module.install(
+        enabled=True,
+        tool_agent_module=holder["tool_agent"],
+        solver_module=holder["solver"],
+        sandbox_module=holder["sandbox"],
+        artifact_root=tmp_path / "artifacts",
     )
-    assert report.valid, report.validation_errors
-    assert json.loads((root / "manifest.json").read_text())["status"] == "invalid"
+    session = Session(tmp_path / "projection.json")
+    session.play()
+    context_holder = Session._qwen38_stage1_context_holder
+    state = next(iter(context_holder.context.sessions.values()))
+    return session, context_holder, state
+
+
+class _ProjectionAdapter:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.session_seal_sha256 = None
+
+    def evaluate_candidate_adoption(
+        self, attempts, turns, registry, evidence_owners, registry_verifier
+    ):
+        self.calls += 1
+        assert not any(
+            hasattr(registry_verifier, name)
+            for name in ("issue_registry_mac", "seal_session", "destroy", "state", "key")
+        )
+        slots = {
+            name: getattr(registry_verifier, name)
+            for name in type(registry_verifier).__slots__
+        }
+        assert all(type(value) in {str, bool} for value in slots.values())
+        self.session_seal_sha256 = registry_verifier.verify_registry(registry)
+        assert type(self.session_seal_sha256) is str
+        assert len(self.session_seal_sha256) == 64
+        return {
+            "session_id": registry.get("query_receipts", []) and "unexpected" or "session",
+            "attempt_count": len(attempts),
+            "turn_count": len(turns),
+            "owner_count": len(evidence_owners),
+        }
+
+    def aggregate_candidate_reports(self, reports):
+        return {"schema_version": 1, "reports": reports}
+
+
+def test_live_session_seal_projects_once_and_destroys_authority(tmp_path: Path) -> None:
+    module = _module()
+    session, holder, state = _sealed_projection_fixture(module, tmp_path)
+    manifest = json.loads((session._stage1_artifact_dir / "manifest.json").read_text())
+
+    assert set(manifest) == {
+        "schema_version", "status", "session_seal_payload", "session_seal"
+    }
+    assert [record["relative_path"] for record in manifest["session_seal_payload"]["artifacts"]] == [
+        "attempts.jsonl",
+        "turns.jsonl",
+        "issued_receipt_registry.json",
+        "evidence_owners.json",
+        "events.jsonl",
+        "evidence/evidence.sqlite3",
+        "evidence/evidence.seal.json",
+    ]
+    owned = state.authority._secret
+    adapter = _ProjectionAdapter()
+
+    projection = holder.project_sealed_sessions(adapter)
+
+    assert projection == {
+        "schema_version": 1,
+        "reports": [{"session_id": "session", "attempt_count": 0, "turn_count": 0, "owner_count": 0}],
+    }
+    assert adapter.calls == 1
+    assert adapter.session_seal_sha256 == hashlib.sha256(
+        (session._stage1_artifact_dir / "manifest.json").read_bytes()
+    ).hexdigest()
+    assert owned == bytearray(32)
+    assert state.authority.state == module.LiveHmacAuthority.DESTROYED
+    assert holder.context.lifecycle == "PROJECTED"
+    with pytest.raises(module.ProjectionUnavailable):
+        holder.project_sealed_sessions(_ProjectionAdapter())
+
+
+def test_projection_not_ready_is_nonconsuming(tmp_path: Path) -> None:
+    module = _module()
+    context = module._Context(tmp_path)
+    state = context.session(tmp_path / "open.json")
+
+    with pytest.raises(module.ProjectionNotReady):
+        context.project_sealed_sessions(_ProjectionAdapter())
+
+    assert context.lifecycle == "OPEN"
+    assert state.authority is None
+    assert context.session(tmp_path / "second.json") is not None
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "attempts.jsonl",
+        "turns.jsonl",
+        "issued_receipt_registry.json",
+        "evidence_owners.json",
+        "events.jsonl",
+        "evidence/evidence.sqlite3",
+        "evidence/evidence.seal.json",
+    ],
+)
+def test_projection_rejects_mutation_of_every_sealed_authority(
+    tmp_path: Path, relative_path: str
+) -> None:
+    module = _module()
+    session, holder, state = _sealed_projection_fixture(module, tmp_path)
+    path = session._stage1_artifact_dir / relative_path
+    path.write_bytes(path.read_bytes() + b" ")
+    owned = state.authority._secret
+
+    with pytest.raises(module.ProjectionUnavailable):
+        holder.project_sealed_sessions(_ProjectionAdapter())
+
+    assert holder.context.lifecycle == "FAILED"
+    assert owned == bytearray(32)
+
+
+def test_authority_is_domain_fixed_one_use_and_secret_free() -> None:
+    module = _module()
+    authority = module.LiveHmacAuthority(b"s" * 32)
+    body = {
+        "schema_version": 1,
+        "authority": "stage1_evidence_store",
+        "authority_version": 1,
+        "query_receipts": [],
+        "action_outcomes": [],
+        "engine_events": [],
+    }
+    registry = {**body, "registry_mac": authority.issue_registry_mac(body)}
+    payload = {"schema_version": 1, "artifacts": []}
+    seal = authority.seal_session(payload)
+    manifest_sha256 = hashlib.sha256(b"canonical-manifest").hexdigest()
+
+    assert "73" * 32 not in repr(authority)
+    assert authority.verify_session_seal(payload, seal) is True
+    assert authority.verify_registry(registry, manifest_sha256) == manifest_sha256
+    with pytest.raises(RuntimeError):
+        authority.verify_registry(registry, manifest_sha256)
+    with pytest.raises((TypeError, AttributeError)):
+        copy.copy(authority)
+    authority.destroy()
+    assert authority.state == module.LiveHmacAuthority.DESTROYED
+
+
+def test_projection_concurrency_runs_evaluator_exactly_once(tmp_path: Path) -> None:
+    module = _module()
+    _, holder, _ = _sealed_projection_fixture(module, tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingAdapter(_ProjectionAdapter):
+        def evaluate_candidate_adoption(self, *args):
+            result = super().evaluate_candidate_adoption(*args)
+            entered.set()
+            assert release.wait(5)
+            return result
+
+    adapter = BlockingAdapter()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(holder.project_sealed_sessions, adapter)
+        assert entered.wait(5)
+        second = pool.submit(holder.project_sealed_sessions, adapter)
+        with pytest.raises(module.ProjectionUnavailable):
+            second.result(timeout=2)
+        release.set()
+        assert first.result(timeout=5)["schema_version"] == 1
+
+    assert adapter.calls == 1
+
+
+@pytest.mark.parametrize("failure_kind", ["backend_base_exception", "wipe_failure", "skipped_verify"])
+def test_projection_failure_is_generic_terminal_and_consumes_authority(
+    tmp_path: Path, monkeypatch, failure_kind: str
+) -> None:
+    module = _module()
+    _, holder, state = _sealed_projection_fixture(module, tmp_path)
+    owned = state.authority._secret
+
+    class FailingAdapter(_ProjectionAdapter):
+        def evaluate_candidate_adoption(self, *args):
+            if failure_kind == "skipped_verify":
+                return {"unverified": True}
+            args[-1].verify_registry(args[2])
+            raise KeyboardInterrupt("backend-secret-text")
+
+    adapter = _ProjectionAdapter() if failure_kind == "wipe_failure" else FailingAdapter()
+    if failure_kind == "wipe_failure":
+        monkeypatch.setattr(
+            module.LiveHmacAuthority,
+            "destroy",
+            lambda self: (_ for _ in ()).throw(RuntimeError("wipe-secret-text")),
+        )
+
+    with pytest.raises(module.ProjectionUnavailable) as captured:
+        holder.project_sealed_sessions(adapter)
+
+    assert str(captured.value) == "Stage 1 projection is unavailable"
+    assert captured.value.__cause__ is None
+    assert holder.context.lifecycle == "FAILED"
+    assert owned == bytearray(32)
+    assert state.authority.state == module.LiveHmacAuthority.DESTROYED
+
+
+@pytest.mark.parametrize(
+    "attack",
+    ["extra", "hardlink", "symlink", "repointed_root", "oversized", "during_read"],
+)
+def test_projection_rejects_nonexact_posix_artifact_graph(
+    tmp_path: Path, monkeypatch, attack: str
+) -> None:
+    module = _module()
+    session, holder, _ = _sealed_projection_fixture(module, tmp_path)
+    root = session._stage1_artifact_dir
+    if attack == "extra":
+        (root / "unexpected.tmp").write_bytes(b"x")
+    elif attack == "hardlink":
+        os.link(root / "attempts.jsonl", tmp_path / "shared-attempts")
+    elif attack == "symlink":
+        original = tmp_path / "original-attempts"
+        (root / "attempts.jsonl").rename(original)
+        (root / "attempts.jsonl").symlink_to(original)
+    elif attack == "repointed_root":
+        import shutil
+
+        retained = root.with_name(root.name + "-retained")
+        root.rename(retained)
+        shutil.copytree(retained, root)
+    elif attack == "during_read":
+        original_read = module._read_descriptor_bounded
+        replaced = False
+
+        def replace_after_read(descriptor, expected_size):
+            nonlocal replaced
+            raw = original_read(descriptor, expected_size)
+            if not replaced:
+                replaced = True
+                path = root / "attempts.jsonl"
+                path.rename(tmp_path / "opened-attempts")
+                path.write_bytes(raw)
+            return raw
+
+        monkeypatch.setattr(module, "_read_descriptor_bounded", replace_after_read)
+    else:
+        monkeypatch.setattr(module, "MAX_SEALED_GRAPH_BYTES", 1)
+
+    with pytest.raises(module.ProjectionUnavailable):
+        holder.project_sealed_sessions(_ProjectionAdapter())
+
+    assert holder.context.lifecycle == "FAILED"
+
+
+def test_projection_rechecks_bindings_after_evaluator_and_aggregator(tmp_path: Path) -> None:
+    module = _module()
+    session, holder, _ = _sealed_projection_fixture(module, tmp_path)
+    registry_path = session._stage1_artifact_dir / "issued_receipt_registry.json"
+
+    class MutatingAdapter(_ProjectionAdapter):
+        def evaluate_candidate_adoption(self, *args):
+            report = super().evaluate_candidate_adoption(*args)
+            registry_path.write_bytes(registry_path.read_bytes() + b" ")
+            return report
+
+    with pytest.raises(module.ProjectionUnavailable):
+        holder.project_sealed_sessions(MutatingAdapter())
+
+    assert holder.context.lifecycle == "FAILED"
+
+
+def test_registry_verifier_contains_only_digests_and_rejects_swap_or_malformed() -> None:
+    module = _module()
+    registry = {"schema_version": 1, "registry_mac": "a" * 64}
+    registry_sha256 = hashlib.sha256(module._json_bytes(registry)).hexdigest()
+    manifest_sha256 = hashlib.sha256(b"manifest").hexdigest()
+
+    verifier = module._RegistryVerifier(
+        registry_sha256, manifest_sha256, module._REGISTRY_VERIFIER_GUARD
+    )
+    assert verifier.verify_registry(registry) == manifest_sha256
+    assert all(
+        type(getattr(verifier, name)) in {str, bool}
+        for name in type(verifier).__slots__
+    )
+    with pytest.raises(RuntimeError):
+        verifier.verify_registry(registry)
+
+    swapped = module._RegistryVerifier(
+        registry_sha256, manifest_sha256, module._REGISTRY_VERIFIER_GUARD
+    )
+    assert swapped.verify_registry({**registry, "registry_mac": "b" * 64}) is None
+    malformed = module._RegistryVerifier(
+        registry_sha256, manifest_sha256, module._REGISTRY_VERIFIER_GUARD
+    )
+    assert malformed.verify_registry({"schema_version": 1, "registry_mac": float("nan")}) is None
+
+
+def test_projection_rejects_evidence_directory_replacement_during_evaluation(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    module = _module()
+    session, holder, _ = _sealed_projection_fixture(module, tmp_path)
+    evidence = session._stage1_artifact_dir / "evidence"
+
+    class ReplacingAdapter(_ProjectionAdapter):
+        def evaluate_candidate_adoption(self, *args):
+            self.calls += 1
+            assert args[-1].verify_registry(args[2])
+            report = {"session_id": "session"}
+            retained = tmp_path / "evidence-retained"
+            evidence.rename(retained)
+            shutil.copytree(retained, evidence)
+            return report
+
+    with pytest.raises(module.ProjectionUnavailable):
+        holder.project_sealed_sessions(ReplacingAdapter())
+    assert holder.context.lifecycle == "FAILED"
+
+
+def test_root_descriptor_close_error_forces_generic_failed_projection(
+    tmp_path: Path, monkeypatch
+) -> None:
+    module = _module()
+    _, holder, state = _sealed_projection_fixture(module, tmp_path)
+    root_descriptor = state.root_descriptor
+    original_close = module.os.close
+
+    def fail_root_close(descriptor):
+        if descriptor == root_descriptor:
+            raise OSError("close-secret-text")
+        return original_close(descriptor)
+
+    monkeypatch.setattr(module.os, "close", fail_root_close)
+    class LegacyCompatibleAdapter(_ProjectionAdapter):
+        def evaluate_candidate_adoption(self, *args):
+            self.calls += 1
+            assert args[-1].verify_registry(args[2])
+            return {"session_id": "session"}
+
+    with pytest.raises(module.ProjectionUnavailable) as captured:
+        holder.project_sealed_sessions(LegacyCompatibleAdapter())
+    assert str(captured.value) == "Stage 1 projection is unavailable"
+    assert captured.value.__cause__ is None
+    assert holder.context.lifecycle == "FAILED"
+
+
+def test_initialize_artifacts_wipes_state_recovery_key_when_store_construction_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    module = _module()
+    context = module._Context(tmp_path / "artifacts")
+    state = context.session(tmp_path / "failed-store.json")
+    captured: dict[str, bytearray] = {}
+
+    class FailingStore:
+        def __init__(self, root, session_id, *, recovery_key):
+            captured["key"] = recovery_key
+            raise ValueError("store construction failed")
+
+    monkeypatch.setattr(module, "EvidenceStore", FailingStore)
+    session = SimpleNamespace(
+        state_path=state.state_path,
+        current_frame=lambda: SimpleNamespace(grid=[[0]], level=1),
+        game=None,
+    )
+
+    with pytest.raises(ValueError, match="store construction failed"):
+        module._initialize_artifacts(context, state, session, SimpleNamespace())
+
+    assert captured["key"] == bytearray(32)
+    assert state.recovery_key is None
+
+
+def test_live_graph_evidence_descriptor_is_closed_when_post_open_stat_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    module = _module()
+    _, holder, _ = _sealed_projection_fixture(module, tmp_path)
+    original_open = module.os.open
+    original_fstat = module.os.fstat
+    evidence_descriptor: int | None = None
+
+    def tracking_open(path, *args, **kwargs):
+        nonlocal evidence_descriptor
+        descriptor = original_open(path, *args, **kwargs)
+        if path == "evidence" and "dir_fd" in kwargs:
+            evidence_descriptor = descriptor
+        return descriptor
+
+    def failing_fstat(descriptor):
+        if descriptor == evidence_descriptor:
+            raise OSError("evidence fstat failed")
+        return original_fstat(descriptor)
+
+    monkeypatch.setattr(module.os, "open", tracking_open)
+    monkeypatch.setattr(module.os, "fstat", failing_fstat)
+    monkeypatch.setattr(module, "_require_posix_artifact_support", lambda: None)
+
+    with pytest.raises(module.ProjectionUnavailable):
+        holder.project_sealed_sessions(_ProjectionAdapter())
+
+    assert evidence_descriptor is not None
+    with pytest.raises(OSError):
+        original_fstat(evidence_descriptor)
 
 
 @pytest.mark.parametrize("continuation", ["native_tool", "markup_recovery", "context_retry"])
