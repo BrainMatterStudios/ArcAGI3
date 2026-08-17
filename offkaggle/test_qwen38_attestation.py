@@ -139,6 +139,45 @@ def _public_hex(private_key: Ed25519PrivateKey) -> str:
     ).hex()
 
 
+class _FailingLock:
+    def __init__(self, phase: str) -> None:
+        self.phase = phase
+
+    def __enter__(self) -> _FailingLock:
+        if self.phase == "enter":
+            raise RuntimeError("lock enter backend detail")
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        if self.phase == "exit":
+            raise RuntimeError("lock exit backend detail")
+
+
+class _ExplodingEqualityKey:
+    def __init__(self) -> None:
+        self.armed = False
+
+    def __hash__(self) -> int:
+        return hash("schema_version")
+
+    def __eq__(self, other: object) -> bool:
+        if self.armed:
+            raise RuntimeError("attacker-controlled key equality")
+        return self is other
+
+
+def _mapping_with_armed_exploding_key(
+    initial: dict[object, object],
+) -> dict[object, object]:
+    first_key = _ExplodingEqualityKey()
+    second_key = _ExplodingEqualityKey()
+    initial[first_key] = None
+    initial[second_key] = None
+    first_key.armed = True
+    second_key.armed = True
+    return initial
+
+
 def test_generated_signer_exposes_only_exact_public_identity() -> None:
     authority = generate_arm_signer()
     public = authority.public_contract()
@@ -150,7 +189,29 @@ def test_generated_signer_exposes_only_exact_public_identity() -> None:
     assert isinstance(public["key_id"], str) and len(public["key_id"]) == 64
     assert public["public_key"] == public["public_key"].lower()
     assert public["key_id"] == public["key_id"].lower()
-    assert "private" not in repr(authority).casefold()
+    assert repr(authority) == "<ArmSigner>"
+
+
+def test_public_contract_failure_burns_seed_and_hides_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+
+    def fail_contract(*args: object) -> dict[str, object]:
+        raise MemoryError("contract allocation detail")
+
+    monkeypatch.setattr(
+        attestation, "_build_public_contract", fail_contract, raising=False,
+    )
+    error = _capture_error(authority.public_contract)
+
+    if type(error) is not RuntimeError:
+        pytest.fail("public contract leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "public contract failed")
+    _require_no_traceback_authority(error, str(public["public_key"]))
+    reuse_error = _capture_error(authority.raw_seed_once)
+    _require_generic_message(reuse_error, "seed export already used")
 
 
 def test_generation_private_seed_failure_hides_generated_authority(
@@ -227,6 +288,24 @@ def test_generation_signer_construction_failure_hides_seed_and_authority(
     _require_no_traceback_authority(error, _public_hex(private_key))
 
 
+def test_generation_helper_escape_is_caught_and_hidden(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private_key = Ed25519PrivateKey.generate()
+
+    def escape_with_key() -> object:
+        generated_key = private_key
+        raise RuntimeError("generation helper detail")
+
+    monkeypatch.setattr(attestation, "_attempt_generate_arm_signer", escape_with_key)
+    error = _capture_error(generate_arm_signer)
+
+    if type(error) is not RuntimeError:
+        pytest.fail("generation helper leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "key generation failed")
+    _require_no_traceback_authority(error, _public_hex(private_key))
+
+
 def test_seed_export_authority_is_consumed_once_without_secret_leakage() -> None:
     authority = generate_arm_signer()
     seed = authority.raw_seed_once()
@@ -239,6 +318,41 @@ def test_seed_export_authority_is_consumed_once_without_secret_leakage() -> None
         pytest.fail("seed reuse leaked a non-generic error", pytrace=False)
     _require_generic_message(error, "seed export already used")
     _require_secret_absent(seed_hex, repr(authority), error)
+
+
+@pytest.mark.parametrize("phase", ["enter", "exit"])
+def test_seed_export_lock_failure_burns_and_hides_authority(phase: str) -> None:
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+    authority._lock = _FailingLock(phase)
+
+    error = _capture_error(authority.raw_seed_once)
+
+    if type(error) is not RuntimeError:
+        pytest.fail("seed export lock leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "seed export failed")
+    _require_no_traceback_authority(error, str(public["public_key"]))
+    authority._lock = threading.Lock()
+    reuse_error = _capture_error(authority.raw_seed_once)
+    _require_generic_message(reuse_error, "seed export already used")
+
+
+def test_seed_export_copy_failure_burns_and_hides_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+
+    def fail_copy(value: object) -> bytearray:
+        raise MemoryError("seed copy allocation detail")
+
+    monkeypatch.setattr(attestation, "bytearray", fail_copy, raising=False)
+    error = _capture_error(authority.raw_seed_once)
+
+    if type(error) is not RuntimeError:
+        pytest.fail("seed copy leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "seed export failed")
+    _require_no_traceback_authority(error, str(public["public_key"]))
 
 
 def test_seed_crosses_one_descriptor_and_signs_once_without_secret_leakage() -> None:
@@ -256,6 +370,7 @@ def test_seed_crosses_one_descriptor_and_signs_once_without_secret_leakage() -> 
     assert envelope["payload"] == payload
     assert verify_signed_payload(envelope, public, payload) == ()
     _require_secret_absent(seed_hex, repr(authority), repr(signer), repr(envelope))
+    assert repr(signer) == "<OneShotSigner>"
     reuse_error = _capture_error(lambda: signer.sign(payload))
     if type(reuse_error) is not RuntimeError:
         pytest.fail("signer reuse leaked a non-generic error", pytrace=False)
@@ -279,6 +394,80 @@ def test_invalid_payload_attempt_consumes_signing_authority() -> None:
         lambda: signer.sign({"schema_version": 1, "domain": "must-not-sign"}),
     )
     _require_generic_message(reuse_error, "signer already used")
+
+
+@pytest.mark.parametrize("phase", ["enter", "exit"])
+def test_signing_lock_failure_burns_and_hides_authority(phase: str) -> None:
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+    signer = read_one_shot_signer(
+        _descriptor(bytes(authority.raw_seed_once())), public,
+    )
+    signer._lock = _FailingLock(phase)
+
+    error = _capture_error(
+        lambda: signer.sign({"schema_version": 1, "domain": "lock-failure"}),
+    )
+
+    if type(error) is not RuntimeError:
+        pytest.fail("signing lock leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "signing failed")
+    _require_no_traceback_authority(error, str(public["public_key"]))
+    signer._lock = threading.Lock()
+    reuse_error = _capture_error(
+        lambda: signer.sign({"schema_version": 1, "domain": "must-not-sign"}),
+    )
+    _require_generic_message(reuse_error, "signer already used")
+    assert repr(signer) == "<OneShotSigner>"
+
+
+def test_signing_authority_helper_escape_is_caught_and_hidden(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+    signer = read_one_shot_signer(
+        _descriptor(bytes(authority.raw_seed_once())), public,
+    )
+
+    def escape_with_key(target: object):
+        private_key = target._signing_key
+        raise RuntimeError("authority helper detail")
+
+    monkeypatch.setattr(
+        attestation, "_consume_signing_authority", escape_with_key, raising=False,
+    )
+    error = _capture_error(
+        lambda: signer.sign({"schema_version": 1, "domain": "helper-escape"}),
+    )
+
+    if type(error) is not RuntimeError:
+        pytest.fail("signing helper leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "signing failed")
+    _require_no_traceback_authority(error, str(public["public_key"]))
+
+
+def test_signing_backend_helper_escape_is_caught_and_hidden(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+    signer = read_one_shot_signer(
+        _descriptor(bytes(authority.raw_seed_once())), public,
+    )
+
+    def escape_with_key(private_key: Ed25519PrivateKey, *args: object):
+        raise RuntimeError("signing helper detail")
+
+    monkeypatch.setattr(attestation, "_attempt_signing", escape_with_key)
+    error = _capture_error(
+        lambda: signer.sign({"schema_version": 1, "domain": "helper-escape"}),
+    )
+
+    if type(error) is not RuntimeError:
+        pytest.fail("signing helper leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "signing failed")
+    _require_no_traceback_authority(error, str(public["public_key"]))
 
 
 def test_backend_failure_consumes_authority_and_hides_backend_detail(
@@ -553,6 +742,34 @@ def test_descriptor_read_failure_traceback_cannot_recover_full_seed(
 
     if type(error) is not ValueError:
         pytest.fail("descriptor read leaked a non-generic error", pytrace=False)
+    _require_generic_message(error, "invalid signing descriptor")
+    _require_no_traceback_authority(error, str(public["public_key"]))
+
+
+def test_descriptor_helper_escape_is_caught_and_hides_constructed_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+    seed = authority.raw_seed_once()
+    seed_bytes = bytes(seed)
+    seed[:] = b"\x00" * len(seed)
+    descriptor = _descriptor(b"")
+
+    def escape_with_key(fd: int, expected: object):
+        private_key = Ed25519PrivateKey.from_private_bytes(seed_bytes)
+        raise RuntimeError("descriptor helper detail")
+
+    monkeypatch.setattr(attestation, "_consume_signer_descriptor", escape_with_key)
+    try:
+        error = _capture_error(
+            lambda: read_one_shot_signer(descriptor, public),
+        )
+    finally:
+        os.close(descriptor)
+
+    if type(error) is not ValueError:
+        pytest.fail("descriptor helper leaked a non-generic error", pytrace=False)
     _require_generic_message(error, "invalid signing descriptor")
     _require_no_traceback_authority(error, str(public["public_key"]))
 
@@ -833,3 +1050,34 @@ def test_verifier_returns_violations_for_malformed_inputs_instead_of_raising() -
     assert verify_signed_payload({}, public, {"schema_version": 1})
     assert verify_signed_payload({}, {**public, "key_id": "0" * 64}, {})
     assert verify_signed_payload({}, public, {"schema_version": True})
+
+
+def test_public_contract_preflights_key_types_before_set_comparison() -> None:
+    public = generate_arm_signer().public_contract()
+    malformed = _mapping_with_armed_exploding_key(dict(public))
+
+    error = _capture_error(
+        lambda: attestation._validated_public_contract(malformed),
+    )
+
+    if type(error) is not ValueError:
+        pytest.fail("public contract executed attacker key equality", pytrace=False)
+    _require_generic_message(error, "invalid public key contract")
+    if not verify_signed_payload({}, malformed, {"schema_version": 1}):
+        pytest.fail("malformed public contract was accepted", pytrace=False)
+
+
+def test_verifier_preflights_envelope_key_types_before_set_comparison() -> None:
+    authority = generate_arm_signer()
+    public = authority.public_contract()
+    signer = read_one_shot_signer(
+        _descriptor(bytes(authority.raw_seed_once())), public,
+    )
+    payload = {"schema_version": 1, "domain": "malformed-envelope"}
+    envelope = signer.sign(payload)
+    malformed = _mapping_with_armed_exploding_key(dict(envelope))
+
+    violations = verify_signed_payload(malformed, public, payload)
+
+    if not violations:
+        pytest.fail("malformed envelope was accepted", pytrace=False)

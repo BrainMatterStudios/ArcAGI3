@@ -27,8 +27,15 @@ _MAX_READ_INTERRUPTS = 4
 _MAX_JSON_DEPTH = 64
 _MAX_JSON_NODES = 10_000
 _MAX_JSON_STRING_CHARS = 1_000_000
+_BYTEARRAY_TYPE = bytearray
 _HEX_64 = re.compile(r"[0-9a-f]{64}\Z")
 _HEX_128 = re.compile(r"[0-9a-f]{128}\Z")
+_PUBLIC_CONTRACT_KEYS = frozenset({
+    "schema_version", "algorithm", "public_key", "key_id",
+})
+_ENVELOPE_KEYS = frozenset({
+    "schema_version", "algorithm", "key_id", "payload", "signature",
+})
 
 # Named aliases make the descriptor boundary controllable in the EINTR test.
 _read = os.read
@@ -122,10 +129,17 @@ def _is_canonical_hex(value: object, pattern: re.Pattern[str]) -> bool:
     return type(value) is str and pattern.fullmatch(value) is not None
 
 
+def _has_exact_string_keys(value: object, required: frozenset[str]) -> bool:
+    if type(value) is not dict or len(value) != len(required):
+        return False
+    for key in value:
+        if type(key) is not str or key not in required:
+            return False
+    return True
+
+
 def _validated_public_contract(contract: object) -> tuple[bytes, str]:
-    if type(contract) is not dict or set(contract) != {
-        "schema_version", "algorithm", "public_key", "key_id",
-    }:
+    if not _has_exact_string_keys(contract, _PUBLIC_CONTRACT_KEYS):
         raise ValueError("invalid public key contract")
     if type(contract["schema_version"]) is not int or contract["schema_version"] != 1:
         raise ValueError("invalid public key contract")
@@ -156,27 +170,92 @@ class ArmSigner:
         self._key_id = hashlib.sha256(raw_public).hexdigest()
 
     def __repr__(self) -> str:
-        return f"ArmSigner(key_id={self._key_id!r})"
+        return "<ArmSigner>"
 
     def public_contract(self) -> dict[str, object]:
-        return {
-            "schema_version": _SCHEMA_VERSION,
-            "algorithm": _ALGORITHM,
-            "public_key": self._public_hex,
-            "key_id": self._key_id,
-        }
+        failed = False
+        try:
+            contract = _build_public_contract(self._public_hex, self._key_id)
+        except BaseException:
+            failed = True
+            contract = None
+        if failed or contract is None:
+            _burn_arm_seed(self)
+            raise RuntimeError("public contract failed") from None
+        return contract
 
     def raw_seed_once(self) -> bytearray:
-        with self._lock:
-            seed = self._seed
-            if seed is None:
-                raise RuntimeError("seed export already used")
-            self._seed = None
+        helper_escaped = False
         try:
-            exported = bytearray(seed)
-        finally:
+            status, exported = _attempt_seed_export(self)
+        except BaseException:
+            helper_escaped = True
+            status, exported = "failed", None
+        if helper_escaped:
+            _burn_arm_seed(self)
+        if status == "ok" and exported is not None:
+            return exported
+        exported = None
+        if status == "already_used":
+            raise RuntimeError("seed export already used") from None
+        raise RuntimeError("seed export failed") from None
+
+
+def _build_public_contract(public_hex: str, key_id: str) -> dict[str, object]:
+    return {
+        "schema_version": _SCHEMA_VERSION,
+        "algorithm": _ALGORITHM,
+        "public_key": public_hex,
+        "key_id": key_id,
+    }
+
+
+def _burn_arm_seed(authority: ArmSigner) -> None:
+    seed: object = None
+    try:
+        seed = object.__getattribute__(authority, "_seed")
+    except BaseException:
+        pass
+    try:
+        object.__setattr__(authority, "_seed", None)
+    except BaseException:
+        pass
+    if type(seed) is _BYTEARRAY_TYPE:
+        try:
             seed[:] = b"\x00" * len(seed)
-        return exported
+        except BaseException:
+            pass
+    seed = None
+
+
+def _attempt_seed_export(authority: ArmSigner) -> tuple[str, bytearray | None]:
+    status = "failed"
+    seed: bytearray | None = None
+    exported: bytearray | None = None
+    try:
+        with authority._lock:
+            seed = authority._seed
+            if seed is None:
+                status = "already_used"
+            else:
+                authority._seed = None
+                status = "exporting"
+        if status == "exporting":
+            exported = bytearray(seed)
+            status = "ok"
+    except BaseException:
+        status = "failed"
+        exported = None
+    finally:
+        if type(seed) is _BYTEARRAY_TYPE:
+            try:
+                seed[:] = b"\x00" * len(seed)
+            except BaseException:
+                pass
+        seed = None
+        if status == "failed":
+            _burn_arm_seed(authority)
+    return status, exported
 
 
 class OneShotSigner:
@@ -191,26 +270,71 @@ class OneShotSigner:
         self._used = False
 
     def __repr__(self) -> str:
-        return f"OneShotSigner(key_id={self._key_id!r}, used={self._used!r})"
+        return "<OneShotSigner>"
 
     def sign(self, payload: Mapping[str, object]) -> dict[str, object]:
-        with self._lock:
-            if self._used or self._signing_key is None:
-                raise RuntimeError("signer already used")
-            signing_key = self._signing_key
-            self._used = True
-            self._signing_key = None
+        helper_escaped = False
+        try:
+            status, signing_key = _consume_signing_authority(self)
+        except BaseException:
+            helper_escaped = True
+            status, signing_key = "failed", None
+        if helper_escaped:
+            _burn_signing_authority(self)
+        if status == "already_used":
+            raise RuntimeError("signer already used") from None
+        if status != "ok" or signing_key is None:
+            signing_key = None
+            _burn_signing_authority(self)
+            raise RuntimeError("signing failed") from None
+        attempt_escaped = False
         try:
             status, envelope = _attempt_signing(signing_key, self._key_id, payload)
         except BaseException:
+            attempt_escaped = True
             status, envelope = "signing_failed", None
         finally:
             signing_key = None
+        if attempt_escaped:
+            _burn_signing_authority(self)
         if status == "invalid_payload":
             raise ValueError("invalid payload") from None
         if status != "ok" or envelope is None:
             raise RuntimeError("signing failed") from None
         return envelope
+
+
+def _burn_signing_authority(signer: OneShotSigner) -> None:
+    try:
+        object.__setattr__(signer, "_signing_key", None)
+    except BaseException:
+        pass
+    try:
+        object.__setattr__(signer, "_used", True)
+    except BaseException:
+        pass
+
+
+def _consume_signing_authority(
+    signer: OneShotSigner,
+) -> tuple[str, object | None]:
+    status = "failed"
+    signing_key: object | None = None
+    try:
+        with signer._lock:
+            if signer._used or signer._signing_key is None:
+                status = "already_used"
+            else:
+                signing_key = signer._signing_key
+                signer._used = True
+                signer._signing_key = None
+                status = "ok"
+    except BaseException:
+        status = "failed"
+    if status == "failed":
+        signing_key = None
+        _burn_signing_authority(signer)
+    return status, signing_key
 
 
 def _attempt_signing(
@@ -372,9 +496,17 @@ def read_one_shot_signer(
     if type(fd) is not int or fd < 0:
         raise ValueError("invalid signing descriptor")
 
-    status, signer = _consume_signer_descriptor(fd, expected)
+    helper_escaped = False
+    try:
+        status, signer = _consume_signer_descriptor(fd, expected)
+    except BaseException:
+        helper_escaped = True
+        status, signer = "invalid_descriptor", None
+    if helper_escaped:
+        raise ValueError("invalid signing descriptor") from None
     if status == "ok" and signer is not None:
         return signer
+    signer = None
     if status == "invalid_public_contract":
         raise ValueError("invalid public key contract") from None
     if status == "invalid_seed":
@@ -409,9 +541,7 @@ def verify_signed_payload(
     envelope_bytes = b""
     signature = b""
     envelope_valid = True
-    if type(envelope) is not dict or set(envelope) != {
-        "schema_version", "algorithm", "key_id", "payload", "signature",
-    }:
+    if not _has_exact_string_keys(envelope, _ENVELOPE_KEYS):
         violations.append("invalid signed envelope")
         envelope_valid = False
     else:
