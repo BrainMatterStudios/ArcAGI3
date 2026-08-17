@@ -1,5 +1,11 @@
 # Off-Kaggle certification rig
 
+For the Qwen3.8 signed 120-response public-synthetic replay, use
+[`docs/PROTOCOL-2026-08-17-QWEN38-R1-PUBLIC-SYNTHETIC.md`](../docs/PROTOCOL-2026-08-17-QWEN38-R1-PUBLIC-SYNTHETIC.md).
+That protocol uses a one-session `modal serve` endpoint and ephemeral local
+secret injection; it does not rotate the named serving secret or deploy an
+app persistently.
+
 Runs the patch-closure experiment geometry (28 competition-sim clones, 7920 s
 per game, concurrency 28 — the frozen `GEOMETRY` of
 `submission/_ab_patch_closure/patch_closure_config.py`) **off Kaggle**: an

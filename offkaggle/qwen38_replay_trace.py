@@ -67,6 +67,7 @@ _FORBIDDEN_RAW_KEYS = frozenset({
 })
 _CORPUS_PROMPT_ID_RE = re.compile(r"p-[0-9]{2}\Z")
 _PUBLIC_PROMPT_ID_RE = re.compile(r"public-[0-9]+\Z")
+_PUBLIC_GAME_ID_RE = re.compile(r"synthetic-g[0-9]+\Z")
 _CORPUS_GAME_ID_RE = re.compile(r"g[0-9]+\Z")
 _RESPONSE_ID_RE = re.compile(r"chatcmpl-[0-9a-f]{16}\Z")
 _TOOL_CALL_ID_RE = re.compile(r"call_[0-9]{5}\Z")
@@ -118,7 +119,7 @@ def _is_game_identifier(value: object, corpus_role: str) -> bool:
     if type(value) is not str:
         return False
     if corpus_role == "public_synthetic":
-        return value == "synthetic"
+        return value == "synthetic" or bool(_PUBLIC_GAME_ID_RE.fullmatch(value))
     return corpus_role in {"protected", "default"} and bool(
         _CORPUS_GAME_ID_RE.fullmatch(value))
 
