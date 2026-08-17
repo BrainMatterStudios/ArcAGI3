@@ -131,8 +131,8 @@ _RECEIPT_KEYS: Final = frozenset(
         "game_id",
         "turn_id",
         "attempt_index",
-        "snapshot_revision",
-        "evidence_revision",
+        "typed_state_revision",
+        "evidence_snapshot_revision",
         "query_kind",
         "canonical_args_digest",
         "result_digest",
@@ -151,6 +151,7 @@ _REGISTRY_KEYS: Final = frozenset(
         "authority_version",
         "query_receipts",
         "action_outcomes",
+        "engine_events",
         "registry_mac",
     }
 )
@@ -174,7 +175,14 @@ _ITEM_REQUIRED: Final = frozenset(
 )
 _ITEM_OPTIONAL: Final = frozenset({"subject_role", "relation", "condition"})
 _CLEAR_KEYS: Final = frozenset(
-    {"event", "reason", "base_revision", "new_revision", "applied_sequence"}
+    {
+        "event",
+        "reason",
+        "base_revision",
+        "new_revision",
+        "applied_sequence",
+        "authority_event_id",
+    }
 )
 _QUERY_RESULT_KEYS: Final = frozenset(
     {
@@ -220,6 +228,22 @@ _EFFECT_KEYS: Final = frozenset(
     }
 )
 _TERMINAL_KEYS: Final = frozenset({"done", "game_over", "run_complete"})
+_ENGINE_EVENT_KEYS: Final = frozenset(
+    {
+        "schema_version",
+        "authority",
+        "authority_version",
+        "event_id",
+        "session_id",
+        "game_id",
+        "issued_sequence",
+        "result_digest",
+        "result_payload",
+    }
+)
+_ENGINE_EVENT_RESULT_KEYS: Final = frozenset(
+    {"event", "trigger", "after_turn_id"}
+)
 
 
 class _InvalidEvidence(ValueError):
@@ -334,6 +358,7 @@ class _Lifecycle:
     base_revision: int
     new_revision: int
     applied_sequence: int
+    authority_event_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,8 +398,8 @@ class _Receipt:
     game_id: str
     turn_id: int
     attempt_index: int
-    snapshot_revision: int
-    evidence_revision: int
+    typed_state_revision: int
+    evidence_snapshot_revision: int
     query_kind: str
     canonical_args_digest: str
     result_digest: str
@@ -414,6 +439,15 @@ class _ActionOutcome:
     run_complete: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _EngineEvent:
+    event_id: str
+    session_id: str
+    game_id: str
+    issued_sequence: int
+    after_turn_id: int
+
+
 @dataclass(slots=True)
 class _Projection:
     ledger: TypedStateLedger
@@ -428,6 +462,7 @@ def _counts_template() -> dict[str, int]:
         "invalid_python": 0,
         "unknown_tools": 0,
         "markup_recoveries": 0,
+        "invalid_markup_calls": 0,
         "schema_rejections": 0,
         "request_errors": 0,
         "context_retries": 0,
@@ -719,8 +754,6 @@ def _parse_attempt(value: object, path: str) -> _Attempt:
             raise _InvalidEvidence(f"{path} missing-call source is inconsistent")
         if status not in {"missing_tool_call", "request_error"} and source == "none":
             raise _InvalidEvidence(f"{path} parsed-call source is inconsistent")
-        if source == "markup" and status != "valid_tool_call":
-            raise _InvalidEvidence(f"{path} markup recovery was not successful")
     return _Attempt(
         session_id=_identifier(data["session_id"], f"{path}.session_id"),
         game_id=_identifier(data["game_id"], f"{path}.game_id"),
@@ -737,17 +770,28 @@ def _parse_attempt(value: object, path: str) -> _Attempt:
 
 def _parse_lifecycle(value: object, path: str) -> _Lifecycle:
     data = _keys(value, _CLEAR_KEYS, path)
-    if data["event"] != "clear_level" or data["reason"] not in {"level_transition", "reset"}:
+    if data["event"] != "clear_level" or data["reason"] not in {
+        "level_transition",
+        "reset",
+        "engine_auto_reset",
+    }:
         raise _InvalidEvidence(f"{path} has an unsupported lifecycle event")
     base = _integer(data["base_revision"], f"{path}.base_revision")
     new = _integer(data["new_revision"], f"{path}.new_revision")
     if new != base + 1:
         raise _InvalidEvidence(f"{path} lifecycle revision is not contiguous")
+    authority_raw = data["authority_event_id"]
+    authority_event_id = (
+        None
+        if authority_raw is None
+        else _identifier(authority_raw, f"{path}.authority_event_id")
+    )
     return _Lifecycle(
         str(data["reason"]),
         base,
         new,
         _integer(data["applied_sequence"], f"{path}.applied_sequence"),
+        authority_event_id,
     )
 
 
@@ -814,8 +858,11 @@ def _parse_receipt(value: object, path: str) -> _Receipt:
     if kind not in {"role_action_effect", "action_precondition"}:
         raise _InvalidEvidence(f"{path}.query_kind is unsupported")
     evidence_indices = _indices(data["evidence_indices"], f"{path}.evidence_indices")
-    evidence_revision = _integer(data["evidence_revision"], f"{path}.evidence_revision")
-    if any(index >= evidence_revision for index in evidence_indices):
+    evidence_snapshot_revision = _integer(
+        data["evidence_snapshot_revision"],
+        f"{path}.evidence_snapshot_revision",
+    )
+    if any(index >= evidence_snapshot_revision for index in evidence_indices):
         raise _InvalidEvidence(f"{path} cites evidence outside its store revision")
     identity = _parse_identity(data["item_identity"], f"{path}.item_identity")
     result = _keys(data["result_payload"], _QUERY_RESULT_KEYS, f"{path}.result_payload")
@@ -864,8 +911,10 @@ def _parse_receipt(value: object, path: str) -> _Receipt:
         game_id=_identifier(data["game_id"], f"{path}.game_id"),
         turn_id=_integer(data["turn_id"], f"{path}.turn_id"),
         attempt_index=_integer(data["attempt_index"], f"{path}.attempt_index"),
-        snapshot_revision=_integer(data["snapshot_revision"], f"{path}.snapshot_revision"),
-        evidence_revision=evidence_revision,
+        typed_state_revision=_integer(
+            data["typed_state_revision"], f"{path}.typed_state_revision"
+        ),
+        evidence_snapshot_revision=evidence_snapshot_revision,
         query_kind=kind,
         canonical_args_digest=_digest_text(data["canonical_args_digest"], f"{path}.canonical_args_digest"),
         result_digest=result_digest,
@@ -934,6 +983,14 @@ def _parse_outcome(value: object, path: str) -> _ActionOutcome:
     run_complete = _boolean(
         terminal["run_complete"], f"{path}.result_payload.terminal.run_complete"
     )
+    if done != run_complete:
+        raise _InvalidEvidence(f"{path} done and run_complete must agree exactly")
+    if game_over and (done or run_complete):
+        raise _InvalidEvidence(f"{path} game_over is mutually exclusive with run completion")
+    if level_completed and (done or game_over or run_complete):
+        raise _InvalidEvidence(f"{path} level completion cannot also terminate the run")
+    if reset and (level_completed or done or game_over or run_complete):
+        raise _InvalidEvidence(f"{path} RESET must remain a nonterminal continuation")
     if reset != (action == ("RESET",)):
         raise _InvalidEvidence(f"{path} RESET outcome disagrees with its action")
     return _ActionOutcome(
@@ -956,9 +1013,44 @@ def _parse_outcome(value: object, path: str) -> _ActionOutcome:
     )
 
 
+def _parse_engine_event(value: object, path: str) -> _EngineEvent:
+    data = _keys(value, _ENGINE_EVENT_KEYS, path)
+    if _integer(data["schema_version"], f"{path}.schema_version") != SCHEMA_VERSION:
+        raise _InvalidEvidence(f"{path}.schema_version is unsupported")
+    if data["authority"] != RECEIPT_AUTHORITY or _integer(
+        data["authority_version"], f"{path}.authority_version"
+    ) != RECEIPT_AUTHORITY_VERSION:
+        raise _InvalidEvidence(f"{path} has untrusted engine-event authority")
+    payload = _keys(
+        data["result_payload"],
+        _ENGINE_EVENT_RESULT_KEYS,
+        f"{path}.result_payload",
+    )
+    if (
+        payload["event"] != "engine_auto_reset"
+        or payload["trigger"] != "engine_deadline_cleanup_v1"
+    ):
+        raise _InvalidEvidence(f"{path} has an unsupported engine event")
+    if _digest_text(data["result_digest"], f"{path}.result_digest") != _digest(
+        payload
+    ):
+        raise _InvalidEvidence(f"{path}.result_digest does not bind its payload")
+    return _EngineEvent(
+        event_id=_identifier(data["event_id"], f"{path}.event_id"),
+        session_id=_identifier(data["session_id"], f"{path}.session_id"),
+        game_id=_identifier(data["game_id"], f"{path}.game_id"),
+        issued_sequence=_integer(data["issued_sequence"], f"{path}.issued_sequence"),
+        after_turn_id=_integer(
+            payload["after_turn_id"], f"{path}.result_payload.after_turn_id"
+        ),
+    )
+
+
 def _parse_registry(
     value: object, verifier_key: object
-) -> tuple[tuple[_Receipt, ...], tuple[_ActionOutcome, ...]]:
+) -> tuple[
+    tuple[_Receipt, ...], tuple[_ActionOutcome, ...], tuple[_EngineEvent, ...]
+]:
     if type(verifier_key) is not bytes or len(verifier_key) != 32:
         raise _InvalidEvidence("receipt verifier authority is unavailable")
     _bounded_tree(value)
@@ -975,6 +1067,7 @@ def _parse_registry(
         "authority_version": RECEIPT_AUTHORITY_VERSION,
         "query_receipts": data["query_receipts"],
         "action_outcomes": data["action_outcomes"],
+        "engine_events": data["engine_events"],
     }
     encoded = json.dumps(
         body, sort_keys=True, separators=(",", ":"), ensure_ascii=False
@@ -997,7 +1090,13 @@ def _parse_registry(
         _parse_outcome,
         MAX_RECEIPTS,
     )
-    return query_receipts, action_outcomes
+    engine_events = _parse_list(
+        data["engine_events"],
+        "issued_receipt_registry.engine_events",
+        _parse_engine_event,
+        MAX_RECEIPTS,
+    )
+    return query_receipts, action_outcomes, engine_events
 
 
 def _parse_list(value: object, name: str, parser, maximum: int) -> tuple[object, ...]:
@@ -1116,7 +1215,12 @@ def _attempt_counts(attempts: tuple[_Attempt, ...], turns: tuple[_Turn, ...] = (
         result["malformed_args"] += int(attempt.status == "malformed_args")
         result["invalid_python"] += int(attempt.status == "invalid_python")
         result["unknown_tools"] += int(attempt.status == "unknown_tool")
-        result["markup_recoveries"] += int(attempt.call_source == "markup")
+        result["markup_recoveries"] += int(
+            attempt.call_source == "markup" and attempt.status == "valid_tool_call"
+        )
+        result["invalid_markup_calls"] += int(
+            attempt.call_source == "markup" and attempt.status != "valid_tool_call"
+        )
         result["schema_rejections"] += int(attempt.status == "schema_rejected")
         result["request_errors"] += int(attempt.status == "request_error")
     grouped = {(attempt.session_id, attempt.turn_id) for attempt in attempts}
@@ -1234,7 +1338,7 @@ def _receipt_is_causal(
         return False
     if turn.first_action_sequence is None or receipt.issued_sequence >= turn.first_action_sequence:
         return False
-    if receipt.snapshot_revision != update.base_revision:
+    if receipt.typed_state_revision != update.base_revision:
         return False
     prior = prior_items.get(receipt.item_id)
     active = active_items.get(receipt.item_id)
@@ -1245,7 +1349,7 @@ def _receipt_is_causal(
     if any(
         owners.get((turn.session_id, index)) != turn.game_id
         or index > turn.observed
-        or index >= receipt.evidence_revision
+        or index >= receipt.evidence_snapshot_revision
         for index in receipt.evidence_indices
     ):
         return False
@@ -1258,6 +1362,9 @@ def _receipt_is_causal(
     first_action = update.planned_actions[0]
     expected_role = active_identity.subject_role
     expected_relation = active_identity.relation
+    # Trust contract: the HMAC signer must independently derive this exact
+    # role-specific effect from the cited transition.  It must never sign a
+    # generic frame-change predicate as if it proved model-item applicability.
     relation_is_qualifying = (
         receipt.query_kind == "role_action_effect"
         and expected_relation in ROLE_EFFECT_RELATIONS
@@ -1291,7 +1398,8 @@ def _receipt_is_causal(
     args = {
         "query_kind": receipt.query_kind,
         "item_id": receipt.item_id,
-        "snapshot_revision": receipt.snapshot_revision,
+        "typed_state_revision": receipt.typed_state_revision,
+        "evidence_snapshot_revision": receipt.evidence_snapshot_revision,
         "evidence_indices": list(receipt.evidence_indices),
         "action": dict(update.planned_actions_json[0]),
         "role": expected_role,
@@ -1345,7 +1453,7 @@ def evaluate_adoption(
     try:
         attempts = _parse_list(attempt_events, "attempt_events", _parse_attempt, MAX_EVENTS)
         turns = _parse_list(finalized_turn_events, "finalized_turn_events", _parse_turn, MAX_EVENTS)
-        receipts, action_outcomes = _parse_registry(
+        receipts, action_outcomes, engine_events = _parse_registry(
             issued_receipt_registry, receipt_verifier_key
         )
         control_attempts = _parse_list(control_attempt_events, "control_attempt_events", _parse_attempt, MAX_EVENTS)
@@ -1353,7 +1461,12 @@ def evaluate_adoption(
         if not attempts or not turns or not control_attempts:
             raise _InvalidEvidence("candidate attempts, finalized turns, and control attempts must be nonempty")
         session_games = _bind_sessions(
-            attempts, turns, receipts, action_outcomes, owners=owners
+            attempts,
+            turns,
+            receipts,
+            action_outcomes,
+            engine_events,
+            owners=owners,
         )
         _bind_sessions(control_attempts, owners={})
         candidate_groups = _validate_attempt_order(attempts, "attempt_events")
@@ -1380,17 +1493,33 @@ def evaluate_adoption(
                 raise _InvalidEvidence("action outcome conflicts with session/game authority")
             outcome_by_id[outcome.outcome_id] = outcome
             issued_sequences.add(outcome.issued_sequence)
+        engine_event_by_id: dict[str, _EngineEvent] = {}
+        for event in engine_events:
+            if event.event_id in engine_event_by_id:
+                raise _InvalidEvidence("issued engine-event registry repeats an ID")
+            if event.issued_sequence in issued_sequences:
+                raise _InvalidEvidence("issued registry repeats an issuance sequence")
+            if session_games.get(event.session_id) != event.game_id:
+                raise _InvalidEvidence("engine event conflicts with session/game authority")
+            engine_event_by_id[event.event_id] = event
+            issued_sequences.add(event.issued_sequence)
 
         candidate_counts = _attempt_counts(attempts, turns)
         control_counts = _attempt_counts(control_attempts)
         used_receipts: set[str] = set()
         used_outcomes: set[str] = set()
+        used_engine_events: set[str] = set()
         used_action_transitions: set[tuple[str, int]] = set()
         projections: dict[str, _Projection] = {}
         direct: set[str] = set()
         retrospective: set[str] = set()
         eligible_by_game: dict[str, list[str]] = {}
+        terminal_frontiers: dict[str, tuple[int, int, int]] = {}
         for turn in turns:
+            if turn.session_id in terminal_frontiers:
+                raise _InvalidEvidence(
+                    "a finalized turn exists after the authenticated session terminal"
+                )
             projection = projections.setdefault(
                 turn.session_id, _Projection(TypedStateLedger(turn.session_id))
             )
@@ -1496,6 +1625,13 @@ def evaluate_adoption(
                 raise _InvalidEvidence(
                     "turn terminal status disagrees with final authoritative outcome"
                 )
+            if derived_terminal:
+                final_outcome = bound_outcomes[-1]
+                terminal_frontiers[turn.session_id] = (
+                    turn.turn_id,
+                    final_outcome.issued_sequence,
+                    final_outcome.transition_index,
+                )
             if any(
                 outcome.reset or outcome.level_completed
                 for outcome in bound_outcomes[:-1]
@@ -1504,14 +1640,22 @@ def evaluate_adoption(
                     "RESET or level completion is followed by another action"
                 )
             must_clear = reset_observed or level_completed
-            if len(turn.lifecycle) != int(must_clear):
-                raise _InvalidEvidence(
-                    "RESET/level-completion cleanup is missing or spurious"
-                )
-            if turn.lifecycle:
+            auto_reset = bool(
+                turn.lifecycle
+                and turn.lifecycle[0].reason == "engine_auto_reset"
+            )
+            if must_clear:
+                if len(turn.lifecycle) != 1 or auto_reset:
+                    raise _InvalidEvidence(
+                        "RESET/level-completion cleanup is missing or spurious"
+                    )
                 expected_reason = "reset" if reset_observed else "level_transition"
                 if turn.lifecycle[0].reason != expected_reason:
                     raise _InvalidEvidence("clear-level reason disagrees with action outcome")
+                if turn.lifecycle[0].authority_event_id is not None:
+                    raise _InvalidEvidence(
+                        "model-action cleanup cannot claim engine-event authority"
+                    )
                 if (
                     not bound_outcomes
                     or turn.lifecycle[0].applied_sequence
@@ -1521,6 +1665,39 @@ def evaluate_adoption(
                     raise _InvalidEvidence(
                         "clear-level cleanup is not immediately after the final outcome"
                     )
+            elif auto_reset:
+                lifecycle = turn.lifecycle[0]
+                event_id = lifecycle.authority_event_id
+                if (
+                    derived_terminal
+                    or event_id is None
+                    or event_id in used_engine_events
+                    or event_id not in engine_event_by_id
+                ):
+                    raise _InvalidEvidence(
+                        "engine auto-reset cleanup lacks one-use authenticated authority"
+                    )
+                event = engine_event_by_id[event_id]
+                lower_sequence = (
+                    bound_outcomes[-1].issued_sequence
+                    if bound_outcomes
+                    else turn.finalization_sequence
+                )
+                if (
+                    event.session_id != turn.session_id
+                    or event.game_id != turn.game_id
+                    or event.after_turn_id != turn.turn_id
+                    or event.issued_sequence != lifecycle.applied_sequence
+                    or not lower_sequence
+                    < event.issued_sequence
+                    < turn.completion_sequence
+                ):
+                    raise _InvalidEvidence(
+                        "engine auto-reset event disagrees with cleanup placement"
+                    )
+                used_engine_events.add(event_id)
+            elif turn.lifecycle:
+                raise _InvalidEvidence("clear-level cleanup lacks an authenticated trigger")
 
             for lifecycle in turn.lifecycle:
                 if lifecycle.base_revision != projection.ledger.revision:
@@ -1541,6 +1718,56 @@ def evaluate_adoption(
             raise _InvalidEvidence(
                 "issued action-outcome registry is not consumed exactly once"
             )
+        if used_engine_events != set(engine_event_by_id):
+            raise _InvalidEvidence(
+                "issued engine-event registry is not consumed exactly once"
+            )
+        for session_id, (terminal_turn, terminal_sequence, terminal_transition) in terminal_frontiers.items():
+            if any(
+                attempt.session_id == session_id
+                and (
+                    attempt.turn_id > terminal_turn
+                    or (
+                        attempt.turn_id != terminal_turn
+                        and attempt.request_sequence > terminal_sequence
+                    )
+                )
+                for attempt in attempts
+            ):
+                raise _InvalidEvidence(
+                    "a model attempt exists after the authenticated session terminal"
+                )
+            if any(
+                receipt.session_id == session_id
+                and receipt.issued_sequence > terminal_sequence
+                for receipt in receipts
+            ):
+                raise _InvalidEvidence(
+                    "a query receipt exists after the authenticated session terminal"
+                )
+            if any(
+                outcome.session_id == session_id
+                and outcome.issued_sequence > terminal_sequence
+                for outcome in action_outcomes
+            ):
+                raise _InvalidEvidence(
+                    "an action outcome exists after the authenticated session terminal"
+                )
+            if any(
+                event.session_id == session_id
+                and event.issued_sequence > terminal_sequence
+                for event in engine_events
+            ):
+                raise _InvalidEvidence(
+                    "an engine event exists after the authenticated session terminal"
+                )
+            if any(
+                owner_session == session_id and transition > terminal_transition
+                for owner_session, transition in owners
+            ):
+                raise _InvalidEvidence(
+                    "an evidence-owner transition exists after the authenticated session terminal"
+                )
 
         eligible_ids = {item for values in eligible_by_game.values() for item in values}
         useful_ids = (direct | retrospective) & eligible_ids

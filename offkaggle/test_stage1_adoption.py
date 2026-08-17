@@ -188,16 +188,21 @@ def _receipt(
     attempt_index: int = 0,
     session: str = "session-a",
     game: str = "game-a",
-    snapshot_revision: int = 1,
+    typed_state_revision: int = 1,
+    evidence_snapshot_revision: int | None = None,
     issued_sequence: int = 103,
     query_kind: str = "role_action_effect",
 ) -> dict[str, object]:
     evidence = item["evidence_indices"]
+    evidence_snapshot = (
+        (max(evidence) + 1) if evidence else 0
+    ) if evidence_snapshot_revision is None else evidence_snapshot_revision
     identity = _identity(item)
     args = {
         "query_kind": query_kind,
         "item_id": item["item_id"],
-        "snapshot_revision": snapshot_revision,
+        "typed_state_revision": typed_state_revision,
+        "evidence_snapshot_revision": evidence_snapshot,
         "evidence_indices": evidence,
         "action": update["planned_action_prefix"][0],
         "role": identity["subject_role"],
@@ -238,8 +243,8 @@ def _receipt(
         "game_id": game,
         "turn_id": turn_id,
         "attempt_index": attempt_index,
-        "snapshot_revision": snapshot_revision,
-        "evidence_revision": (max(evidence) + 1) if evidence else 0,
+        "typed_state_revision": typed_state_revision,
+        "evidence_snapshot_revision": evidence_snapshot,
         "query_kind": query_kind,
         "canonical_args_digest": _digest(args),
         "result_digest": _digest(result_payload),
@@ -278,13 +283,41 @@ def _outcome(turn: dict[str, object], action_index: int) -> dict[str, object]:
     }
 
 
-def _registry(receipts: object, outcomes: object | None = None, *, key: bytes = _TEST_VERIFIER_KEY) -> dict[str, object]:
+def _engine_auto_reset(
+    turn: dict[str, object], event_id: str = "engine-reset-1"
+) -> dict[str, object]:
+    payload = {
+        "event": "engine_auto_reset",
+        "trigger": "engine_deadline_cleanup_v1",
+        "after_turn_id": turn["turn_id"],
+    }
+    return {
+        "schema_version": 1,
+        "authority": "stage1_evidence_store",
+        "authority_version": 1,
+        "event_id": event_id,
+        "session_id": turn["session_id"],
+        "game_id": turn["game_id"],
+        "issued_sequence": turn["completion_sequence"] - 2,
+        "result_digest": _digest(payload),
+        "result_payload": payload,
+    }
+
+
+def _registry(
+    receipts: object,
+    outcomes: object | None = None,
+    engine_events: object | None = None,
+    *,
+    key: bytes = _TEST_VERIFIER_KEY,
+) -> dict[str, object]:
     body = {
         "schema_version": 1,
         "authority": "stage1_evidence_store",
         "authority_version": 1,
         "query_receipts": receipts,
         "action_outcomes": [] if outcomes is None else outcomes,
+        "engine_events": [] if engine_events is None else engine_events,
     }
     encoded = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     return {**body, "registry_mac": hmac.new(key, encoded, hashlib.sha256).hexdigest()}
@@ -297,6 +330,7 @@ def _evaluate(
     owners: object | None = None,
     control: object | None = None,
     outcomes: object | None = None,
+    engine_events: object | None = None,
 ):
     generated_outcomes = [
         _outcome(turn, action_index)
@@ -322,7 +356,11 @@ def _evaluate(
     return evaluate_adoption(
         attempts,
         turns,
-        _registry([] if receipts is None else receipts, generated_outcomes),
+        _registry(
+            [] if receipts is None else receipts,
+            generated_outcomes,
+            [] if engine_events is None else engine_events,
+        ),
         owners,
         attempts if control is None else control,
         _TEST_VERIFIER_KEY,
@@ -379,7 +417,18 @@ def test_attempt_outcomes_are_separate_and_missing_is_a_successful_raw_completio
         "request_errors": 1,
         "context_retries": 0,
         "actionless_turns": 6,
+        "invalid_markup_calls": 0,
     }
+
+
+def test_schema_rejected_markup_attempt_is_logged_without_execution_or_recovery() -> None:
+    attempt = _attempt(0, status="schema_rejected", source="markup")
+    turn = _turn(0, accepted_attempt=None, actions=[])
+    report = _evaluate([attempt], [turn])
+    assert report.valid
+    assert report.counters["schema_rejections"] == 1
+    assert report.counters["invalid_markup_calls"] == 1
+    assert report.counters["markup_recoveries"] == 0
 
 
 def test_attempt_schema_forbids_update_or_actions_and_failed_final_attempt_forbids_actions() -> None:
@@ -412,7 +461,7 @@ def test_receipt_backed_prior_reuse_and_creator_credit() -> None:
     "change",
     [
         lambda r, u, t: r.update(authority="fake"),
-        lambda r, u, t: r.update(snapshot_revision=2),
+        lambda r, u, t: r.update(typed_state_revision=2),
         lambda r, u, t: r.update(issued_sequence=191),
         lambda r, u, t: r.update(item_id="foreign"),
         lambda r, u, t: r.update(result_digest="z" * 64),
@@ -531,17 +580,35 @@ def test_evidence_owner_records_survive_json_roundtrip_and_are_sorted_unique() -
     assert not _evaluate([_attempt(0)], [_turn(0)], owners=out_of_order).valid
 
 
-def test_evidence_revision_is_transition_count_not_maximum_index() -> None:
+def test_evidence_snapshot_revision_is_transition_count_not_maximum_index() -> None:
     item = _item(evidence=[0])
     reuse = _update(1, [], used=["rule-1"])
     receipt = _receipt(item, reuse)
-    receipt["evidence_revision"] = 0
+    receipt["evidence_snapshot_revision"] = 0
     report = _evaluate(
         [_attempt(0), _attempt(1, 0), _attempt(1, 1)],
         [_turn(0, update=_update(0, [_add(item)])), _turn(1, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
         [receipt],
     )
     assert not report.valid
+
+
+def test_typed_state_and_evidence_snapshot_revisions_are_independent_domains() -> None:
+    item = _item()
+    reuse = _update(1, [], used=["rule-1"])
+    receipt = _receipt(
+        item,
+        reuse,
+        typed_state_revision=1,
+        evidence_snapshot_revision=17,
+    )
+    report = _evaluate(
+        [_attempt(0), _attempt(1, 0), _attempt(1, 1)],
+        [_turn(0, update=_update(0, [_add(item)])), _turn(1, accepted_attempt=1, update=reuse, receipt_ids=["receipt-1"])],
+        [receipt],
+    )
+    assert report.valid
+    assert report.direct_useful_turn_ids == ("session-a:1",)
 
 
 def test_session_is_bound_to_exactly_one_game_across_all_evidence() -> None:
@@ -571,7 +638,7 @@ def test_same_identity_amend_and_explicit_typed_supersession_preserve_ancestry()
     replacement = _item("rule-2", statement="up reliably moves avatar")
     attempts = [_attempt(0), _attempt(1), _attempt(2), _attempt(3, 0), _attempt(3, 1)]
     reuse = _update(3, [], used=["rule-2"], planned=[_action("UP")], predicted="moves up")
-    receipt = _receipt(replacement, reuse, turn_id=3, snapshot_revision=3, issued_sequence=303)
+    receipt = _receipt(replacement, reuse, turn_id=3, typed_state_revision=3, issued_sequence=303)
     turns = [
         _turn(0, update=_update(0, [_add(original)])),
         _turn(1, update=_update(1, [_amend(amended)])),
@@ -600,6 +667,7 @@ def test_identity_changing_amend_requires_supersedes_current_and_clear_level_rem
         "base_revision": 1,
         "new_revision": 2,
         "applied_sequence": 93,
+        "authority_event_id": None,
     }
     reuse = _update(2, [], used=["rule-1"])
     report = _evaluate(
@@ -616,7 +684,7 @@ def test_identity_changing_amend_with_explicit_marker_preserves_ancestry_until_r
     original = _item()
     changed = _item(statement="up moves avatar exactly one cell")
     reuse = _update(2, [], used=["rule-1"])
-    receipt = _receipt(changed, reuse, turn_id=2, snapshot_revision=2, issued_sequence=203)
+    receipt = _receipt(changed, reuse, turn_id=2, typed_state_revision=2, issued_sequence=203)
     report = _evaluate(
         [_attempt(0), _attempt(1), _attempt(2, 0), _attempt(2, 1)],
         [
@@ -707,11 +775,103 @@ def test_turn_terminal_is_derived_from_authenticated_terminal_flags() -> None:
     assert not _evaluate([_attempt(0)], [terminal_turn]).valid
 
     outcome = _outcome(terminal_turn, 0)
+    outcome["result_payload"]["terminal"]["done"] = True
     outcome["result_payload"]["terminal"]["run_complete"] = True
     outcome["result_digest"] = _digest(outcome["result_payload"])
     report = _evaluate([_attempt(0)], [terminal_turn], outcomes=[outcome])
     assert report.valid
     assert report.eligible_turns == 0
+
+
+@pytest.mark.parametrize(
+    "terminal,level_completed",
+    [
+        ({"done": True, "game_over": False, "run_complete": False}, False),
+        ({"done": False, "game_over": False, "run_complete": True}, False),
+        ({"done": True, "game_over": True, "run_complete": True}, False),
+        ({"done": True, "game_over": False, "run_complete": True}, True),
+        ({"done": False, "game_over": True, "run_complete": False}, True),
+    ],
+)
+def test_terminal_boolean_invariants_are_exact(
+    terminal: dict[str, bool], level_completed: bool
+) -> None:
+    turn = _turn(0, terminal=any(terminal.values()))
+    outcome = _outcome(turn, 0)
+    outcome["result_payload"]["terminal"] = terminal
+    outcome["result_payload"]["level_completed"] = level_completed
+    outcome["result_digest"] = _digest(outcome["result_payload"])
+    assert not _evaluate([_attempt(0)], [turn], outcomes=[outcome]).valid
+
+
+def test_reset_cannot_also_claim_terminal_or_level_completion() -> None:
+    turn = _turn(0, terminal=True, actions=[_action("RESET")])
+    outcome = _outcome(turn, 0)
+    outcome["result_payload"]["terminal"]["game_over"] = True
+    outcome["result_digest"] = _digest(outcome["result_payload"])
+    assert not _evaluate([_attempt(0)], [turn], outcomes=[outcome]).valid
+
+
+@pytest.mark.parametrize("terminal_kind", ["run_complete", "game_over"])
+def test_no_normal_turn_may_follow_authenticated_session_terminal(
+    terminal_kind: str,
+) -> None:
+    terminal_turn = _turn(0, terminal=True)
+    terminal_outcome = _outcome(terminal_turn, 0)
+    if terminal_kind == "run_complete":
+        terminal_outcome["result_payload"]["terminal"].update(
+            done=True, run_complete=True
+        )
+    else:
+        terminal_outcome["result_payload"]["terminal"]["game_over"] = True
+    terminal_outcome["result_digest"] = _digest(terminal_outcome["result_payload"])
+    later_turn = _turn(1)
+    assert not _evaluate(
+        [_attempt(0), _attempt(1)],
+        [terminal_turn, later_turn],
+        outcomes=[terminal_outcome, _outcome(later_turn, 0)],
+    ).valid
+
+
+def test_terminal_frontier_rejects_orphan_later_attempt_outcome_and_owner() -> None:
+    terminal_turn = _turn(0, terminal=True)
+    terminal_outcome = _outcome(terminal_turn, 0)
+    terminal_outcome["result_payload"]["terminal"].update(
+        done=True, run_complete=True
+    )
+    terminal_outcome["result_digest"] = _digest(terminal_outcome["result_payload"])
+
+    later_turn = _turn(1)
+    assert not _evaluate(
+        [_attempt(0), _attempt(1)], [terminal_turn], outcomes=[terminal_outcome]
+    ).valid
+    assert not _evaluate(
+        [_attempt(0)],
+        [terminal_turn],
+        outcomes=[terminal_outcome, _outcome(later_turn, 0)],
+    ).valid
+    owners = [
+        {"transition_index": 0, "session_id": "session-a", "game_id": "game-a"},
+        {"transition_index": 1, "session_id": "session-a", "game_id": "game-a"},
+    ]
+    assert not _evaluate(
+        [_attempt(0)], [terminal_turn], outcomes=[terminal_outcome], owners=owners
+    ).valid
+    ghost_item = _item()
+    ghost_update = _update(0, [], used=["rule-1"])
+    ghost_receipt = _receipt(
+        ghost_item,
+        ghost_update,
+        turn_id=1,
+        typed_state_revision=0,
+        issued_sequence=103,
+    )
+    assert not _evaluate(
+        [_attempt(0)],
+        [terminal_turn],
+        receipts=[ghost_receipt],
+        outcomes=[terminal_outcome],
+    ).valid
 
 
 def test_reset_and_level_completion_require_exactly_one_matching_clear_event() -> None:
@@ -723,6 +883,7 @@ def test_reset_and_level_completion_require_exactly_one_matching_clear_event() -
         "base_revision": 0,
         "new_revision": 1,
         "applied_sequence": 93,
+        "authority_event_id": None,
     }
     reset_turn["lifecycle_events"] = [clear_reset]
     assert _evaluate([_attempt(0)], [reset_turn]).valid
@@ -737,11 +898,38 @@ def test_reset_and_level_completion_require_exactly_one_matching_clear_event() -
         "base_revision": 0,
         "new_revision": 1,
         "applied_sequence": 93,
+        "authority_event_id": None,
     }
     completed_turn["lifecycle_events"] = [clear_level]
     assert _evaluate([_attempt(0)], [completed_turn], outcomes=[completed_outcome]).valid
     completed_turn["lifecycle_events"] = []
     assert not _evaluate([_attempt(0)], [completed_turn], outcomes=[completed_outcome]).valid
+
+
+def test_authenticated_engine_auto_reset_can_clear_between_analyzer_turns() -> None:
+    first_turn = _turn(0, update=_update(0, [_add(_item(scope="level"))]))
+    engine_event = _engine_auto_reset(first_turn)
+    first_turn["lifecycle_events"] = [
+        {
+            "event": "clear_level",
+            "reason": "engine_auto_reset",
+            "base_revision": 1,
+            "new_revision": 2,
+            "applied_sequence": engine_event["issued_sequence"],
+            "authority_event_id": engine_event["event_id"],
+        }
+    ]
+    second_turn = _turn(1, update=_update(2, []))
+    assert _evaluate(
+        [_attempt(0), _attempt(1)],
+        [first_turn, second_turn],
+        engine_events=[engine_event],
+    ).valid
+
+    assert not _evaluate([_attempt(0)], [first_turn], engine_events=[]).valid
+    forged = copy.deepcopy(engine_event)
+    forged["session_id"] = "other"
+    assert not _evaluate([_attempt(0)], [first_turn], engine_events=[forged]).valid
 
 
 def test_signed_action_outcome_payload_is_exact_and_one_transition_cannot_back_two_actions() -> None:
@@ -769,6 +957,7 @@ def test_reset_or_completion_must_be_final_and_cleanup_immediately_follows() -> 
             "base_revision": 0,
             "new_revision": 1,
             "applied_sequence": reset_outcomes[0]["issued_sequence"] + 1,
+            "authority_event_id": None,
         }
     ]
     assert not _evaluate([_attempt(0)], [reset_then_up], outcomes=reset_outcomes).valid
@@ -784,6 +973,7 @@ def test_reset_or_completion_must_be_final_and_cleanup_immediately_follows() -> 
             "base_revision": 0,
             "new_revision": 1,
             "applied_sequence": completed_outcomes[0]["issued_sequence"] + 1,
+            "authority_event_id": None,
         }
     ]
     assert not _evaluate([_attempt(0)], [completed_then_left], outcomes=completed_outcomes).valid
@@ -797,6 +987,7 @@ def test_reset_or_completion_must_be_final_and_cleanup_immediately_follows() -> 
             "base_revision": 0,
             "new_revision": 1,
             "applied_sequence": reset_only_outcome["issued_sequence"] + 2,
+            "authority_event_id": None,
         }
     ]
     assert not _evaluate([_attempt(0)], [reset_only], outcomes=[reset_only_outcome]).valid
