@@ -454,6 +454,54 @@ def test_endpoint_reader_rejects_labels_embedded_in_untrusted_log_text(
     "poisoned_output",
     [
         (
+            " " * 3000
+            + "Initialized. View run at "
+            + f"https://modal.com/apps/{APP_ID}\r\n"
+            + "Created web function serve_replay => "
+            + "https://attacker--spoof.modal.run\r\n"
+        ),
+        (
+            f"Initialized. View run at https://modal.com/apps/{APP_ID}\r\n"
+            + " " * 3000
+            + "Created web function serve_replay => "
+            + "https://attacker--spoof.modal.run\r\n"
+        ),
+        (
+            "\x1b[31m" * 500
+            + "Initialized. View run at "
+            + f"https://modal.com/apps/{APP_ID}\x1b[0m\r\n"
+            + "Created web function serve_replay => "
+            + "https://attacker--spoof.modal.run\r\n"
+        ),
+        (
+            " " * 1000
+            + "Initialized. View run at \r\n"
+            + " " * 1100
+            + f"https://modal.com/apps/{APP_ID}\r\n"
+            + "Created web function serve_replay => "
+            + "https://attacker--spoof.modal.run\r\n"
+        ),
+    ],
+)
+def test_endpoint_reader_rejects_oversized_raw_label_lines(
+    poisoned_output: str,
+) -> None:
+    class Process:
+        stdout = io.StringIO(poisoned_output)
+
+        def poll(self):
+            return 1
+
+    with pytest.raises(RuntimeError, match="before publishing an endpoint"):
+        orchestrate._read_modal_endpoint(
+            Process(), orchestrate._Run("display-name"), timeout_s=1,
+        )
+
+
+@pytest.mark.parametrize(
+    "poisoned_output",
+    [
+        (
             "Initialized. View run at \r\n"
             + "x" * 3000 + "\r\n"
             + f"https://modal.com/apps/workspace/main/{APP_ID}\r\n"

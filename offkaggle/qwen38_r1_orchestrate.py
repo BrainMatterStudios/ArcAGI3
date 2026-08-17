@@ -215,13 +215,13 @@ class _ModalLaunchRecordParser:
         self._kind: str | None = None
         self._value = ""
         self._lines = 0
-        self._chars = 0
+        self._raw_chars = 0
 
     def _reset(self) -> None:
         self._kind = None
         self._value = ""
         self._lines = 0
-        self._chars = 0
+        self._raw_chars = 0
 
     @staticmethod
     def _has_viable_prefix(value: str, fixed_prefix: str) -> bool:
@@ -229,13 +229,15 @@ class _ModalLaunchRecordParser:
             return fixed_prefix.startswith(value)
         return value.startswith(fixed_prefix)
 
-    def _consume_fragment(self, fragment: str) -> str | None:
+    def _consume_fragment(
+        self, fragment: str, *, raw_chars: int,
+    ) -> str | None:
         if self._kind is None:
             return None
         self._lines += 1
-        self._chars += len(fragment)
+        self._raw_chars += raw_chars
         if (self._lines > _MAX_LAUNCH_RECORD_LINES
-                or self._chars > _MAX_LAUNCH_RECORD_CHARS):
+                or self._raw_chars > _MAX_LAUNCH_RECORD_CHARS):
             self._reset()
             return None
 
@@ -265,6 +267,10 @@ class _ModalLaunchRecordParser:
         return endpoint
 
     def feed(self, raw_line: str) -> str | None:
+        raw_chars = len(raw_line)
+        if raw_chars > _MAX_LAUNCH_RECORD_CHARS:
+            self._reset()
+            return None
         line = _ANSI_ESCAPE.sub("", raw_line).rstrip("\r\n")
         labels: list[tuple[int, int, str]] = []
         view_match = _VIEW_RUN_LABEL.match(line)
@@ -294,8 +300,8 @@ class _ModalLaunchRecordParser:
             if kind == "endpoint" and self._run.app_id is None:
                 return None
             self._kind = kind
-            return self._consume_fragment(line[end:])
-        return self._consume_fragment(line)
+            return self._consume_fragment(line[end:], raw_chars=raw_chars)
+        return self._consume_fragment(line, raw_chars=raw_chars)
 
 
 def _install_cleanup(run: _Run) -> None:
