@@ -819,19 +819,38 @@ def preflight_qwen38(base_url: str, token: str, timeout_s: float = 3600) -> None
     print("[screen] exact Qwen3.8 model and Python tool transport: OK", flush=True)
 
 
+def _validated_launch_anchor(
+    value: str | None, *, required: bool,
+) -> str | None:
+    if type(required) is not bool:
+        raise ValueError("parent anchor requirement is invalid")
+    if value is None:
+        if required:
+            raise ValueError("parent anchor is required")
+        return None
+    if (type(value) is not str or len(value) != 64 or value == "0" * 64
+            or any(char not in "0123456789abcdef" for char in value)):
+        raise ValueError("parent anchor is invalid")
+    return value
+
+
 def preflight_host(
-    spec: LaunchSpec, expected_block_contract_sha256: str | None = None,
+    spec: LaunchSpec, expected_block_contract_sha256: str | None = None, *,
+    require_parent_anchor: bool = False,
 ) -> None:
     """Exercise the exact runner/interpreter before waking remote GPU compute."""
+    parent_anchor = _validated_launch_anchor(
+        expected_block_contract_sha256, required=require_parent_anchor)
     env = os.environ.copy()
     env.update(spec.env)
+    runtime_argv = list(spec.argv)
+    if parent_anchor is not None:
+        runtime_argv.extend([
+            "--expected-block-contract-sha256", parent_anchor,
+        ])
+    runtime_argv.append("--host-check")
     completed = subprocess.run(
-        [
-            *spec.argv,
-            "--expected-block-contract-sha256",
-            expected_block_contract_sha256 or ("0" * 64),
-            "--host-check",
-        ],
+        runtime_argv,
         cwd=REPO,
         env=env,
         stdout=subprocess.PIPE,
@@ -846,7 +865,7 @@ def preflight_host(
 
 
 def _run_legacy_block(
-    specs: list[LaunchSpec], expected_block_contract_sha256: str,
+    specs: list[LaunchSpec], expected_block_contract_sha256: str | None,
 ) -> dict[str, int]:
     processes: dict[str, tuple[subprocess.Popen[str], Any]] = {}
     try:
@@ -856,12 +875,14 @@ def _run_legacy_block(
                 "w", encoding="utf-8")
             env = os.environ.copy()
             env.update(spec.env)
-            process = subprocess.Popen(
-                [
-                    *spec.argv,
+            runtime_argv = list(spec.argv)
+            if expected_block_contract_sha256 is not None:
+                runtime_argv.extend([
                     "--expected-block-contract-sha256",
                     expected_block_contract_sha256,
-                ],
+                ])
+            process = subprocess.Popen(
+                runtime_argv,
                 cwd=REPO,
                 env=env,
                 stdout=log_handle,
@@ -956,8 +977,11 @@ def run_block(
     specs: list[LaunchSpec],
     *,
     expected_block_contract_sha256: str | None = None,
+    require_parent_anchor: bool = False,
     signing_authorities: Mapping[str, object] | None = None,
 ) -> dict[str, int]:
+    parent_anchor = _validated_launch_anchor(
+        expected_block_contract_sha256, required=require_parent_anchor)
     try:
         _validate_launch_spec_roles(specs)
     except BaseException:
@@ -967,7 +991,7 @@ def run_block(
         spec for spec in specs if spec.attestation_public_contract is not None
     ]
     if not participating and signing_authorities is None:
-        return _run_legacy_block(specs, expected_block_contract_sha256 or ("0" * 64))
+        return _run_legacy_block(specs, parent_anchor)
     authorities = signing_authorities if signing_authorities is not None else {}
     try:
         _validate_signing_authorities(specs, authorities)
@@ -992,12 +1016,12 @@ def run_block(
                 log_handle = (spec.output_root / "screen_runner.log").open(
                     "w", encoding="utf-8")
                 read_fd, write_fd = os.pipe()
-                runtime_argv = [
-                    *spec.argv,
-                    "--expected-block-contract-sha256",
-                    expected_block_contract_sha256 or ("0" * 64),
-                    "--attestation-seed-fd", str(read_fd),
-                ]
+                runtime_argv = list(spec.argv)
+                if parent_anchor is not None:
+                    runtime_argv.extend([
+                        "--expected-block-contract-sha256", parent_anchor,
+                    ])
+                runtime_argv.extend(["--attestation-seed-fd", str(read_fd)])
                 process = subprocess.Popen(
                     runtime_argv,
                     cwd=REPO,
@@ -1199,7 +1223,10 @@ def main(argv: list[str] | None = None) -> int:
         if not token:
             parser.error("ARC3_VLLM_TOKEN is required for --run-block")
         try:
-            preflight_host(specs[0], parent_anchor)
+            preflight_host(
+                specs[0], parent_anchor,
+                require_parent_anchor=server_identity_v1 is not None,
+            )
             preflight_qwen38(args.base_url, token, timeout_s=args.preflight_timeout)
         except BaseException:
             if authorities is None:
@@ -1208,10 +1235,12 @@ def main(argv: list[str] | None = None) -> int:
         statuses = (
             run_block(
                 specs, expected_block_contract_sha256=parent_anchor,
+                require_parent_anchor=server_identity_v1 is not None,
                 signing_authorities=authorities,
             )
             if authorities is not None else run_block(
                 specs, expected_block_contract_sha256=parent_anchor,
+                require_parent_anchor=server_identity_v1 is not None,
             )
         )
         if any(status != 0 for status in statuses.values()):

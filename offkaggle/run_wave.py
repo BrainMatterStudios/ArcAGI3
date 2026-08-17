@@ -1205,7 +1205,7 @@ def run_with_deadline_observation(
 
 def load_arm_provenance(
     manifest_path: Path, experimental_arm: str,
-    expected_block_contract_sha256: str,
+    expected_block_contract_sha256: str | None = None,
 ) -> dict[str, object]:
     """Load immutable IDs and expectations; CLI arguments never supply them."""
     try:
@@ -1220,13 +1220,22 @@ def load_arm_provenance(
     block = block_expectation_from_dict(payload["contract"])
     validate_request_control_block(block)
     block_digest = canonical_block_contract_sha256(block)
-    if (type(expected_block_contract_sha256) is not str
-            or len(expected_block_contract_sha256) != 64
-            or any(char not in "0123456789abcdef"
-                   for char in expected_block_contract_sha256)):
-        raise RuntimeError("parent anchor is invalid")
-    if block_digest != expected_block_contract_sha256:
-        raise RuntimeError("block contract does not match parent anchor")
+    identity_enabled = any(
+        type(arm.config) is dict and "server_identity_v1" in arm.config
+        for arm in block.arms
+    )
+    if expected_block_contract_sha256 is None:
+        if identity_enabled:
+            raise RuntimeError("parent anchor is required for server identity")
+    else:
+        if (type(expected_block_contract_sha256) is not str
+                or len(expected_block_contract_sha256) != 64
+                or expected_block_contract_sha256 == "0" * 64
+                or any(char not in "0123456789abcdef"
+                       for char in expected_block_contract_sha256)):
+            raise RuntimeError("parent anchor is invalid")
+        if block_digest != expected_block_contract_sha256:
+            raise RuntimeError("block contract does not match parent anchor")
     if payload.get("schema_version") != 2:
         raise RuntimeError("manifest schema version is invalid")
     if payload.get("block_contract_schema_version") != 1:
@@ -1612,8 +1621,8 @@ def _main_impl(
     parser.add_argument("--contract-manifest", type=Path,
                         help="immutable screen manifest written before launch")
     parser.add_argument(
-        "--expected-block-contract-sha256", required=True,
-        help="parent-issued launch anchor for the immutable block contract",
+        "--expected-block-contract-sha256",
+        help="parent-issued launch anchor (required for server identity)",
     )
     parser.add_argument("--experimental-arm",
                         help="experimental arm name in --contract-manifest")
