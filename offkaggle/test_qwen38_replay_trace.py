@@ -232,6 +232,7 @@ def _session_authority(manifest: dict[str, object], session_id: str = "1" * 64):
         "server_identity_sha256": manifest["server_identity_sha256"],
         "receipt_public_key_sha256": canonical_json_sha256(
             manifest["receipt_public_key_v1"]),
+        "server_process_id": "2" * 64,
         "expected_record_count": 120,
     })
 

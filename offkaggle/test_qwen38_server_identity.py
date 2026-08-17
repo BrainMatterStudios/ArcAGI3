@@ -128,10 +128,13 @@ def test_realized_identity_rejects_revision_drift_before_serving(tmp_path: Path)
 
 def _handler(serve, token: str, identity: dict, *, authorization: str = "",
              path: str = "/v1/identity", method: str = "GET", body: bytes = b"",
-             receipt_private_key: str | None = None, persistence_hook=None):
-    cls = serve._auth_proxy_handler(
+             receipt_private_key: str | None = None, persistence_hook=None,
+             upstream_timeout_s: int | None = None, handler_class=None):
+    timeout_kwargs = ({} if upstream_timeout_s is None
+                      else {"upstream_timeout_s": upstream_timeout_s})
+    cls = handler_class or serve._auth_proxy_handler(
         token, identity, receipt_private_key=receipt_private_key,
-        persistence_hook=persistence_hook)
+        persistence_hook=persistence_hook, **timeout_kwargs)
     handler = cls.__new__(cls)
     handler.command = method
     handler.path = path
@@ -173,6 +176,45 @@ def test_identity_endpoint_is_authenticated_and_returns_only_allowlisted_identit
     serialized = allowed[0][1].decode("ascii")
     for forbidden in ("top-secret", "Authorization", "Bearer", "http://", "TOKEN"):
         assert forbidden not in serialized
+
+
+def test_auth_proxy_uses_explicit_upstream_timeout_without_changing_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve = _load("qwen38_proxy_timeout", "modal_vllm_serve_qwen38.py")
+    seen: list[int] = []
+
+    class Upstream:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self):
+            return b"{}"
+
+    def urlopen(_request, *, timeout):
+        seen.append(timeout)
+        return Upstream()
+
+    monkeypatch.setattr(serve.urllib.request, "urlopen", urlopen)
+    explicit, _ = _handler(
+        serve, "token", _identity(), authorization="Bearer token",
+        path="/v1/chat/completions", method="POST", body=b"{}",
+        upstream_timeout_s=300,
+    )
+    explicit._handle()
+    legacy, _ = _handler(
+        serve, "token", _identity(), authorization="Bearer token",
+        path="/v1/chat/completions", method="POST", body=b"{}",
+    )
+    legacy._handle()
+
+    assert seen == [300, serve.PROXY_UPSTREAM_TIMEOUT_S]
 
 
 def test_authenticated_identity_echoes_and_consumes_exact_replay_challenge_once(
@@ -445,6 +487,165 @@ def test_non_2xx_durably_poisons_retry_and_finalization(
         (409, b'{"error":"replay rejected"}', "application/json")]
     assert request_handler("/v1/replay/finalize", b"") == [
         (409, b'{"error":"replay rejected"}', "application/json")]
+
+
+def test_attributable_invalid_attempt_then_all_valid_requests_cannot_finalize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve = _load("qwen38_attributable_invalid", "modal_vllm_serve_qwen38.py")
+    ledger = tmp_path / "ledger"
+    monkeypatch.setenv("ARC3_REPLAY_CHALLENGE_LEDGER", str(ledger))
+    identity = _identity()
+    raw_challenge = "6" * 64
+    challenge_sha256 = hashlib.sha256(bytes.fromhex(raw_challenge)).hexdigest()
+    identity_handler, replies = _handler(
+        serve, "token", identity, authorization="Bearer token",
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=lambda: None,
+    )
+    identity_handler.headers.update({
+        "X-ARC3-Run-Challenge": raw_challenge,
+        "X-ARC3-Manifest-SHA256": "7" * 64,
+        "X-ARC3-Server-Identity-SHA256": canonical_json_sha256(identity),
+    })
+    identity_handler._handle()
+    session_encoded = replies[0][4]
+    session = receipt_crypto.decode_header_document(session_encoded)["payload"]
+    body = b'{"model":"synthetic","return_token_ids":true,"stream":false}'
+
+    def attempt(
+        sequence: int, request_sha256: str, *, correlation_override=None,
+    ):
+        correlation = canonical_json_sha256({
+            "domain": "arc3-qwen38-request-correlation-v2",
+            "manifest_sha256": session["manifest_sha256"],
+            "run_challenge_sha256": session["run_challenge_sha256"],
+            "session_id": session["session_id"],
+            "sequence": sequence,
+            "request_sha256": request_sha256,
+        })
+        handler, output = _handler(
+            serve, "token", identity, authorization="Bearer token",
+            path="/v1/chat/completions", method="POST", body=body,
+            receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+            persistence_hook=lambda: None,
+        )
+        handler.headers.update({
+            "X-ARC3-Replay-Session": session_encoded,
+            "X-ARC3-Sequence": str(sequence),
+            "X-ARC3-Request-SHA256": request_sha256,
+            "X-ARC3-Request-Correlation": (
+                correlation if correlation_override is None
+                else correlation_override),
+        })
+        handler._handle()
+        return output
+
+    assert attempt(0, "0" * 64) == [
+        (400, b'{"error":"invalid request"}', "application/json")]
+    correct_sha256 = hashlib.sha256(body).hexdigest()
+    assert attempt(0, correct_sha256, correlation_override="f" * 64) == [
+        (400, b'{"error":"invalid request"}', "application/json")]
+    for sequence in range(120):
+        assert attempt(sequence, correct_sha256) == [
+            (409, b'{"error":"replay rejected"}', "application/json")]
+
+    state = json.loads((
+        ledger / f"challenge-{challenge_sha256}.json").read_text())
+    assert state["attempts"] == 122
+    assert state["successes"] == 0
+    assert state["errors"] == 122
+    assert state["next_sequence"] == 0
+    finalizer, final_output = _handler(
+        serve, "token", identity, authorization="Bearer token",
+        path="/v1/replay/finalize", method="POST", body=b"",
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=lambda: None,
+    )
+    finalizer.headers["X-ARC3-Replay-Session"] = session_encoded
+    finalizer._handle()
+    assert final_output == [
+        (409, b'{"error":"replay rejected"}', "application/json")]
+
+
+def test_persistence_failure_quarantines_handler_after_bounded_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serve = _load("qwen38_durability_quarantine", "modal_vllm_serve_qwen38.py")
+    monkeypatch.setenv("ARC3_REPLAY_CHALLENGE_LEDGER", str(tmp_path / "ledger"))
+    identity = _identity()
+    persistence_calls = 0
+
+    def persist():
+        nonlocal persistence_calls
+        persistence_calls += 1
+        if persistence_calls > 1:
+            raise RuntimeError("volume commit unavailable")
+
+    raw_challenge = "4" * 64
+    identity_handler, replies = _handler(
+        serve, "token", identity, authorization="Bearer token",
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=persist,
+    )
+    identity_handler.headers.update({
+        "X-ARC3-Run-Challenge": raw_challenge,
+        "X-ARC3-Manifest-SHA256": "5" * 64,
+        "X-ARC3-Server-Identity-SHA256": canonical_json_sha256(identity),
+    })
+    identity_handler._handle()
+    session_encoded = replies[0][4]
+    session = receipt_crypto.decode_header_document(session_encoded)["payload"]
+    body = b'{"model":"synthetic","return_token_ids":true,"stream":false}'
+    request_sha256 = hashlib.sha256(body).hexdigest()
+    correlation = canonical_json_sha256({
+        "domain": "arc3-qwen38-request-correlation-v2",
+        "manifest_sha256": session["manifest_sha256"],
+        "run_challenge_sha256": session["run_challenge_sha256"],
+        "session_id": session["session_id"],
+        "sequence": 0,
+        "request_sha256": request_sha256,
+    })
+    handler_class = type(identity_handler)
+
+    def chat():
+        handler, output = _handler(
+            serve, "token", identity, authorization="Bearer token",
+            path="/v1/chat/completions", method="POST", body=body,
+            handler_class=handler_class,
+        )
+        handler.headers.update({
+            "X-ARC3-Replay-Session": session_encoded,
+            "X-ARC3-Sequence": "0",
+            "X-ARC3-Request-SHA256": request_sha256,
+            "X-ARC3-Request-Correlation": correlation,
+        })
+        handler._handle()
+        return output
+
+    assert chat() == [(502, b'{"error":"upstream unavailable"}', "application/json")]
+    assert persistence_calls == 4
+    assert chat() == [(503, b'{"error":"service unavailable"}', "application/json")]
+    assert persistence_calls == 4
+
+    # Simulate a cold container restart: in-memory quarantine is gone, but the
+    # old authority remains cryptographically bound to the dead process.
+    serve._REPLAY_PROCESS_ID = "e" * 64
+    restarted, restarted_output = _handler(
+        serve, "token", identity, authorization="Bearer token",
+        path="/v1/chat/completions", method="POST", body=body,
+        receipt_private_key=RECEIPT_PRIVATE_KEY_HEX,
+        persistence_hook=lambda: None,
+    )
+    restarted.headers.update({
+        "X-ARC3-Replay-Session": session_encoded,
+        "X-ARC3-Sequence": "0",
+        "X-ARC3-Request-SHA256": request_sha256,
+        "X-ARC3-Request-Correlation": correlation,
+    })
+    restarted._handle()
+    assert restarted_output == [
+        (400, b'{"error":"invalid request"}', "application/json")]
 
 def test_replay_ledger_rejects_symlinked_ancestor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

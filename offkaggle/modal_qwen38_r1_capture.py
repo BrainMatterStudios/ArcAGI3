@@ -12,7 +12,9 @@ import time
 
 from offkaggle import modal_vllm_serve_qwen38 as server
 from offkaggle.qwen38_replay_receipt import public_key_v1_from_private_hex
-from offkaggle.qwen38_replay_trace import REPLAY_TOTAL_SESSION_DEADLINE_S
+from offkaggle.qwen38_replay_trace import (
+    REPLAY_HTTP_REQUEST_TIMEOUT_S, REPLAY_TOTAL_SESSION_DEADLINE_S,
+)
 
 
 if server.modal is None:  # pragma: no cover - depends on optional Modal client
@@ -74,7 +76,8 @@ def serve_replay() -> None:
             server.vllm_cmd(model_path), start_new_session=True)
         server._wait_for_vllm(server.VLLM_READY_TIMEOUT_S, process)
         proxy, proxy_thread = server._run_auth_proxy(
-            server_identity, persistence_hook=server.hf_cache_vol.commit)
+            server_identity, persistence_hook=server.hf_cache_vol.commit,
+            upstream_timeout_s=REPLAY_HTTP_REQUEST_TIMEOUT_S)
         while process.poll() is None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:

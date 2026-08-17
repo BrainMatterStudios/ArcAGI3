@@ -35,20 +35,35 @@ class _Run:
         self.app_name = app_name
         self.process: subprocess.Popen[str] | None = None
         self._cleaned = False
-        self._lock = threading.Lock()
+        self._cleaning = False
+        self._pending_signal: int | None = None
+        self._lock = threading.RLock()
+        self._secret_lock = threading.Lock()
+        self._redaction_closed = False
         self.secrets: list[str] = []
 
     def redact(self, text: str) -> str:
-        for secret in self.secrets:
-            if secret:
-                text = text.replace(secret, "[REDACTED]")
-        return text
+        with self._secret_lock:
+            if self._redaction_closed:
+                return ""
+            for secret in self.secrets:
+                if secret:
+                    text = text.replace(secret, "[REDACTED]")
+            return text
+
+    def defer_signal_if_cleaning(self, signum: int) -> bool:
+        with self._lock:
+            if not self._cleaning:
+                return False
+            self._pending_signal = signum
+            return True
 
     def cleanup(self) -> None:
         with self._lock:
-            if self._cleaned:
+            if self._cleaned or self._cleaning:
                 return
-            self._cleaned = True
+            self._cleaning = True
+        remote_stopped = False
         try:
             process = self.process
             if process is not None:
@@ -67,22 +82,37 @@ class _Run:
                     pass
         finally:
             try:
-                stopped = subprocess.run(
-                    ["modal", "app", "stop", "-y", self.app_name],
-                    text=True, capture_output=True, check=False, timeout=30)
-                if stopped.returncode not in {0, 1}:
+                for _attempt in range(3):
+                    try:
+                        stopped = subprocess.run(
+                            ["modal", "app", "stop", "-y", self.app_name],
+                            text=True, capture_output=True, check=False, timeout=30)
+                    except Exception:  # noqa: BLE001 - cleanup must keep retrying
+                        continue
+                    if stopped.returncode == 0:
+                        remote_stopped = True
+                        break
                     sys.stderr.write(self.redact(stopped.stderr))
-            except (OSError, subprocess.SubprocessError):
-                pass
             finally:
-                for index in range(len(self.secrets)):
-                    self.secrets[index] = ""
+                with self._secret_lock:
+                    for index in range(len(self.secrets)):
+                        self.secrets[index] = ""
+                    self._redaction_closed = True
+                with self._lock:
+                    self._cleaned = remote_stopped
+                    self._cleaning = False
+                    pending_signal = self._pending_signal
+                    self._pending_signal = None
+                if pending_signal is not None:
+                    raise SystemExit(128 + pending_signal)
 
 
 def _install_cleanup(run: _Run) -> None:
     atexit.register(run.cleanup)
 
     def stop(_signum, _frame) -> None:
+        if run.defer_signal_if_cleaning(_signum):
+            return
         run.cleanup()
         raise SystemExit(128 + _signum)
 
@@ -95,37 +125,36 @@ def _read_modal_endpoint(
 ) -> str:
     if process.stdout is None:
         raise RuntimeError("modal serve output is unavailable")
-    lines: queue.Queue[str | None] = queue.Queue()
-    endpoint_found = threading.Event()
+    endpoints: queue.Queue[str | None] = queue.Queue(maxsize=1)
 
     def read_lines() -> None:
+        endpoint_sent = False
         try:
             for line in process.stdout:
-                if endpoint_found.is_set():
-                    sys.stderr.write(run.redact(line))
-                else:
-                    lines.put(line)
+                sys.stderr.write(run.redact(line))
+                if not endpoint_sent:
+                    match = _URL.search(line)
+                    if match is not None:
+                        endpoints.put(match.group(0).rstrip("/") + "/v1")
+                        endpoint_sent = True
         finally:
-            if not endpoint_found.is_set():
-                lines.put(None)
+            if not endpoint_sent:
+                endpoints.put(None)
 
     threading.Thread(target=read_lines, daemon=True).start()
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
-            line = lines.get(timeout=min(1.0, deadline - time.monotonic()))
+            endpoint = endpoints.get(
+                timeout=min(1.0, deadline - time.monotonic()))
         except queue.Empty:
             if process.poll() is not None:
                 raise RuntimeError(
                     "modal serve exited before publishing an endpoint")
             continue
-        if line is None:
+        if endpoint is None:
             raise RuntimeError("modal serve exited before publishing an endpoint")
-        sys.stderr.write(run.redact(line))
-        match = _URL.search(line)
-        if match is not None:
-            endpoint_found.set()
-            return match.group(0).rstrip("/") + "/v1"
+        return endpoint
     raise TimeoutError("modal serve did not publish an endpoint")
 
 

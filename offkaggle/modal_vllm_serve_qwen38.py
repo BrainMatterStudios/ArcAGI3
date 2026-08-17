@@ -142,6 +142,7 @@ CACHE_DIR = "/cache"       # the modal.Volume mount (HF snapshot ~30 GB)
 STARTUP_TIMEOUT_S = 45 * 60   # cold start = 30 GB download + FP8 load
 VLLM_READY_TIMEOUT_S = 40 * 60
 PROXY_UPSTREAM_TIMEOUT_S = 3600  # per-request read timeout proxy -> vLLM
+_REPLAY_PROCESS_ID = secrets.token_hex(32)  # changes on every container process
 
 # Task 7 is a one-shot remote function, never a web endpoint.  Its outer
 # platform cap includes startup; its shorter internal deadline reserves time
@@ -320,10 +321,13 @@ def _terminate_transport_process(process: "subprocess.Popen | None") -> None:
 def _auth_proxy_handler(
     token: str, server_identity: dict[str, object], *,
     receipt_private_key: str | None = None,
-    persistence_hook=None,
+    persistence_hook=None, upstream_timeout_s: int = PROXY_UPSTREAM_TIMEOUT_S,
 ):
     """Create the proxy handler while retaining secrets only in its closure."""
     import http.server
+
+    if type(upstream_timeout_s) is not int or not 1 <= upstream_timeout_s <= 3600:
+        raise ValueError("invalid upstream timeout")
 
     identity_body = json.dumps(
         server_identity, sort_keys=True, separators=(",", ":"),
@@ -332,6 +336,7 @@ def _auth_proxy_handler(
     replay_ledger_dir = os.environ.get(
         "ARC3_REPLAY_CHALLENGE_LEDGER", "/cache/arc3-replay-challenges")
     persistence_lock = threading.Lock()
+    durability_failed = threading.Event()
     try:
         replay_public_key = (
             None if receipt_private_key is None
@@ -368,10 +373,19 @@ def _auth_proxy_handler(
         return directory_fd
 
     def persist_replay_state() -> None:
-        if persistence_hook is None:
+        if persistence_hook is None or durability_failed.is_set():
             raise OSError("replay persistence unavailable")
         with persistence_lock:
-            persistence_hook()
+            if durability_failed.is_set():
+                raise OSError("replay persistence unavailable")
+            for _attempt in range(3):
+                try:
+                    persistence_hook()
+                    return
+                except Exception:  # noqa: BLE001 - quarantine on durability loss
+                    continue
+            durability_failed.set()
+            raise OSError("replay persistence unavailable")
 
     def create_replay_state(challenge_sha256: str, state: dict[str, object]) -> str:
         directory_fd = -1
@@ -501,6 +515,10 @@ def _auth_proxy_handler(
 
         def _handle(self) -> None:
             path_only = self.path.split("?", 1)[0]
+            if durability_failed.is_set() and path_only in {
+                    "/v1/identity", "/v1/chat/completions", "/v1/replay/finalize"}:
+                self._reply(503, b'{"error":"service unavailable"}')
+                return
             replay_challenge = self.headers.get("X-ARC3-Replay-Challenge")
             if replay_challenge is not None and (
                 type(replay_challenge) is not str
@@ -557,6 +575,7 @@ def _auth_proxy_handler(
                         "server_identity_sha256": claimed_identity_sha256,
                         "receipt_public_key_sha256": hashlib.sha256(
                             _receipt_canonical_bytes(replay_public_key)).hexdigest(),
+                        "server_process_id": _REPLAY_PROCESS_ID,
                         "expected_record_count": 120,
                     }
                     try:
@@ -597,17 +616,15 @@ def _auth_proxy_handler(
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except (TypeError, ValueError):
-                self._reply(400, b'{"error":"invalid request"}')
-                return
-            body = self.rfile.read(length) if length else None
+                length = -1
+            length_valid = 0 <= length <= 8_388_608
+            body = None
             session_header = self.headers.get("X-ARC3-Replay-Session")
             if session_header is not None:
                 is_chat = path_only == "/v1/chat/completions" and self.command == "POST"
                 is_finalize = path_only == "/v1/replay/finalize" and self.command == "POST"
                 if (not (is_chat or is_finalize)
-                        or replay_public_key is None or persistence_hook is None
-                        or (is_chat and (type(body) is not bytes or not body))
-                        or (is_finalize and body is not None)):
+                        or replay_public_key is None or persistence_hook is None):
                     self._reply(400, b'{"error":"invalid request"}')
                     return
                 try:
@@ -619,7 +636,8 @@ def _auth_proxy_handler(
                 authority_keys = {
                     "schema_version", "domain", "manifest_sha256",
                     "run_challenge_sha256", "session_id", "server_identity_sha256",
-                    "receipt_public_key_sha256", "expected_record_count",
+                    "receipt_public_key_sha256", "server_process_id",
+                    "expected_record_count",
                 }
                 try:
                     sequence = int(self.headers.get("X-ARC3-Sequence", ""))
@@ -642,11 +660,13 @@ def _auth_proxy_handler(
                         != hashlib.sha256(identity_body).hexdigest()
                         or session_payload.get("receipt_public_key_sha256")
                         != hashlib.sha256(_receipt_canonical_bytes(replay_public_key)).hexdigest()
+                        or session_payload.get("server_process_id")
+                        != _REPLAY_PROCESS_ID
                         or session_payload.get("expected_record_count") != 120
-                        or (is_chat and (
-                            type(sequence) is not int or not 0 <= sequence < 120
-                            or request_sha256 != hashlib.sha256(body).hexdigest()
-                            or request_correlation != expected_correlation))):
+                        or type(session_payload.get("run_challenge_sha256")) is not str
+                        or len(session_payload["run_challenge_sha256"]) != 64
+                        or any(char not in "0123456789abcdef" for char in
+                               session_payload["run_challenge_sha256"])):
                     self._reply(400, b'{"error":"invalid request"}')
                     return
                 directory_fd = -1
@@ -663,15 +683,18 @@ def _auth_proxy_handler(
                             != _receipt_canonical_bytes(authority)
                             or any(type(state.get(key)) is not int for key in (
                                 "next_sequence", "attempts", "successes", "errors"))
+                            or any(state[key] < 0 for key in (
+                                "next_sequence", "attempts", "successes", "errors"))
                             or type(state.get("finalized")) is not bool
                             or state["attempts"] != state["successes"] + state["errors"]
                             or state["next_sequence"] != state["successes"]
-                            or state["errors"] != 0
-                            or state["finalized"]
-                            or (is_chat and state.get("next_sequence") != sequence)):
+                            or not 0 <= state["next_sequence"] <= 120):
                         self._reply(409, b'{"error":"replay rejected"}')
                         return
                     if is_finalize:
+                        if not length_valid or length != 0:
+                            self._reply(400, b'{"error":"invalid request"}')
+                            return
                         if state != {
                             "schema_version": 2,
                             "session_authority_v1": authority,
@@ -706,8 +729,37 @@ def _auth_proxy_handler(
                             200, b'{"status":"finalized"}',
                             replay_final=_encode_receipt_header(final_document))
                         return
+                    request_headers_valid = (
+                        length_valid and length > 0
+                        and type(sequence) is int and 0 <= sequence < 120
+                        and type(request_sha256) is str
+                        and len(request_sha256) == 64
+                        and all(char in "0123456789abcdef" for char in request_sha256)
+                        and request_correlation == expected_correlation)
+                    session_healthy = (
+                        not state["finalized"]
+                        and state["errors"] == 0
+                        and state["attempts"] == state["successes"]
+                        and state["next_sequence"] == sequence)
                     state["attempts"] += 1
                     write_locked_replay_state(directory_fd, state_fd, state)
+                    if not (request_headers_valid and session_healthy):
+                        state["errors"] += 1
+                        write_locked_replay_state(directory_fd, state_fd, state)
+                        self._reply(
+                            400 if not request_headers_valid else 409,
+                            b'{"error":"invalid request"}'
+                            if not request_headers_valid
+                            else b'{"error":"replay rejected"}')
+                        return
+                    body = self.rfile.read(length)
+                    if (type(body) is not bytes or len(body) != length
+                            or request_sha256
+                            != hashlib.sha256(body).hexdigest()):
+                        state["errors"] += 1
+                        write_locked_replay_state(directory_fd, state_fd, state)
+                        self._reply(400, b'{"error":"invalid request"}')
+                        return
                     req = urllib.request.Request(
                         f"http://{VLLM_HOST}:{VLLM_PORT}{self.path}",
                         data=body, method=self.command)
@@ -716,7 +768,7 @@ def _auth_proxy_handler(
                             req.add_header(header, self.headers[header])
                     try:
                         with urllib.request.urlopen(
-                                req, timeout=PROXY_UPSTREAM_TIMEOUT_S) as upstream:
+                                req, timeout=upstream_timeout_s) as upstream:
                             data = upstream.read()
                             parsed = json.loads(data)
                             response_id = parsed.get("id") if type(parsed) is dict else None
@@ -797,6 +849,10 @@ def _auth_proxy_handler(
                         os.close(state_fd)
                     if directory_fd >= 0:
                         os.close(directory_fd)
+            if not length_valid:
+                self._reply(400, b'{"error":"invalid request"}')
+                return
+            body = self.rfile.read(length) if length else None
             req = urllib.request.Request(
                 f"http://{VLLM_HOST}:{VLLM_PORT}{self.path}",
                 data=body, method=self.command)
@@ -805,7 +861,7 @@ def _auth_proxy_handler(
                     req.add_header(h, self.headers[h])
             try:
                 with urllib.request.urlopen(
-                        req, timeout=PROXY_UPSTREAM_TIMEOUT_S) as r:
+                        req, timeout=upstream_timeout_s) as r:
                     data = r.read()
                     self._reply(
                         r.status, data,
@@ -827,6 +883,7 @@ def _auth_proxy_handler(
 def _run_auth_proxy(
     server_identity: dict[str, object], *, persistence_hook=None,
     bind_host: str = "0.0.0.0",
+    upstream_timeout_s: int = PROXY_UPSTREAM_TIMEOUT_S,
 ) -> tuple[object, threading.Thread]:
     """Bearer-token reverse proxy in front of vLLM, stdlib only.
 
@@ -842,7 +899,8 @@ def _run_auth_proxy(
 
     Handler = _auth_proxy_handler(
         token, server_identity, receipt_private_key=receipt_private_key,
-        persistence_hook=persistence_hook)
+        persistence_hook=persistence_hook,
+        upstream_timeout_s=upstream_timeout_s)
     srv = http.server.ThreadingHTTPServer((bind_host, PROXY_PORT), Handler)
     srv.daemon_threads = True
     thread = threading.Thread(target=srv.serve_forever, daemon=True)

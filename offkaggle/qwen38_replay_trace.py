@@ -1331,6 +1331,67 @@ def validate_response_diagnostics_v1(value: object) -> dict[str, object]:
     return json.loads(_canonical_json_bytes(value))
 
 
+def _action_name_is_bound(trees: list[ast.AST]) -> bool:
+    """Conservatively reject any syntax that can shadow the harness action."""
+    for tree in trees:
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Name) and node.id == "action"
+                    and isinstance(node.ctx, (ast.Store, ast.Del))):
+                return True
+            if isinstance(node, ast.arg) and node.arg == "action":
+                return True
+            if (type(node).__name__ in {"TypeVar", "ParamSpec", "TypeVarTuple"}
+                    and getattr(node, "name", None) == "action"):
+                return True
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name == "action":
+                    return True
+            if isinstance(node, ast.alias):
+                if node.name == "*":
+                    return True
+                bound = node.asname or node.name.split(".", 1)[0]
+                if bound == "action":
+                    return True
+            if isinstance(node, ast.ExceptHandler) and node.name == "action":
+                return True
+            if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == "action":
+                return True
+            if isinstance(node, ast.MatchMapping) and node.rest == "action":
+                return True
+    return False
+
+
+def _module_scope_action_call_present(trees: list[ast.AST]) -> bool:
+    """Find bare action calls while excluding locally executed code scopes."""
+    class Visitor(ast.NodeVisitor):
+        found = False
+
+        def visit_Call(self, node: ast.Call) -> None:  # noqa: N802
+            if (isinstance(node.func, ast.Name)
+                    and node.func.id == "action"):
+                self.found = True
+            self.generic_visit(node)
+
+        def visit_FunctionDef(self, _node: ast.FunctionDef) -> None:  # noqa: N802
+            return
+
+        def visit_AsyncFunctionDef(  # noqa: N802
+            self, _node: ast.AsyncFunctionDef,
+        ) -> None:
+            return
+
+        def visit_Lambda(self, _node: ast.Lambda) -> None:  # noqa: N802
+            return
+
+        def visit_ClassDef(self, _node: ast.ClassDef) -> None:  # noqa: N802
+            return
+
+    visitor = Visitor()
+    for tree in trees:
+        visitor.visit(tree)
+    return visitor.found
+
+
 def response_diagnostics_v1(
     request_payload: object, response_payload: object,
 ) -> dict[str, object]:
@@ -1380,12 +1441,9 @@ def response_diagnostics_v1(
                 trees = []
             if trees and len(trees) == call_count:
                 ast_valid = True
-                direct_action = any(
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Name)
-                    and node.func.id == "action"
-                    for tree in trees for node in ast.walk(tree)
-                )
+                direct_action = (
+                    not _action_name_is_bound(trees)
+                    and _module_scope_action_call_present(trees))
     diagnostics = {
         "schema_version": 1,
         "text_fields_valid": text_valid,
@@ -1437,7 +1495,7 @@ def _verified_session_payload(
     keys = {
         "schema_version", "domain", "manifest_sha256", "run_challenge_sha256",
         "session_id", "server_identity_sha256", "receipt_public_key_sha256",
-        "expected_record_count",
+        "server_process_id", "expected_record_count",
     }
     if (set(payload) != keys or payload.get("schema_version") != 2
             or payload.get("domain") != "arc3-qwen38-replay-session-v2"
@@ -1447,6 +1505,7 @@ def _verified_session_payload(
             or payload.get("server_identity_sha256") != manifest["server_identity_sha256"]
             or payload.get("receipt_public_key_sha256")
             != canonical_json_sha256(manifest["receipt_public_key_v1"])
+            or not _is_digest(payload.get("server_process_id"))
             or type(payload.get("expected_record_count")) is not int
             or payload.get("expected_record_count") != REPLAY_PROMPT_COUNT * 3 * 4):
         _fail()
