@@ -365,6 +365,8 @@ def test_request_sample_is_actual_sanitized_and_accounts_for_image_and_tokens() 
         "message_roles": ["user"],
         "message_schema_version": 0,
         "message_content_kinds": [],
+        "message_nested_schema": [],
+        "message_nested_schema_sha256": hashlib.sha256(b"[]").hexdigest(),
         "system_prompt_sha256": None,
         "tool_names": ["python"],
         "tool_schema_sha256": "c1bbbd0ddb9727a8feb07e375ff4a7397c771fa581ce5de5e3e0590e89215244",
@@ -819,6 +821,8 @@ def test_request_recorder_rejects_unsafe_url_before_wrapped_http_call() -> None:
     "model", "seed", "temperature", "top_p", "stream", "tool_choice", "stop",
     "remove_system", "system_prompt", "tool_description", "tool_schema",
     "image_count", "unknown_payload_key", "unknown_chat_template_key",
+    "assistant_tool_calls_mapping", "tool_call_function_extra",
+    "assistant_reasoning_object", "tool_call_id_type",
 ])
 def test_request_recorder_validates_every_request_before_send_and_hashes_log(
     tmp_path: Path, mutation: str,
@@ -916,6 +920,28 @@ def test_request_recorder_validates_every_request_before_send_and_hashes_log(
         wrong["messages"][1]["content"] = wrong["messages"][1]["content"][:1]
     elif mutation == "unknown_chat_template_key":
         wrong["chat_template_kwargs"]["unexpected_control"] = True
+    elif mutation in {
+        "assistant_tool_calls_mapping", "tool_call_function_extra",
+        "assistant_reasoning_object", "tool_call_id_type",
+    }:
+        tool_call = {
+            "id": "call-1", "type": "function",
+            "function": {"name": "python", "arguments": '{"code":"pass"}'},
+        }
+        assistant = {
+            "role": "assistant", "content": None,
+            "reasoning": "compact reasoning", "tool_calls": [tool_call],
+        }
+        tool = {"role": "tool", "tool_call_id": "call-1", "content": "result"}
+        wrong["messages"].extend([assistant, tool])
+        if mutation == "assistant_tool_calls_mapping":
+            assistant["tool_calls"] = {"call-1": tool_call}
+        elif mutation == "tool_call_function_extra":
+            tool_call["function"]["unexpected_control"] = True
+        elif mutation == "assistant_reasoning_object":
+            assistant["reasoning"] = {"private": "object"}
+        else:
+            tool["tool_call_id"] = 7
     else:
         wrong["unexpected_control"] = True
     with pytest.raises(RuntimeError, match="immutable request contract"):
@@ -933,6 +959,37 @@ def test_request_recorder_validates_every_request_before_send_and_hashes_log(
     serialized = log_path.read_text(encoding="utf-8")
     assert "hidden" not in serialized
     assert "private" not in serialized
+
+
+def test_nested_message_evidence_accepts_exact_tool_history_without_content() -> None:
+    driver = load_pc_driver_module()
+    png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    contract = driver._pc_message_contract([
+        {"role": "system", "content": "system secret"},
+        {"role": "user", "content": [
+            {"type": "text", "text": "user secret"},
+            {"type": "image_url", "image_url": {"url": png}},
+        ]},
+        {
+            "role": "assistant", "content": None, "reasoning": "reasoning secret",
+            "tool_calls": [{
+                "id": "call-secret", "type": "function",
+                "function": {"name": "python", "arguments": '{"code":"secret"}'},
+            }],
+        },
+        {"role": "tool", "tool_call_id": "call-secret", "content": "tool secret"},
+    ])
+
+    assert contract["message_roles"] == ["system", "user", "assistant", "tool"]
+    assert contract["content_kinds"] == ["text", "text+image_url", "none", "text"]
+    schema = contract["nested_schema"]
+    assert contract["nested_schema_sha256"] == hashlib.sha256(json.dumps(
+        schema, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode("ascii")).hexdigest()
+    serialized = json.dumps(contract, sort_keys=True)
+    for secret in ("system secret", "user secret", "reasoning secret", "call-secret",
+                   "tool secret", "secret"):
+        assert secret not in serialized
 
 
 @pytest.mark.parametrize("mutation", ["mutate", "delete", "replace_same_bytes"])
@@ -1840,6 +1897,23 @@ def _contracted_block(screen, tmp_path: Path):
             }
             for clone_id, source_id in arm.clone_map
         ]
+        nested_schema = [
+            {"role": "system", "keys": ["content", "role"],
+             "content": {"kind": "text"}},
+            {
+                "role": "user", "keys": ["content", "role"],
+                "content": {"kind": "parts", "parts": [
+                    {"type": "text", "keys": ["text", "type"], "text": "text"},
+                    {
+                        "type": "image_url", "keys": ["image_url", "type"],
+                        "image_url": {"keys": ["url"], "url": "png_data_url"},
+                    },
+                ]},
+            },
+        ]
+        nested_raw = json.dumps(
+            nested_schema, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        ).encode("ascii")
         request_payload = {
             "raw_keys": list(arm.config["request_payload_keys"]),
             "model": arm.model, "temperature": 0.6, "stream": True,
@@ -1848,6 +1922,8 @@ def _contracted_block(screen, tmp_path: Path):
             "message_schema_version": 1,
             "message_roles": ["system", "user"],
             "message_content_kinds": ["text", "text+image_url"],
+            "message_nested_schema": nested_schema,
+            "message_nested_schema_sha256": hashlib.sha256(nested_raw).hexdigest(),
             "system_prompt_sha256": arm.config["system_prompt_sha256"],
             "tool_names": ["python"],
             "tool_schema_sha256": arm.config["tool_schema_sha256"],
@@ -2106,16 +2182,41 @@ def test_complete_replay_gate_never_sets_overall_promotion_ready_and_uses_bound_
     monkeypatch.setattr(screen, "identity_code_paths", lambda runner: {
         "toolkit_scorecard": tmp_path / "scorecard.py", "replay_code": tmp_path / "replay.py",
     })
+    source_ids = sorted({source for arm in expectation.arms for _, source in arm.clone_map})
     dependency_paths = {}
-    for role in ("benchmark:control", "benchmark:candidate", "toolkit_scorecard",
-                 "replay_code", "arcengine:__init__.py"):
+    roles = [
+        *(f"environment:{source}:source" for source in source_ids),
+        *(f"environment:{source}:metadata" for source in source_ids),
+        "toolkit_scorecard", "replay_code", "replay_attestor", "arcengine:__init__.py",
+    ]
+    for role in roles:
         dependency = tmp_path / "dependencies" / role.replace(":", "-")
         dependency.parent.mkdir(parents=True, exist_ok=True)
         dependency.write_text(role, encoding="utf-8")
         dependency_paths[role] = dependency
+
+    def dependency_resolver(**kwargs: object) -> dict[str, Path]:
+        benchmarks = dict(kwargs["benchmark_paths"])
+        for path in benchmarks.values():
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text("{}", encoding="utf-8")
+        return {
+            **dependency_paths,
+            **{f"benchmark:{name}": Path(path) for name, path in benchmarks.items()},
+        }
+
+    real_authority = screen.ReplayAuthority
     monkeypatch.setattr(
-        screen, "authoritative_replay_dependency_paths",
-        lambda **kwargs: dependency_paths,
+        screen, "production_replay_authority",
+        lambda: real_authority(
+            environments_dir=tmp_path,
+            environment_manifest_sha256="e" * 64,
+            toolkit_revision="rev",
+            replay_code_path=dependency_paths["replay_code"],
+            arcengine_version="test",
+            dependency_resolver=dependency_resolver,
+            test_authority=screen.TEST_ONLY_REPLAY_AUTHORITY,
+        ),
     )
 
     summary = screen.summarize_block(expectation, paths, replay_paths)

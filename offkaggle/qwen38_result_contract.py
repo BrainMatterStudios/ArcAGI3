@@ -16,7 +16,7 @@ import posixpath
 import stat as stat_module
 from pathlib import Path
 import tempfile
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
 
@@ -39,6 +39,152 @@ REMAINING_GLOBAL_GATES = (
     "GPU saturation and runtime attestation",
     "competition submission evidence",
 )
+REGISTERED_PROMOTION_PURPOSE = "quality"
+
+
+def _promotion_purpose_violations(block: "BlockExpectation") -> list[str]:
+    if block.promotion_mode and block.purpose != REGISTERED_PROMOTION_PURPOSE:
+        return ["promotion mode requires the registered quality purpose"]
+    return []
+
+
+def _message_schema_evidence_violations(
+    payload: Mapping[str, Any], prefix: str, *, expected_image_count: int | None = None,
+) -> list[str]:
+    """Validate content-free nested request evidence independently of the driver."""
+    violations: list[str] = []
+    schema = payload.get("message_nested_schema")
+    digest = payload.get("message_nested_schema_sha256")
+    if not isinstance(schema, list) or len(schema) < 2:
+        return [f"{prefix}.message_nested_schema is invalid"]
+    try:
+        canonical = json.dumps(
+            schema, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+            allow_nan=False,
+        ).encode("ascii")
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return [f"{prefix}.message_nested_schema is not canonicalizable"]
+    if (not isinstance(digest, str) or len(digest) != 64
+            or hashlib.sha256(canonical).hexdigest() != digest):
+        violations.append(f"{prefix}.message_nested_schema_sha256 differs")
+    derived_roles: list[str] = []
+    derived_kinds: list[str] = []
+    derived_image_count = 0
+    pending_tools = 0
+    for index, item in enumerate(schema):
+        item_prefix = f"{prefix}.message_nested_schema[{index}]"
+        if not isinstance(item, Mapping):
+            violations.append(f"{item_prefix} is not an object")
+            continue
+        role = item.get("role")
+        derived_roles.append(role if isinstance(role, str) else "invalid")
+        if role == "system":
+            if (index != 0 or set(item) != {"role", "keys", "content"}
+                    or item.get("keys") != ["content", "role"]
+                    or item.get("content") != {"kind": "text"}):
+                violations.append(f"{item_prefix} system schema is invalid")
+            derived_kinds.append("text")
+        elif role == "user":
+            content = item.get("content")
+            if (set(item) != {"role", "keys", "content"}
+                    or item.get("keys") != ["content", "role"]
+                    or not isinstance(content, Mapping)):
+                violations.append(f"{item_prefix} user schema is invalid")
+                derived_kinds.append("invalid")
+                continue
+            if content == {"kind": "text"}:
+                derived_kinds.append("text")
+                continue
+            parts = content.get("parts")
+            if set(content) != {"kind", "parts"} or content.get("kind") != "parts" or (
+                not isinstance(parts, list) or not parts
+            ):
+                violations.append(f"{item_prefix} user content schema is invalid")
+                derived_kinds.append("invalid")
+                continue
+            part_kinds: list[str] = []
+            for part in parts:
+                if part == {"type": "text", "keys": ["text", "type"], "text": "text"}:
+                    part_kinds.append("text")
+                elif part == {
+                    "type": "image_url", "keys": ["image_url", "type"],
+                    "image_url": {"keys": ["url"], "url": "png_data_url"},
+                }:
+                    part_kinds.append("image_url")
+                    derived_image_count += 1
+                else:
+                    violations.append(f"{item_prefix} content part schema is invalid")
+                    part_kinds.append("invalid")
+            derived_kinds.append("+".join(part_kinds))
+        elif role == "assistant":
+            if set(item) != {"role", "keys", "content", "reasoning", "tool_calls"}:
+                violations.append(f"{item_prefix} assistant schema is not exact")
+                derived_kinds.append("invalid")
+                continue
+            keys = item.get("keys")
+            if (not isinstance(keys, list) or "role" not in keys
+                    or keys != sorted(keys)
+                    or not set(keys).issubset({"role", "content", "reasoning", "tool_calls"})):
+                violations.append(f"{item_prefix} assistant keys are invalid")
+            content = item.get("content")
+            reasoning = item.get("reasoning")
+            tool_calls = item.get("tool_calls")
+            content_kind = content.get("kind") if isinstance(content, Mapping) else None
+            reasoning_kind = reasoning.get("kind") if isinstance(reasoning, Mapping) else None
+            if (content not in ({"kind": "absent"}, {"kind": "none"}, {"kind": "text"})
+                    or (content_kind == "absent") != ("content" not in (keys or []))):
+                violations.append(f"{item_prefix} assistant content is invalid")
+            if (reasoning not in ({"kind": "absent"}, {"kind": "text"})
+                    or (reasoning_kind == "absent") != ("reasoning" not in (keys or []))):
+                violations.append(f"{item_prefix} assistant reasoning is invalid")
+            if tool_calls == {"kind": "absent"}:
+                if "tool_calls" in (keys or []):
+                    violations.append(f"{item_prefix} assistant tool_calls key differs")
+            elif isinstance(tool_calls, Mapping):
+                items = tool_calls.get("items")
+                count = tool_calls.get("count")
+                if (set(tool_calls) != {"kind", "count", "items"}
+                        or tool_calls.get("kind") != "list"
+                        or type(count) is not int or count <= 0
+                        or not isinstance(items, list) or len(items) != count
+                        or "tool_calls" not in (keys or [])):
+                    violations.append(f"{item_prefix} assistant tool_calls is invalid")
+                else:
+                    expected_call = {
+                        "keys": ["function", "id", "type"], "id": "nonempty_text",
+                        "type": "function", "function": {
+                            "keys": ["arguments", "name"], "name": "python",
+                            "arguments": "text",
+                        },
+                    }
+                    if any(call != expected_call for call in items):
+                        violations.append(f"{item_prefix} nested tool call schema is invalid")
+                    pending_tools += count
+            else:
+                violations.append(f"{item_prefix} assistant tool_calls is invalid")
+            derived_kinds.append(content_kind if isinstance(content_kind, str) else "invalid")
+        elif role == "tool":
+            if item != {
+                "role": "tool", "keys": ["content", "role", "tool_call_id"],
+                "tool_call_id": "matching_nonempty_text", "function_name": "python",
+                "content": {"kind": "text"},
+            } or pending_tools <= 0:
+                violations.append(f"{item_prefix} tool schema is invalid")
+            else:
+                pending_tools -= 1
+            derived_kinds.append("text")
+        else:
+            violations.append(f"{item_prefix} role is invalid")
+            derived_kinds.append("invalid")
+    if pending_tools:
+        violations.append(f"{prefix}.message_nested_schema has unresolved tool calls")
+    if derived_roles != payload.get("message_roles"):
+        violations.append(f"{prefix}.message_roles differs from nested evidence")
+    if derived_kinds != payload.get("message_content_kinds"):
+        violations.append(f"{prefix}.message_content_kinds differs from nested evidence")
+    if expected_image_count is not None and derived_image_count != expected_image_count:
+        violations.append(f"{prefix}.image count differs from nested evidence")
+    return violations
 
 
 def canonical_endpoint_fingerprint(url: str) -> dict[str, str]:
@@ -103,6 +249,33 @@ class BlockExpectation:
     arms: tuple[ArmExpectation, ...]
     allow_deadline_cancellation: bool = False
     promotion_mode: bool = False
+
+
+TEST_ONLY_REPLAY_AUTHORITY = object()
+_PRODUCTION_REPLAY_AUTHORITY = object()
+
+
+@dataclass(frozen=True)
+class ReplayAuthority:
+    """Inputs from trusted local runtime state used to re-derive replay authority."""
+
+    environments_dir: Path
+    environment_manifest_sha256: str
+    toolkit_revision: str
+    replay_code_path: Path
+    arcengine_version: str
+    replay_validator: Callable[..., Any] | None = None
+    dependency_resolver: Callable[..., Mapping[str, Path]] | None = None
+    test_authority: object | None = None
+
+    def __post_init__(self) -> None:
+        if (self.test_authority is not TEST_ONLY_REPLAY_AUTHORITY
+                and self.test_authority is not _PRODUCTION_REPLAY_AUTHORITY):
+            raise ValueError("replay authority requires a trusted factory or test authority")
+        if self.test_authority is _PRODUCTION_REPLAY_AUTHORITY and (
+            self.replay_validator is not None or self.dependency_resolver is not None
+        ):
+            raise ValueError("replay adapters require explicit test authority")
 
 
 def _jsonable(value: Any) -> Any:
@@ -448,7 +621,8 @@ def _validate_effective_identity(
             if set(payload) != {
                 "raw_keys", "model", "stream", "temperature", "top_p", "top_k", "seed",
                 "max_tokens", "thinking", "tool_choice", "message_schema_version",
-                "message_roles", "message_content_kinds", "system_prompt_sha256",
+                "message_roles", "message_content_kinds", "message_nested_schema",
+                "message_nested_schema_sha256", "system_prompt_sha256",
                 "tool_names", "tool_schema_sha256",
             }:
                 violations.append(f"{prefix}.request_sample.payload schema is not exact")
@@ -476,6 +650,11 @@ def _validate_effective_identity(
             if payload.get("tool_schema_sha256") != arm.config.get("tool_schema_sha256"):
                 violations.append(
                     f"{prefix}.request_sample.payload.tool_schema_sha256 does not match manifest")
+            sample_images = request.get("images")
+            violations.extend(_message_schema_evidence_violations(
+                payload, f"{prefix}.request_sample.payload",
+                expected_image_count=(len(sample_images)
+                                      if isinstance(sample_images, list) else None)))
             if "stop" in (payload.get("raw_keys") or []) or arm.config.get("stop_tokens") != []:
                 violations.append(f"{prefix}.request_sample.payload.stop contract is invalid")
         if request.get("image_schema_version") != arm.config.get("image_schema_version"):
@@ -612,7 +791,8 @@ def _validate_effective_identity(
             expected_payload_keys = {
                 "raw_keys", "model", "stream", "temperature", "top_p", "top_k", "seed",
                 "max_tokens", "thinking", "tool_choice", "message_schema_version",
-                "message_roles", "message_content_kinds", "system_prompt_sha256",
+                "message_roles", "message_content_kinds", "message_nested_schema",
+                "message_nested_schema_sha256", "system_prompt_sha256",
                 "tool_names", "tool_schema_sha256",
             }
             if set(payload) != expected_payload_keys:
@@ -632,6 +812,11 @@ def _validate_effective_identity(
             if payload.get("tool_schema_sha256") != arm.config.get("tool_schema_sha256"):
                 violations.append(
                     f"{prefix}.requests[{index}].payload.tool_schema_sha256 does not match")
+            record_images = request_record.get("images")
+            violations.extend(_message_schema_evidence_violations(
+                payload, f"{prefix}.requests[{index}].payload",
+                expected_image_count=(len(record_images)
+                                      if isinstance(record_images, list) else None)))
             if payload.get("raw_keys") != arm.config.get("request_payload_keys"):
                 violations.append(f"{prefix}.requests[{index}].payload.raw_keys does not match")
             if "stop" in (payload.get("raw_keys") or []) or arm.config.get("stop_tokens") != []:
@@ -954,6 +1139,7 @@ def validate_block_results(
     violations: list[str] = []
     if block.purpose not in {"quality", "queue_stress"}:
         violations.append(f"block purpose {block.purpose!r} is invalid")
+    violations.extend(_promotion_purpose_violations(block))
     arm_names = [arm.experimental_arm for arm in block.arms]
     expected_names = set(arm_names)
     if not arm_names:
@@ -1083,6 +1269,7 @@ def validate_manifest_contract(
         return [f"manifest cannot be revalidated:{type(exc).__name__}"]
     expected_digest = canonical_block_contract_sha256(loaded)
     violations: list[str] = []
+    violations.extend(_promotion_purpose_violations(loaded))
     if payload.get("schema_version") != 2:
         violations.append("manifest schema version is invalid")
     if payload.get("block_contract_schema_version") != BLOCK_CONTRACT_SCHEMA_VERSION:
@@ -1149,6 +1336,9 @@ def complete_summary_projection(
     replay_sidecar_sha256: Mapping[str, str],
 ) -> dict[str, Any]:
     """Pure complete-status projection shared by the writer and consumer."""
+    purpose_violations = _promotion_purpose_violations(block)
+    if purpose_violations:
+        raise ValueError(purpose_violations[0])
     names = {arm.experimental_arm for arm in block.arms}
     if (not names or len(names) != len(block.arms) or set(block.arm_roots) != names
             or set(results) != names):
@@ -1254,6 +1444,176 @@ def _file_identity(path: Path) -> dict[str, Any]:
     return _stable_file_identity(path)[1]
 
 
+def _production_replay_functions() -> tuple[
+    Callable[..., Any], Callable[..., Any], Callable[..., Any],
+]:
+    try:
+        from replay_attestation import (  # type: ignore[import-not-found]
+            authoritative_replay_dependency_paths,
+            replay_facts_from_dict,
+            revalidate_replay_sidecar_bound,
+        )
+    except ModuleNotFoundError:
+        from offkaggle.replay_attestation import (
+            authoritative_replay_dependency_paths,
+            replay_facts_from_dict,
+            revalidate_replay_sidecar_bound,
+        )
+    return (
+        authoritative_replay_dependency_paths,
+        revalidate_replay_sidecar_bound,
+        replay_facts_from_dict,
+    )
+
+
+def production_replay_authority() -> ReplayAuthority:
+    """Derive production replay roots and versions from the verified local checkout."""
+    try:
+        from run_wave import (  # type: ignore[import-not-found]
+            REPO, _git_common_dir, environment_manifest_sha256,
+            identity_code_paths, resolve_environment_files, toolkit_revision,
+        )
+    except ModuleNotFoundError:
+        from offkaggle.run_wave import (
+            REPO, _git_common_dir, environment_manifest_sha256,
+            identity_code_paths, resolve_environment_files, toolkit_revision,
+        )
+    import arcengine
+
+    environment_root = resolve_environment_files(REPO, _git_common_dir(REPO))
+    paths = identity_code_paths(REPO / "offkaggle/run_wave.py")
+    return ReplayAuthority(
+        environments_dir=environment_root,
+        environment_manifest_sha256=environment_manifest_sha256(environment_root),
+        toolkit_revision=toolkit_revision(),
+        replay_code_path=paths["replay_code"],
+        arcengine_version=str(getattr(arcengine, "__version__", "unknown")),
+        test_authority=_PRODUCTION_REPLAY_AUTHORITY,
+    )
+
+
+def _authoritative_replay_dependencies(
+    block: BlockExpectation,
+    result_paths: Mapping[str, Path],
+    authority: ReplayAuthority,
+) -> dict[str, Path]:
+    resolver = authority.dependency_resolver or _production_replay_functions()[0]
+    benchmark_paths = {
+        arm.experimental_arm: (
+            result_paths[arm.experimental_arm].parent
+            / "taaf_harness_artifacts/benchmark.json"
+        )
+        for arm in block.arms
+    }
+    resolved = resolver(
+        benchmark_paths=benchmark_paths,
+        clone_maps={arm.experimental_arm: arm.clone_map for arm in block.arms},
+        environments_dir=authority.environments_dir,
+        replay_code_path=authority.replay_code_path,
+    )
+    if not isinstance(resolved, Mapping):
+        raise ValueError("replay dependency resolver did not return a mapping")
+    paths = {str(role): Path(path) for role, path in resolved.items()}
+    source_ids = {source for arm in block.arms for _, source in arm.clone_map}
+    required_roles = {
+        *(f"benchmark:{arm.experimental_arm}" for arm in block.arms),
+        *(f"environment:{source}:source" for source in source_ids),
+        *(f"environment:{source}:metadata" for source in source_ids),
+        "toolkit_scorecard", "replay_code", "replay_attestor",
+    }
+    arcengine_roles = {role for role in paths if role.startswith("arcengine:")}
+    if (not arcengine_roles or set(paths) != required_roles | arcengine_roles
+            or any(not role.removeprefix("arcengine:") for role in arcengine_roles)):
+        raise ValueError("replay dependency role set is not exact")
+    for name, benchmark in benchmark_paths.items():
+        if paths[f"benchmark:{name}"].absolute() != benchmark.absolute():
+            raise ValueError("replay benchmark dependency path was substituted")
+    return dict(sorted(paths.items()))
+
+
+def _declared_replay_fact_violations(
+    block: BlockExpectation,
+    *,
+    result_paths: Mapping[str, Path],
+    replay_paths: Mapping[str, Path],
+) -> list[str]:
+    """Bind production provenance roles to exact sidecar identities before hashing."""
+    decode_fact = _production_replay_functions()[2]
+    violations: list[str] = []
+    for arm in block.arms:
+        name = arm.experimental_arm
+        try:
+            sidecar = json.loads(_stable_file_identity(replay_paths[name])[0])
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            violations.append(f"{name}: replay sidecar cannot be decoded:{type(exc).__name__}")
+            continue
+        if (not isinstance(sidecar, Mapping)
+                or set(sidecar) != {"schema_version", "facts"}
+                or sidecar.get("schema_version") != 1
+                or not isinstance(sidecar.get("facts"), list)):
+            violations.append(f"{name}: replay sidecar fact schema is not exact")
+            continue
+        observed: list[tuple[str, str, str]] = []
+        expected_result_sha256 = _file_identity(result_paths[name])["sha256"]
+        for index, raw in enumerate(sidecar["facts"]):
+            try:
+                fact = decode_fact(raw)
+            except (TypeError, ValueError) as exc:
+                violations.append(f"{name}: facts[{index}] is invalid:{exc}")
+                continue
+            observed.append((fact.experimental_arm, fact.clone_id, fact.source_id))
+            if fact.result_sha256 != expected_result_sha256:
+                violations.append(f"{name}: facts[{index}] result digest differs")
+        expected = [
+            (name, clone_id, source_id) for clone_id, source_id in arm.clone_map
+        ]
+        if Counter(observed) != Counter(expected) or len(observed) != len(expected):
+            violations.append(f"{name}: replay sidecar identities are not exact")
+    return violations
+
+
+def _promotion_replay_revalidation_violations(
+    block: BlockExpectation,
+    *,
+    results: Mapping[str, Mapping[str, Any]],
+    result_paths: Mapping[str, Path],
+    replay_paths: Mapping[str, Path],
+    authority: ReplayAuthority,
+) -> list[str]:
+    validator = authority.replay_validator or _production_replay_functions()[1]
+    violations: list[str] = []
+    for arm in block.arms:
+        name = arm.experimental_arm
+        result_identity = _file_identity(result_paths[name])
+        replay_identity = _file_identity(replay_paths[name])
+        validation = validator(
+            replay_path=replay_paths[name],
+            result_path=result_paths[name],
+            benchmark_path=(result_paths[name].parent /
+                            "taaf_harness_artifacts/benchmark.json"),
+            arm_root=arm.arm_root,
+            block_id=arm.block_id,
+            run_id=arm.run_id,
+            experimental_arm=name,
+            clone_map=arm.clone_map,
+            environments_dir=authority.environments_dir,
+            environment_seed=int(arm.config["seed"]),
+            environment_manifest_sha256=authority.environment_manifest_sha256,
+            toolkit_revision=authority.toolkit_revision,
+            replay_code_path=authority.replay_code_path,
+            arcengine_version=authority.arcengine_version,
+        )
+        observed = tuple(getattr(validation, "violations", ("invalid adapter result",)))
+        violations.extend(f"{name}: {item}" for item in observed)
+        if getattr(validation, "result_payload", None) != results[name]:
+            violations.append(f"{name}: replay result payload differs")
+        if getattr(validation, "result_sha256", None) != result_identity["sha256"]:
+            violations.append(f"{name}: replay result digest differs")
+        if getattr(validation, "sidecar_sha256", None) != replay_identity["sha256"]:
+            violations.append(f"{name}: replay sidecar digest differs")
+    return violations
+
+
 def build_summary_provenance(
     block: BlockExpectation,
     *,
@@ -1261,9 +1621,13 @@ def build_summary_provenance(
     result_paths: Mapping[str, Path],
     replay_paths: Mapping[str, Path] | None,
     dependency_paths: Mapping[str, Path] | None = None,
+    replay_authority: ReplayAuthority | None = None,
     results: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Bind the exact re-openable evidence graph consumed after summarization."""
+    purpose_violations = _promotion_purpose_violations(block)
+    if purpose_violations:
+        raise ValueError(purpose_violations[0])
     expected_names = {arm.experimental_arm for arm in block.arms}
     if not expected_names or len(expected_names) != len(block.arms):
         raise ValueError("expected arm set must be nonempty and unique")
@@ -1273,8 +1637,21 @@ def build_summary_provenance(
         raise ValueError("result path set is not exact")
     if replay_paths is not None and set(replay_paths) != expected_names:
         raise ValueError("replay path set is not exact")
-    if block.promotion_mode and (replay_paths is None or not dependency_paths):
-        raise ValueError("promotion replay dependencies are required")
+    if block.promotion_mode:
+        if replay_paths is None:
+            raise ValueError("promotion replay authority is required")
+        if dependency_paths is not None:
+            raise ValueError("promotion replay dependencies cannot be caller supplied")
+        replay_authority = replay_authority or production_replay_authority()
+        if replay_authority.test_authority is _PRODUCTION_REPLAY_AUTHORITY:
+            fact_violations = _declared_replay_fact_violations(
+                block, result_paths=result_paths, replay_paths=replay_paths)
+            if fact_violations:
+                raise ValueError("; ".join(fact_violations))
+        dependency_paths = _authoritative_replay_dependencies(
+            block, result_paths, replay_authority)
+    elif replay_authority is not None:
+        raise ValueError("replay authority is only valid for promotion mode")
     if manifest_path.resolve(strict=False) != (block.block_root / "screen_manifest.json").resolve(
         strict=False
     ):
@@ -1365,6 +1742,7 @@ def is_consumable_summary(
     result_paths: Mapping[str, Path] | None = None,
     replay_paths: Mapping[str, Path] | None = None,
     dependency_paths: Mapping[str, Path] | None = None,
+    replay_authority: ReplayAuthority | None = None,
 ) -> bool:
     if manifest_path is None or result_paths is None:
         return False
@@ -1408,7 +1786,17 @@ def is_consumable_summary(
         recorded_dependencies = summary["provenance"].get("replay_dependencies")
         if not isinstance(recorded_dependencies, Mapping):
             return False
-        if bool(recorded_dependencies) != bool(dependency_paths):
+        if block.promotion_mode:
+            if dependency_paths is not None or replay_paths is None or not recorded_dependencies:
+                return False
+            replay_authority = replay_authority or production_replay_authority()
+            if _promotion_replay_revalidation_violations(
+                block, results=results, result_paths=result_paths,
+                replay_paths=replay_paths, authority=replay_authority,
+            ):
+                return False
+        elif (replay_authority is not None
+              or bool(recorded_dependencies) != bool(dependency_paths)):
             return False
         current = build_summary_provenance(
             block,
@@ -1416,10 +1804,12 @@ def is_consumable_summary(
             result_paths=result_paths,
             replay_paths=replay_paths,
             dependency_paths=dependency_paths,
+            replay_authority=replay_authority,
             results=results,
         )
     except (
-        KeyError, OSError, TypeError, ValueError, json.JSONDecodeError,
+        ArithmeticError, ImportError, KeyError, OSError, RuntimeError,
+        TypeError, ValueError, json.JSONDecodeError,
     ):
         return False
     replay_digests = {

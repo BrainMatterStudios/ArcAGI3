@@ -442,58 +442,166 @@ def _pc_message_contract(messages):
         raise RuntimeError("[pc] immutable request contract drifted: messages")
     roles = []
     content_kinds = []
+    nested_schema = []
     system_prompt = None
     image_count = 0
+    pending_tool_calls = {}
+    missing = object()
     for index, message in enumerate(messages):
         if not isinstance(message, dict):
             raise RuntimeError("[pc] immutable request contract drifted: messages")
         role = message.get("role")
-        allowed_keys = {
-            "system": {"role", "content"},
-            "user": {"role", "content"},
-            "assistant": {"role", "content", "reasoning", "tool_calls"},
-            "tool": {"role", "tool_call_id", "content"},
-        }
-        if role not in allowed_keys or not set(message).issubset(allowed_keys[role]):
+        allowed_keys = {"system", "user", "assistant", "tool"}
+        if role not in allowed_keys:
             raise RuntimeError("[pc] immutable request contract drifted: message_schema")
-        if index == 0:
-            if role != "system" or set(message) != {"role", "content"}:
+        keys = sorted(message)
+        if role == "system":
+            if index != 0 or set(message) != {"role", "content"}:
                 raise RuntimeError("[pc] immutable request contract drifted: system_message")
             system_prompt = message.get("content")
             if not isinstance(system_prompt, str) or not system_prompt:
                 raise RuntimeError("[pc] immutable request contract drifted: system_message")
-        elif role == "system":
-            raise RuntimeError("[pc] immutable request contract drifted: system_message")
-        roles.append(role)
-        content = message.get("content")
-        if isinstance(content, str) or content is None:
-            content_kinds.append("text" if isinstance(content, str) else "none")
-            continue
-        if role != "user" or not isinstance(content, list) or not content:
-            raise RuntimeError("[pc] immutable request contract drifted: message_content")
-        part_kinds = []
-        for part in content:
-            if not isinstance(part, dict) or part.get("type") not in {"text", "image_url"}:
-                raise RuntimeError("[pc] immutable request contract drifted: message_content")
-            if part["type"] == "text":
-                if set(part) != {"type", "text"} or not isinstance(part.get("text"), str):
-                    raise RuntimeError("[pc] immutable request contract drifted: message_content")
+            content_kinds.append("text")
+            nested_schema.append({
+                "role": "system", "keys": keys, "content": {"kind": "text"},
+            })
+        elif role == "user":
+            if set(message) != {"role", "content"}:
+                raise RuntimeError("[pc] immutable request contract drifted: user_message")
+            content = message["content"]
+            if isinstance(content, str):
+                content_kinds.append("text")
+                nested_schema.append({
+                    "role": "user", "keys": keys, "content": {"kind": "text"},
+                })
+            elif isinstance(content, list) and content:
+                part_kinds = []
+                part_schema = []
+                for part in content:
+                    if not isinstance(part, dict) or part.get("type") not in {
+                        "text", "image_url",
+                    }:
+                        raise RuntimeError(
+                            "[pc] immutable request contract drifted: message_content")
+                    if part["type"] == "text":
+                        if (set(part) != {"type", "text"}
+                                or not isinstance(part.get("text"), str)):
+                            raise RuntimeError(
+                                "[pc] immutable request contract drifted: message_content")
+                        part_schema.append({
+                            "type": "text", "keys": sorted(part), "text": "text",
+                        })
+                    else:
+                        image_url = part.get("image_url")
+                        if (set(part) != {"type", "image_url"}
+                                or not isinstance(image_url, dict)
+                                or set(image_url) != {"url"}
+                                or _pc_png_dimensions(image_url.get("url")) is None):
+                            raise RuntimeError(
+                                "[pc] immutable request contract drifted: image_schema")
+                        image_count += 1
+                        part_schema.append({
+                            "type": "image_url", "keys": sorted(part),
+                            "image_url": {"keys": sorted(image_url), "url": "png_data_url"},
+                        })
+                    part_kinds.append(part["type"])
+                content_kinds.append("+".join(part_kinds))
+                nested_schema.append({
+                    "role": "user", "keys": keys,
+                    "content": {"kind": "parts", "parts": part_schema},
+                })
             else:
-                image_url = part.get("image_url")
-                if (set(part) != {"type", "image_url"} or not isinstance(image_url, dict)
-                        or set(image_url) != {"url"}):
-                    raise RuntimeError("[pc] immutable request contract drifted: image_schema")
-                if _pc_png_dimensions(image_url.get("url")) is None:
-                    raise RuntimeError("[pc] immutable request contract drifted: image_schema")
-                image_count += 1
-            part_kinds.append(part["type"])
-        content_kinds.append("+".join(part_kinds))
+                raise RuntimeError("[pc] immutable request contract drifted: user_content")
+        elif role == "assistant":
+            if (not set(message).issubset({"role", "content", "reasoning", "tool_calls"})
+                    or len(message) < 2):
+                raise RuntimeError("[pc] immutable request contract drifted: assistant_message")
+            content = message.get("content", missing)
+            if content is missing:
+                content_kind = "absent"
+            elif content is None:
+                content_kind = "none"
+            elif isinstance(content, str):
+                content_kind = "text"
+            else:
+                raise RuntimeError("[pc] immutable request contract drifted: assistant_content")
+            reasoning = message.get("reasoning", missing)
+            if reasoning is missing:
+                reasoning_kind = "absent"
+            elif isinstance(reasoning, str):
+                reasoning_kind = "text"
+            else:
+                raise RuntimeError("[pc] immutable request contract drifted: assistant_reasoning")
+            raw_tool_calls = message.get("tool_calls", missing)
+            tool_call_schema = {"kind": "absent"}
+            if raw_tool_calls is not missing:
+                if not isinstance(raw_tool_calls, list) or not raw_tool_calls:
+                    raise RuntimeError("[pc] immutable request contract drifted: tool_calls")
+                items = []
+                for tool_call in raw_tool_calls:
+                    if (not isinstance(tool_call, dict)
+                            or set(tool_call) != {"id", "type", "function"}
+                            or not isinstance(tool_call.get("id"), str)
+                            or not tool_call["id"]
+                            or tool_call.get("type") != "function"):
+                        raise RuntimeError("[pc] immutable request contract drifted: tool_call")
+                    function = tool_call.get("function")
+                    if (not isinstance(function, dict)
+                            or set(function) != {"name", "arguments"}
+                            or function.get("name") != "python"
+                            or not isinstance(function.get("arguments"), str)):
+                        raise RuntimeError(
+                            "[pc] immutable request contract drifted: tool_call_function")
+                    if tool_call["id"] in pending_tool_calls:
+                        raise RuntimeError(
+                            "[pc] immutable request contract drifted: duplicate_tool_call_id")
+                    pending_tool_calls[tool_call["id"]] = function["name"]
+                    items.append({
+                        "keys": sorted(tool_call), "id": "nonempty_text",
+                        "type": "function", "function": {
+                            "keys": sorted(function), "name": "python", "arguments": "text",
+                        },
+                    })
+                tool_call_schema = {"kind": "list", "count": len(items), "items": items}
+            if (content_kind == "absent" and reasoning_kind == "absent"
+                    and tool_call_schema["kind"] == "absent"):
+                raise RuntimeError("[pc] immutable request contract drifted: assistant_message")
+            content_kinds.append(content_kind)
+            nested_schema.append({
+                "role": "assistant", "keys": keys,
+                "content": {"kind": content_kind},
+                "reasoning": {"kind": reasoning_kind},
+                "tool_calls": tool_call_schema,
+            })
+        else:
+            if (set(message) != {"role", "tool_call_id", "content"}
+                    or not isinstance(message.get("tool_call_id"), str)
+                    or not message["tool_call_id"]
+                    or not isinstance(message.get("content"), str)):
+                raise RuntimeError("[pc] immutable request contract drifted: tool_message")
+            function_name = pending_tool_calls.pop(message["tool_call_id"], None)
+            if function_name != "python":
+                raise RuntimeError("[pc] immutable request contract drifted: tool_call_id")
+            content_kinds.append("text")
+            nested_schema.append({
+                "role": "tool", "keys": keys,
+                "tool_call_id": "matching_nonempty_text",
+                "function_name": "python", "content": {"kind": "text"},
+            })
+        roles.append(role)
     if roles[1] != "user" or roles.count("system") != 1:
         raise RuntimeError("[pc] immutable request contract drifted: message_roles")
+    if pending_tool_calls:
+        raise RuntimeError("[pc] immutable request contract drifted: unresolved_tool_calls")
+    nested_digest = _pc_hashlib.sha256(_pc_json.dumps(
+        nested_schema, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode("ascii")).hexdigest()
     return {
         "message_schema_version": 1,
         "message_roles": roles,
         "content_kinds": content_kinds,
+        "nested_schema": nested_schema,
+        "nested_schema_sha256": nested_digest,
         "system_prompt_sha256": _pc_hashlib.sha256(system_prompt.encode("utf-8")).hexdigest(),
         "image_count": image_count,
     }
@@ -511,7 +619,9 @@ def _pc_sanitize_request_sample(url, headers, payload, usage, strict=False):
         roles = [item.get("role") for item in messages if isinstance(item, dict)]
         message_contract = {
             "message_schema_version": 0, "message_roles": roles,
-            "content_kinds": [], "system_prompt_sha256": None, "image_count": 0,
+            "content_kinds": [], "nested_schema": [],
+            "nested_schema_sha256": _pc_hashlib.sha256(b"[]").hexdigest(),
+            "system_prompt_sha256": None, "image_count": 0,
         }
     images = []
     for message in payload.get("messages") or []:
@@ -549,6 +659,8 @@ def _pc_sanitize_request_sample(url, headers, payload, usage, strict=False):
         "message_schema_version": message_contract["message_schema_version"],
         "message_roles": message_contract["message_roles"],
         "message_content_kinds": message_contract["content_kinds"],
+        "message_nested_schema": message_contract["nested_schema"],
+        "message_nested_schema_sha256": message_contract["nested_schema_sha256"],
         "system_prompt_sha256": message_contract["system_prompt_sha256"],
         "tool_names": [
             ("python" if (tool.get("function") or {}).get("name") == "python" else "invalid")

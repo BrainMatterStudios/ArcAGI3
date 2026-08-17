@@ -30,6 +30,8 @@ try:  # Direct execution puts offkaggle itself on sys.path.
         COMPLETE_VALID_STATUS,
         INELIGIBLE_PREFIX,
         INELIGIBLE_STATUS,
+        ReplayAuthority,
+        TEST_ONLY_REPLAY_AUTHORITY,
         _stable_file_identity,
         atomic_write_json,
         block_expectation_from_dict,
@@ -40,6 +42,7 @@ try:  # Direct execution puts offkaggle itself on sys.path.
         complete_summary_projection,
         create_running_state,
         expectation_to_dict,
+        production_replay_authority,
         validate_block_quarantine,
         validate_block_results,
         validate_manifest_contract,
@@ -52,6 +55,8 @@ except ModuleNotFoundError:  # Importlib tests load this file outside the packag
         COMPLETE_VALID_STATUS,
         INELIGIBLE_PREFIX,
         INELIGIBLE_STATUS,
+        ReplayAuthority,
+        TEST_ONLY_REPLAY_AUTHORITY,
         _stable_file_identity,
         atomic_write_json,
         block_expectation_from_dict,
@@ -62,6 +67,7 @@ except ModuleNotFoundError:  # Importlib tests load this file outside the packag
         complete_summary_projection,
         create_running_state,
         expectation_to_dict,
+        production_replay_authority,
         validate_block_quarantine,
         validate_block_results,
         validate_manifest_contract,
@@ -94,13 +100,11 @@ except ModuleNotFoundError:
 try:
     from replay_attestation import (  # type: ignore[import-not-found]
         ReplayValidation,
-        authoritative_replay_dependency_paths,
         revalidate_replay_sidecar_bound,
     )
 except ModuleNotFoundError:
     from offkaggle.replay_attestation import (
         ReplayValidation,
-        authoritative_replay_dependency_paths,
         revalidate_replay_sidecar_bound,
     )
 
@@ -305,7 +309,7 @@ def summarize_block(
         expectation, expectation.block_root / "screen_manifest.json")
     replay_results: dict[str, Mapping[str, Any]] = {}
     replay_digests: dict[str, str] = {}
-    replay_dependency_paths: dict[str, Path] = {}
+    replay_authority: ReplayAuthority | None = None
     if expectation.promotion_mode:
         if expectation.purpose == "queue_stress":
             global_violations.append("queue-stress screens are structurally non-promotion")
@@ -321,10 +325,9 @@ def summarize_block(
             replay_status = "incomplete" if missing or extra else "complete"
             if not missing and not extra:
                 try:
-                    import arcengine
-                    environment_root = resolve_environment_files(REPO, _git_common_dir(REPO))
-                    paths = identity_code_paths(DEFAULT_RUNNER)
-                    arcengine_version = str(getattr(arcengine, "__version__", "unknown"))
+                    replay_authority = production_replay_authority()
+                    environment_root = replay_authority.environments_dir
+                    arcengine_version = replay_authority.arcengine_version
                     for arm in expectation.arms:
                         result_path = result_paths.get(arm.experimental_arm)
                         if result_path is None:
@@ -344,9 +347,9 @@ def summarize_block(
                                 environments_dir=environment_root,
                                 environment_seed=int(arm.config["seed"]),
                                 environment_manifest_sha256=(
-                                    environment_manifest_sha256(environment_root)),
-                                toolkit_revision=toolkit_revision(),
-                                replay_code_path=paths["replay_code"],
+                                    replay_authority.environment_manifest_sha256),
+                                toolkit_revision=replay_authority.toolkit_revision,
+                                replay_code_path=replay_authority.replay_code_path,
                                 arcengine_version=arcengine_version,
                             )
                         replay_violations.extend(
@@ -367,25 +370,6 @@ def summarize_block(
                         f"replay dependency attestation failed:{type(exc).__name__}")
                 if replay_violations:
                     replay_status = "invalid"
-                else:
-                    try:
-                        replay_dependency_paths = authoritative_replay_dependency_paths(
-                            benchmark_paths={
-                                arm.experimental_arm: (
-                                    result_paths[arm.experimental_arm].parent
-                                    / "taaf_harness_artifacts/benchmark.json"
-                                ) for arm in expectation.arms
-                            },
-                            clone_maps={
-                                arm.experimental_arm: arm.clone_map for arm in expectation.arms
-                            },
-                            environments_dir=environment_root,
-                            replay_code_path=paths["replay_code"],
-                        )
-                    except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
-                        replay_violations.append(
-                            f"replay dependency attestation failed:{type(exc).__name__}")
-                        replay_status = "invalid"
     quarantine = validate_block_quarantine(expectation, result_paths)
     if quarantine:
         return {
@@ -437,7 +421,7 @@ def summarize_block(
             manifest_path=expectation.block_root / "screen_manifest.json",
             result_paths=result_paths,
             replay_paths=replay_paths,
-            dependency_paths=replay_dependency_paths,
+            replay_authority=replay_authority,
             results=results,
         )
     except (OSError, TypeError, ValueError) as exc:

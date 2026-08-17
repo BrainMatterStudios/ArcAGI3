@@ -102,6 +102,26 @@ def _block_for_arm(_contract, arm):
     return arm._test_block
 
 
+def _message_schema_evidence() -> tuple[list[dict[str, object]], str]:
+    schema: list[dict[str, object]] = [
+        {"role": "system", "keys": ["content", "role"], "content": {"kind": "text"}},
+        {
+            "role": "user", "keys": ["content", "role"],
+            "content": {"kind": "parts", "parts": [
+                {"type": "text", "keys": ["text", "type"], "text": "text"},
+                {
+                    "type": "image_url", "keys": ["image_url", "type"],
+                    "image_url": {"keys": ["url"], "url": "png_data_url"},
+                },
+            ]},
+        },
+    ]
+    raw = json.dumps(
+        schema, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode("ascii")
+    return schema, hashlib.sha256(raw).hexdigest()
+
+
 def _result(contract, arm):
     rows = [
         {
@@ -145,6 +165,7 @@ def _result(contract, arm):
             "nonce": nonce,
             "nonce_reread": True,
         })
+    nested_schema, nested_schema_sha256 = _message_schema_evidence()
     request_record = {
         "request_schema_version": 1,
         "endpoint": contract.canonical_endpoint_fingerprint(arm.endpoint + "/chat/completions"),
@@ -161,6 +182,8 @@ def _result(contract, arm):
             "message_schema_version": 1,
             "message_roles": ["system", "user"],
             "message_content_kinds": ["text", "text+image_url"],
+            "message_nested_schema": copy.deepcopy(nested_schema),
+            "message_nested_schema_sha256": nested_schema_sha256,
             "system_prompt_sha256": arm.config["system_prompt_sha256"],
             "tool_names": ["python"],
             "tool_schema_sha256": arm.config["tool_schema_sha256"],
@@ -237,6 +260,8 @@ def _result(contract, arm):
                     "message_schema_version": 1,
                     "message_roles": ["system", "user"],
                     "message_content_kinds": ["text", "text+image_url"],
+                    "message_nested_schema": copy.deepcopy(nested_schema),
+                    "message_nested_schema_sha256": nested_schema_sha256,
                     "system_prompt_sha256": arm.config["system_prompt_sha256"],
                     "tool_names": ["python"],
                     "tool_schema_sha256": arm.config["tool_schema_sha256"],
@@ -666,7 +691,7 @@ def test_block_contract_rejects_cross_arm_hard_linked_session_evidence(
 
 @pytest.mark.parametrize("mutation", [
     "stream", "tool_choice", "roles", "tool_description", "image_count",
-    "unknown_payload_key",
+    "unknown_payload_key", "message_content_kinds", "message_nested_schema",
 ])
 def test_result_contract_revalidates_every_recorded_request_exactly(
     tmp_path: Path, mutation: str,
@@ -689,6 +714,10 @@ def test_result_contract_revalidates_every_recorded_request_exactly(
         payload["tool_schema_sha256"] = "f" * 64
     elif mutation == "image_count":
         record["request"]["images"] = []
+    elif mutation == "message_content_kinds":
+        payload["message_content_kinds"] = ["text", "text"]
+    elif mutation == "message_nested_schema":
+        payload["message_nested_schema"][1]["content"] = {"kind": "text"}
     else:
         payload["unexpected_control"] = True
     raw = (json.dumps(
@@ -1077,6 +1106,209 @@ def test_consumable_summary_reopens_authoritative_replay_dependencies(
         result_paths=paths, replay_paths=replay_paths,
         dependency_paths=dependencies,
     ) is False
+
+
+def test_promotion_consumer_rejects_caller_selected_fake_replay_authorities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller-selected file map cannot become a promotion trust anchor."""
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    object.__setattr__(expectation, "promotion_mode", True)
+    candidate = expectation.arms[1]
+    object.__setattr__(candidate, "run_start_utc", "2026-08-16T13:01:00Z")
+    object.__setattr__(candidate, "run_end_utc", "2026-08-16T14:00:00Z")
+    results = {arm.experimental_arm: _result(contract, arm) for arm in expectation.arms}
+    results[candidate.experimental_arm]["started_utc"] = "2026-08-16T13:01:01Z"
+    results[candidate.experimental_arm]["ended_utc"] = "2026-08-16T13:01:03Z"
+    results[candidate.experimental_arm]["started_monotonic_s"] = 200.0
+    results[candidate.experimental_arm]["ended_monotonic_s"] = 202.0
+    paths = {arm.experimental_arm: arm.result_root / "result.json" for arm in expectation.arms}
+    digest = contract.canonical_block_contract_sha256(expectation)
+    for arm in expectation.arms:
+        results[arm.experimental_arm]["block_contract_sha256"] = digest
+        _write(paths[arm.experimental_arm], results[arm.experimental_arm])
+    manifest_path = expectation.block_root / "screen_manifest.json"
+    manifest_path.write_text(json.dumps({
+        "schema_version": 2, "block_contract_schema_version": 1,
+        "block_contract_sha256": digest,
+        "contract": contract.expectation_to_dict(expectation),
+    }), encoding="utf-8")
+    monkeypatch.setattr(contract, "_validate_effective_identity", lambda arm, identity: [])
+    replay_paths = {}
+    for arm in expectation.arms:
+        replay = arm.arm_root / "replay.json"
+        replay.write_text(json.dumps({"arm": arm.experimental_arm}), encoding="utf-8")
+        replay_paths[arm.experimental_arm] = replay
+    fake = expectation.block_root / "fake-authority.txt"
+    fake.write_text("caller selected", encoding="utf-8")
+    dependency_paths = {"fake": fake}
+    with pytest.raises(ValueError, match="trusted factory|test authority"):
+        contract.ReplayAuthority(
+            environments_dir=tmp_path,
+            environment_manifest_sha256="e" * 64,
+            toolkit_revision="revision",
+            replay_code_path=fake,
+            arcengine_version="test",
+        )
+    with pytest.raises(ValueError, match="cannot be caller supplied"):
+        contract.build_summary_provenance(
+            expectation, manifest_path=manifest_path, result_paths=paths,
+            replay_paths=replay_paths, dependency_paths=dependency_paths,
+            replay_authority=contract.ReplayAuthority(
+                environments_dir=tmp_path,
+                environment_manifest_sha256="e" * 64,
+                toolkit_revision="revision",
+                replay_code_path=fake,
+                arcengine_version="test",
+                test_authority=contract.TEST_ONLY_REPLAY_AUTHORITY,
+            ),
+            results=results,
+        )
+
+
+def test_promotion_consumer_rederives_and_semantically_revalidates_replay_graph(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Promotion consumption requires trusted fresh replay facts, not hashes alone."""
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    object.__setattr__(expectation, "promotion_mode", True)
+    candidate = expectation.arms[1]
+    object.__setattr__(candidate, "run_start_utc", "2026-08-16T13:01:00Z")
+    object.__setattr__(candidate, "run_end_utc", "2026-08-16T14:00:00Z")
+    results = {arm.experimental_arm: _result(contract, arm) for arm in expectation.arms}
+    results[candidate.experimental_arm].update({
+        "started_utc": "2026-08-16T13:01:01Z",
+        "ended_utc": "2026-08-16T13:01:03Z",
+        "started_monotonic_s": 200.0,
+        "ended_monotonic_s": 202.0,
+    })
+    paths = {arm.experimental_arm: arm.result_root / "result.json" for arm in expectation.arms}
+    digest = contract.canonical_block_contract_sha256(expectation)
+    for arm in expectation.arms:
+        results[arm.experimental_arm]["block_contract_sha256"] = digest
+        _write(paths[arm.experimental_arm], results[arm.experimental_arm])
+    manifest_path = expectation.block_root / "screen_manifest.json"
+    manifest_path.write_text(json.dumps({
+        "schema_version": 2, "block_contract_schema_version": 1,
+        "block_contract_sha256": digest,
+        "contract": contract.expectation_to_dict(expectation),
+    }), encoding="utf-8")
+    monkeypatch.setattr(contract, "_validate_effective_identity", lambda arm, identity: [])
+    replay_paths = {}
+    for arm in expectation.arms:
+        replay = arm.arm_root / "replay.json"
+        replay.write_text(json.dumps({"arm": arm.experimental_arm}), encoding="utf-8")
+        replay_paths[arm.experimental_arm] = replay
+
+    dependency_root = expectation.block_root / "authorities"
+    dependency_root.mkdir()
+    source_ids = sorted({source for arm in expectation.arms for _, source in arm.clone_map})
+    static_roles = [
+        *(f"environment:{source}:source" for source in source_ids),
+        *(f"environment:{source}:metadata" for source in source_ids),
+        "toolkit_scorecard", "replay_code", "replay_attestor", "arcengine:__init__.py",
+    ]
+    static_dependencies = {}
+    for index, role in enumerate(static_roles):
+        path = dependency_root / f"dependency-{index}.py"
+        path.write_text(role, encoding="utf-8")
+        static_dependencies[role] = path
+
+    def dependency_resolver(**kwargs: object) -> dict[str, Path]:
+        benchmarks = dict(kwargs["benchmark_paths"])
+        for path in benchmarks.values():
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            if not Path(path).exists():
+                Path(path).write_text('{"game_runs": []}', encoding="utf-8")
+        return {
+            **static_dependencies,
+            **{f"benchmark:{name}": Path(path) for name, path in benchmarks.items()},
+        }
+
+    def clean_validator(**kwargs: object):
+        result_path = Path(kwargs["result_path"])
+        replay_path = Path(kwargs["replay_path"])
+        return type("Validation", (), {
+            "violations": (),
+            "result_payload": json.loads(result_path.read_text(encoding="utf-8")),
+            "result_sha256": hashlib.sha256(result_path.read_bytes()).hexdigest(),
+            "sidecar_sha256": hashlib.sha256(replay_path.read_bytes()).hexdigest(),
+        })()
+
+    authority_kwargs = {
+        "environments_dir": dependency_root,
+        "environment_manifest_sha256": "e" * 64,
+        "toolkit_revision": "revision",
+        "replay_code_path": static_dependencies["replay_code"],
+        "arcengine_version": "test",
+        "dependency_resolver": dependency_resolver,
+        "test_authority": contract.TEST_ONLY_REPLAY_AUTHORITY,
+    }
+    authority = contract.ReplayAuthority(
+        **authority_kwargs, replay_validator=clean_validator,
+    )
+    provenance = contract.build_summary_provenance(
+        expectation, manifest_path=manifest_path, result_paths=paths,
+        replay_paths=replay_paths, replay_authority=authority, results=results,
+    )
+    replay_digests = {
+        name: identity["sha256"] for name, identity in provenance["replay_sidecars"].items()
+    }
+    summary = contract.complete_summary_projection(expectation, results, replay_digests)
+    summary["provenance"] = provenance
+    state_path = expectation.block_root / "promotion-summary.json"
+    contract.write_complete_valid_summary(state_path, expectation.block_id, summary)
+
+    assert contract.is_consumable_summary(
+        state_path, expectation.block_id, manifest_path=manifest_path,
+        result_paths=paths, replay_paths=replay_paths,
+    ) is False
+    bad_authority = contract.ReplayAuthority(
+        **authority_kwargs,
+        replay_validator=lambda **kwargs: type("Validation", (), {
+            "violations": ("fresh facts differ",), "result_payload": None,
+            "result_sha256": None, "sidecar_sha256": None,
+        })(),
+    )
+    assert contract.is_consumable_summary(
+        state_path, expectation.block_id, manifest_path=manifest_path,
+        result_paths=paths, replay_paths=replay_paths,
+        replay_authority=bad_authority,
+    ) is False
+    assert contract.is_consumable_summary(
+        state_path, expectation.block_id, manifest_path=manifest_path,
+        result_paths=paths, replay_paths=replay_paths,
+        replay_authority=authority,
+    ) is True
+
+
+def test_core_contract_rejects_queue_stress_promotion_before_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct lifecycle calls cannot bypass the registered promotion purpose."""
+    contract = load_contract_module()
+    expectation = _expectations(contract, tmp_path)
+    object.__setattr__(expectation, "purpose", "queue_stress")
+    object.__setattr__(expectation, "promotion_mode", True)
+    for arm in expectation.arms:
+        object.__setattr__(arm, "endpoint_policy", "shared_allowed")
+    results = {arm.experimental_arm: _result(contract, arm) for arm in expectation.arms}
+    paths = {arm.experimental_arm: arm.result_root / "result.json" for arm in expectation.arms}
+    digest = contract.canonical_block_contract_sha256(expectation)
+    for arm in expectation.arms:
+        results[arm.experimental_arm]["block_contract_sha256"] = digest
+        _write(paths[arm.experimental_arm], results[arm.experimental_arm])
+    monkeypatch.setattr(contract, "_validate_effective_identity", lambda arm, identity: [])
+
+    violations = contract.validate_block_results(expectation, results, paths)
+
+    assert any("promotion" in item and "quality" in item for item in violations), violations
+    with pytest.raises(ValueError, match="promotion.*quality"):
+        contract.complete_summary_projection(
+            expectation, results, {name: "a" * 64 for name in paths},
+        )
 
 
 @pytest.mark.parametrize("section", ["serving", "request_sample"])
