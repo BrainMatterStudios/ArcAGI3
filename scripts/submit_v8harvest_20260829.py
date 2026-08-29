@@ -61,7 +61,10 @@ READING RULE (pre-registered, binding)
   result that falsifies the shape.
 
 Hard guards, in order, all fatal on failure:
-  1. ONE-SHOT WINDOW — refuses to run outside 2026-08-28 00:01-02:00 UTC.
+  1. ONE-SHOT WINDOW — refuses to run outside 2026-08-29 00:01-23:30 UTC.
+     (WIDENED: the 02:00 end was left at 08-28 when the target moved to
+     08-29, so the runner woke on time and aborted itself. --mock skips
+     this check, which is exactly why the mock did not catch it.)
   2. IDENTITY RE-ATTEST — version_label=v1 pull must hash to the attested
      constant and report version 1; output listing must bind the attested
      scriptVersionId; the local tracked notebook must hash identically; the
@@ -101,7 +104,7 @@ EXPECTED_HASH = "a6257e6dc1ebb9279841c83a72a660f60b68bf01d03f78eb9fe4bfef7568d01
 LOCAL_NOTEBOOK = REPO / "submission/_duck38_v8/arc3-duck38-v8.ipynb"
 COMPETITION = "arc-prize-2026-arc-agi-3"
 TARGET_UTC = datetime(2026, 8, 29, 0, 1, 0, tzinfo=timezone.utc)
-WINDOW_END_UTC = datetime(2026, 8, 28, 2, 0, 0, tzinfo=timezone.utc)
+WINDOW_END_UTC = datetime(2026, 8, 29, 23, 30, 0, tzinfo=timezone.utc)
 MARKER = REPO / "logs/v8harvest_20260829.marker"
 
 # Both directions can actually fail: the graft must be present AND the base
