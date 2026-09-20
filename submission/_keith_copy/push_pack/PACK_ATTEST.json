@@ -1,0 +1,38 @@
+{
+ "staged_utc": "2026-09-20T18:29Z",
+ "source_notebook": "submission/_keith_copy/push/arc3-keith-copy.ipynb",
+ "source_code_cells_sha256": "de24036a43920cf0cac1c56fadeccaf4ab8f77ed3b688fafcf5211fe590f529d",
+ "staged_code_cells_sha256": "29434f7772eb8577e51b8b984c41ab8c188982dabdfd4f3037ccac078472d20d",
+ "graft_file": "submission/_throughput_v1/graft_pack.py",
+ "graft_sha256": "c94f9319fa1e64cc1ef3b1a8abfcae99c78d4f1fcec23c616fdc941a8416165e",
+ "install_block_sha256": "a05098dc366309a1d089419b92a56728531ad27c53f6e33a0e56c07a97d1f0e8",
+ "attest_block_sha256": "4d96288e035f59955938258ffc4392bafaa914dc4bb61a460459c3d5d4ab7310",
+ "env": {
+  "PACK_ENABLE": "1",
+  "PACK_PERSIST": "1",
+  "PACK_KEEP_NOTES": "1",
+  "PACK_REENTRY": "1",
+  "PACK_IMAGE_NEWEST": "1",
+  "PACK_DEDUPE": "1",
+  "PACK_RESET": "1",
+  "PACK_RESET_MIN_TURNS": "8",
+  "PACK_CALIBRATE": "0"
+ },
+ "kernel": "ahmedmobasher86/arc3-keith-pack",
+ "sources": {
+  "datasets": [
+   "keithtyser/duck-qwen38-nvfp4-mtp-vllm-smoke-v1",
+   "keithtyser/qwen38-flash-next-vllm-nvfp4-runtime-v1"
+  ],
+  "models": [
+   "keithtyser/qwen3-8-flash-next-nvfp4/PyTorch/radixark-modelopt-fp4/1"
+  ],
+  "docker": "gcr.io/kaggle-private-byod/python@sha256:57e612b484cf3df5026ee4dcc3cb176974b22b2bc0937fb1e16132a8be4cb13c",
+  "machine": "NvidiaRtxPro6000"
+ },
+ "changes": [
+  "setup cell += PACK install block",
+  "settings cell += PACK attest block",
+  "kernel-metadata id/title/code_file"
+ ]
+}

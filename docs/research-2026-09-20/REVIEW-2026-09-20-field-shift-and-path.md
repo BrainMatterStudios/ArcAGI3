@@ -193,7 +193,12 @@ never get back; yield900 is the fallback final (n=4 mean 3.46 vs v4 2.85) and ev
 family mean the endgame selects by. Cost: zero quota (existing svid). Stop rule: none before 09-30;
 from 10-01 the slot goes to the absorbed copy.
 
-**D2 — Build the loop-agnostic harness pack this week (09-21..25) and read it in Kaggle geometry.**
+**D2 — BUILT 09-20 evening (see `CODE-READ-2026-09-20-harness-redesign.md` and the `keith_pack`
+pre-registration in `offkaggle/REGIME_WAVE_STATUS.md`): `submission/_throughput_v1/graft_pack.py`
+(15/15 unit tests, real-engine dry run PASS, runner loopback PASS), arm `keith_pack` in the rig, and a
+staged Kaggle kernel `submission/_keith_copy/push_pack` (NOT pushed). What remains is only WHERE to read
+it — Modal (~$14 for two waves) or Kaggle quota (~6 h) — your call. Original text of the decision:**
+Build the loop-agnostic harness pack this week (09-21..25) and read it in Kaggle geometry.
 Contents, in order of evidence: (a) context diet — static block moved to the system prompt, images
 only on the newest user turn, verbatim reasoning kept for the last 2 turns and a 1-line harness digest
 for older ones, trimmer calibrated from the previous response's `usage.prompt_tokens`, `max_tokens`

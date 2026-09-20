@@ -276,6 +276,14 @@ KEITH_FXS_ENV = {**KEITH_FX_ENV, "SWEEP_ENABLE": "1", "SWEEP_MAX_ACTIONS": "8", 
 # every action with indent=2 -- O(n^2) bytes, invisible at 154 actions and fatal at 3x.
 # Compact JSON (6.5x, byte-identical on read-back) + one write per step_env batch instead
 # of one per action (~2.8x at the measured 2.76 actions/call). Nothing model-visible changes.
+PACK_ENV_KEYS = ("PACK_ENABLE", "PACK_PERSIST", "PACK_KEEP_NOTES", "PACK_REENTRY", "PACK_IMAGE_NEWEST", "PACK_DEDUPE",
+                 "PACK_RESET", "PACK_RESET_MIN_TURNS", "PACK_CALIBRATE")
+# 09-20 mechanical harness pack (submission/_throughput_v1/graft_pack.py): persistent per-game sandbox, notes kept on
+# game_over, cheap yield re-entry, image only on the newest turn, static prompt block deduped into the system prompt,
+# model-chosen RESET gated on deaths / turns-on-level. Same window, yield, sampling and serving as `keith`.
+KEITH_PACK_ENV = {**KEITH_ANALYZER_ENV, "PACK_ENABLE": "1", "PACK_PERSIST": "1", "PACK_KEEP_NOTES": "1", "PACK_REENTRY": "1",
+                  "PACK_IMAGE_NEWEST": "1", "PACK_DEDUPE": "1", "PACK_RESET": "1", "PACK_RESET_MIN_TURNS": "8",
+                  "PACK_CALIBRATE": "0"}
 CSTATE_ENV_KEYS = ()
 KEITH_BUDGET_ENV = {**KEITH_ANALYZER_ENV}
 # 09-11 CONTEXT-FOR-CALLS: the 3x budget arm proved budget CONVERTS (169.8 calls/game ->
@@ -299,6 +307,7 @@ ARM_ENV = {"keith": KEITH_ANALYZER_ENV, "flight": FLIGHT_ANALYZER_ENV, "keith_yi
            "keith_retry": KEITH_RETRY_ENV, "keith_evid": KEITH_EVID_ENV, "keith_hypo": KEITH_HYPO_ENV,
            "keith_up8": KEITH_UP8_ENV, "keith_probe": KEITH_PROBE_ENV, "keith_carry": KEITH_CARRY_ENV, "keith_ws": KEITH_WS_ENV, "keith_wsd": KEITH_WSD_ENV, "keith_fx": KEITH_FX_ENV, "keith_sweep": KEITH_SWEEP_ENV, "keith_fxs": KEITH_FXS_ENV,
            "keith_budget": KEITH_BUDGET_ENV,
+           "keith_pack": KEITH_PACK_ENV,
            "keith_ctx16": CTX16_ENV, "keith_nr16": NR16_ENV, "keith_ctx12": CTX12_ENV, "keith_ctx8": CTX8_ENV}
 ARMS = tuple(ARM_ENV)
 # grafts (submission/_throughput_v1/<name>.py, install() -> "<name>: OK") an arm installs in memory
@@ -307,9 +316,10 @@ ARM_GRAFTS = {"keith_retry": ("graft_retry",), "keith_evid": ("graft_evidence",)
               "keith_fx": ("graft_effects",), "keith_sweep": ("graft_sweep",),
               "keith_fxs": ("graft_effects", "graft_sweep"),
               "keith_budget": ("graft_compactstate",),
-              "keith_nr16": ("graft_noreason",)}
-GRAFT_ENV_PREFIXES = ("RETRY_", "EVID_", "HYPO_", "PROBE_", "CARRY_", "WS_", "EFFECTS_", "SWEEP_")     # every graft flag; scrubbed from the shell for every arm
-GRAFT_FLAG_KEYS = RETRY_ENV_KEYS + EVID_ENV_KEYS + HYPO_ENV_KEYS + PROBE_ENV_KEYS + CARRY_ENV_KEYS + WSD_ENV_KEYS + EFFECTS_ENV_KEYS + SWEEP_ENV_KEYS
+              "keith_nr16": ("graft_noreason",),
+              "keith_pack": ("graft_pack",)}
+GRAFT_ENV_PREFIXES = ("RETRY_", "EVID_", "HYPO_", "PROBE_", "CARRY_", "WS_", "EFFECTS_", "SWEEP_", "PACK_")     # every graft flag; scrubbed from the shell for every arm
+GRAFT_FLAG_KEYS = RETRY_ENV_KEYS + EVID_ENV_KEYS + HYPO_ENV_KEYS + PROBE_ENV_KEYS + CARRY_ENV_KEYS + WSD_ENV_KEYS + EFFECTS_ENV_KEYS + SWEEP_ENV_KEYS + PACK_ENV_KEYS
 # loss-ledger-3 reference reads for the PROBE gate (docs/research-2026-09-08/R-loss-ledger-3.md, yield900 regime)
 LEDGER3_REFERENCE = {"turns_ge3_analysis_share": 0.15, "wall_actions_ratio_median": 0.72, "yields_per_draw": "27-30",
                      "analysis_call_share": 0.49,
@@ -2479,6 +2489,15 @@ def render_summary(result: dict, telemetry: dict) -> str:
             f"  RETRY  fired {agg.get('retries_total')} ({_fmt(agg.get('retries_per_game'), 2)}/game) | "
             f"levels cleared after retry {agg.get('retry_clears_total')} | games with retry {agg.get('games_with_retry')} | "
             f"grafts {installed} | flags {knobs}")
+    pack = (grafts.get("status") or {}).get("graft_pack") or {}
+    if "graft_pack" in installed or pack:
+        lines.append(
+            f"  PACK   persist execs {pack.get('persist_execs')} spawns {pack.get('persist_spawns')} timeouts {pack.get('persist_timeouts')} "
+            f"infra_err {pack.get('persist_infra_errors')} code_err {pack.get('persist_code_errors')} | "
+            f"notes kept on game_over {pack.get('notes_kept_on_game_over')} | reentries {pack.get('reentries')} | "
+            f"images stripped {pack.get('images_stripped')} | dedupe chars {pack.get('dedupe_chars_saved')} | "
+            f"RESET offered turns {pack.get('reset_offered_turns')} taken {pack.get('resets_taken')} | "
+            f"calib ratio {pack.get('calib_ratio_last')} (n={pack.get('calib_samples')}) | skips {pack.get('skips')}")
     eng = agg.get("engagement") or {}
     if "graft_evidence" in installed or "graft_hypo" in installed or agg.get("evid_markers_total") or agg.get("hypo_markers_total"):
         knobs = {k: env.get(k) for k in EVID_ENV_KEYS + HYPO_ENV_KEYS if env.get(k) is not None}

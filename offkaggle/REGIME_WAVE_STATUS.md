@@ -1836,3 +1836,53 @@ submitted 00:12Z, COMPLETE, public **3.21**. The scored rerun ran gateway mode w
 identical-bytes v4 band (2.58-3.25), exactly as the 39-level commit run predicted. **The Oct-1 absorption
 path is now rehearsed end to end on both instruments** (commit run and scored rerun). Nothing further to test
 on it before a real release lands.
+
+## PRE-REGISTERED — arm `keith_pack` (mechanical harness pack), written 2026-09-20 BEFORE data
+
+**What it is.** `submission/_throughput_v1/graft_pack.py` installed in memory on the keith base
+(same window, yield, sampling, serving profile). Six mechanical seams, none of them prompt aids:
+persistent per-game python interpreter (state as deltas; the model is told definitions persist);
+world model kept across `game_over` (still blanked on level change); a 2-line continuation prompt
+without an image on a `turn_time_budget` re-entry; image only on the newest user turn; the ~2,650-char
+static block of the user prompt moved into the system prompt once; `RESET` offered in valid actions
+after a death or ≥8 turns on a level (and ≥1 action since the last reset). Estimator calibration is
+recorded but NOT applied (`PACK_CALIBRATE=0`). Built from the hand code read
+`docs/research-2026-09-20/CODE-READ-2026-09-20-harness-redesign.md`; 15/15 unit tests; real-engine
+dry run PASS (`submission/_throughput_v1/dry_run_pack.py`: interpreter reused 176/179 calls, 89 cheap
+re-entries, 0 infra errors); runner loopback dry run PASS (`--dry-run --arm keith_pack`).
+
+**Why it might convert where the prompt-aid family did not.** fx/evid/hypo/probe/carry put
+information or instructions in front of the model and read flat or negative. This pack changes what
+the loop COSTS and what it KEEPS: 908 helper re-definitions and the re-typed board grids disappear;
+the world model survives the 48 deaths per wave it was blanked on; 19 % of turns no longer pay a full
+prompt + image to continue; ~8 copies of the instructions and ~7 historical PNGs leave every request.
+The honest expectation is modest: throughput items convert at the measured elasticity ~0.2; the
+keep-notes and persistence items are unmeasured on this brain.
+
+**Mechanism gates (all must pass before the level read is looked at):**
+1. `persist_infra_errors` = 0 and `persist_timeouts` ≤ 2 % of `persist_execs`; one spawn per game
+   (+ respawns only after timeouts).
+2. Helper re-definitions per game (same `def` name defined twice in a game's tool code) ≤ 25 % of the
+   base's 908/25 = 36 per game.
+3. User prompts carrying a world model ≥ 75 % of turns (base 41 %); `notes_kept_on_game_over` ≥ the
+   wave's game-over count minus level-ups.
+4. Mean prompt tokens per request ≤ 17k (base 20.4k) and images per request = 1.
+5. `reentries` ≥ 50 % of the wave's yielded turns; the re-entry prompt < 600 chars.
+6. RESET: `reset_offered_turns` > 0; `resets_taken` reported; any taken RESET must show as a level
+   reset (levels_completed unchanged, board back to the level's initial frame) — a full-game reset
+   (levels_completed → 0) VOIDs the arm and kills P6.
+
+**Primary read:** total levels over 25 games at the live geometry (conc 28, 7,920 s, 32k window,
+kv5-bf16-mtp3-c8-cg32), paired per game against the corrected pool (mean 38.5, sd 3.5; two-wave rule:
+two-wave mean ≥ 45 step candidate, ≤ 42 dead; a single wave 31-46 requires the counterbalanced second
+draw). **Co-primary:** never-passed walls crossed (≥ 3 of 12 for a step). **Safety:** game-overs per
+run vs 0.87; zero-level games vs 2-5; actions/game (a RESET-happy model would show it here).
+
+**Kill rules:** any gate 1-4 failing → instrument fault, fix and re-run before reading levels; gate 6
+full-game reset → P6 off (`PACK_RESET=0`) and re-run; two-wave mean ≤ 42 → dead as a step, but the
+per-seam telemetry decides which seams stay as composable riders for the Oct-1 absorption (a seam
+that engaged and cost nothing stays; one that cost calls goes).
+
+**Cost:** 2 waves ≈ 2 × 2.3 h on the RTX PRO 6000 ≈ $14 (Modal) or ≈ 6 h of Kaggle quota as two commit
+runs (`submission/_keith_copy/push_pack`, staged by `offkaggle/pack_kernel.py`, NOT pushed). Where it
+runs is Ahmed's call (D2 in `docs/research-2026-09-20/REVIEW-2026-09-20-field-shift-and-path.md`).
