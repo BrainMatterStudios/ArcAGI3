@@ -69,7 +69,21 @@ def test_install_block_installs_graft_on_june_stock():
                 os.environ.pop(k)
 
 
+def test_vllm_override_changes_only_the_profile_cell():
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "push_pack"
+        pk.stage(out, vllm={"TAAF_VLLM_MAX_NUM_SEQS": "5"})
+        src = _cells(pk.SRC_NB)
+        staged = _cells(out / f"{pk.KERNEL_SLUG}.ipynb")
+        diff = [i for i, (a, b) in enumerate(zip(src, staged)) if a != b]
+        assert diff == [0, 3, 5], diff
+        assert '"TAAF_VLLM_MAX_NUM_SEQS": "5"' in staged[0] and '"TAAF_VLLM_MAX_NUM_SEQS": "8"' not in staged[0]
+        assert "kv5-bf16-mtp3-c8-cg32-seqs5" in staged[0]
+        assert '"TAAF_VLLM_KV_CACHE_MEMORY_BYTES": "5368709120"' in staged[0]
+
+
 if __name__ == "__main__":
     test_stage_changes_exactly_two_cells_and_attests()
     test_install_block_installs_graft_on_june_stock()
+    test_vllm_override_changes_only_the_profile_cell()
     print("pack_kernel tests OK")

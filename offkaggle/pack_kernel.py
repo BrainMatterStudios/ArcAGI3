@@ -104,9 +104,23 @@ def _set_src(cell: dict, text: str) -> None:
     cell["execution_count"] = None
 
 
-def stage(out_dir: Path = DEFAULT_OUT, *, slug: str = KERNEL_SLUG, env: dict | None = None) -> dict:
+def stage(out_dir: Path = DEFAULT_OUT, *, slug: str = KERNEL_SLUG, env: dict | None = None,
+          vllm: dict | None = None) -> dict:
     env = dict(env or PACK_ENV)
+    vllm = dict(vllm or {})
     nb = json.loads(SRC_NB.read_text(encoding="utf-8"))
+    if vllm:
+        profile_cell = next(c for c in nb["cells"] if c["cell_type"] == "code" and "PUBLIC25_VLLM_PROFILE_ENV = {" in _cell_src(c))
+        psrc = _cell_src(profile_cell)
+        for k, v in vllm.items():
+            import re as _re
+            pat = _re.compile(r'("%s": ")[^"]*(")' % _re.escape(k))
+            assert len(pat.findall(psrc)) == 1, f"vllm key {k} not found exactly once in the profile cell"
+            psrc = pat.sub(lambda m: m.group(1) + str(v) + m.group(2), psrc)
+        name_old = "PUBLIC25_VLLM_PROFILE_NAME = 'kv5-bf16-mtp3-c8-cg32'"
+        assert name_old in psrc
+        psrc = psrc.replace(name_old, "PUBLIC25_VLLM_PROFILE_NAME = 'kv5-bf16-mtp3-c8-cg32-seqs%s'  # PACK v3 (offkaggle/pack_kernel.py --vllm)" % vllm.get("TAAF_VLLM_MAX_NUM_SEQS", "x"))
+        _set_src(profile_cell, psrc)
     graft_bytes = GRAFT.read_bytes()
     graft_sha = _sha(graft_bytes)
     import base64
@@ -143,6 +157,7 @@ def stage(out_dir: Path = DEFAULT_OUT, *, slug: str = KERNEL_SLUG, env: dict | N
         "install_block_sha256": _sha(install_block.encode("utf-8")),
         "attest_block_sha256": _sha(ATTEST_BLOCK.encode("utf-8")),
         "env": env,
+        "vllm_profile_overrides": vllm,
         "kernel": meta["id"],
         "sources": {"datasets": meta["dataset_sources"], "models": meta.get("model_sources"),
                     "docker": meta.get("docker_image"), "machine": meta.get("machine_shape")},
@@ -158,13 +173,19 @@ def main() -> int:
     p.add_argument("--out", type=Path, default=DEFAULT_OUT)
     p.add_argument("--slug", default=KERNEL_SLUG)
     p.add_argument("--knob", action="append", default=None, metavar="KEY=VALUE", help="override a PACK_* flag")
+    p.add_argument("--vllm", action="append", default=None, metavar="KEY=VALUE", help="override a TAAF_VLLM_* profile value in the notebook's profile cell")
     a = p.parse_args()
     env = dict(PACK_ENV)
     for kv in a.knob or []:
         k, v = kv.split("=", 1)
         assert k.startswith("PACK_") or k.startswith("LOCAL_ANALYZER_"), k
         env[k] = v
-    att = stage(a.out, slug=a.slug, env=env)
+    vllm = {}
+    for kv in a.vllm or []:
+        k, v = kv.split("=", 1)
+        assert k.startswith("TAAF_VLLM_"), k
+        vllm[k] = v
+    att = stage(a.out, slug=a.slug, env=env, vllm=vllm)
     print(json.dumps(att, indent=1))
     print(f"\nstaged -> {a.out}  (NOT pushed; with Ahmed's go: kaggle kernels push -p {a.out})")
     return 0

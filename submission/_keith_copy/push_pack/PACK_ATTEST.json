@@ -1,11 +1,11 @@
 {
- "staged_utc": "2026-09-21T13:24Z",
+ "staged_utc": "2026-09-21T16:01Z",
  "source_notebook": "submission/_keith_copy/push/arc3-keith-copy.ipynb",
  "source_code_cells_sha256": "de24036a43920cf0cac1c56fadeccaf4ab8f77ed3b688fafcf5211fe590f529d",
- "staged_code_cells_sha256": "9b9cd6e2c4e0bd597d4c7939eb0c3e7bc5607c4d785abddfa62e3fb94d36f618",
+ "staged_code_cells_sha256": "cfed779a71751a4eed72b8fdf4ad9017abc2600a8ff92cc693035b9a28cf7bdb",
  "graft_file": "submission/_throughput_v1/graft_pack.py",
  "graft_sha256": "c5af46c6515e78b3648115548df9c00c0014081775eb0adf8f24a26bf5febce5",
- "install_block_sha256": "8bcf87677f7e24ffe11d96272b5e87bcf0c5a4280fe02916b18a9b6243665ce6",
+ "install_block_sha256": "68f77073c0bf1869a1bde16f3cf34640a3431eaccf559637a9eae4a80d8ca419",
  "attest_block_sha256": "98bc8c36f8fa673fb41a3798ed5585ff0bb9b86320f27031cb4822523c574d65",
  "env": {
   "PACK_ENABLE": "1",
@@ -19,6 +19,9 @@
   "PACK_RESET_MAX_PER_LEVEL": "3",
   "PACK_CALIBRATE": "0",
   "LOCAL_ANALYZER_CONTEXT_WINDOW": "24576"
+ },
+ "vllm_profile_overrides": {
+  "TAAF_VLLM_MAX_NUM_SEQS": "5"
  },
  "kernel": "ahmedmobasher86/arc3-keith-pack",
  "sources": {

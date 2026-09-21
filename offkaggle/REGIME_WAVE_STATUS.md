@@ -1927,3 +1927,33 @@ model-chosen level RESET that is live-safe (0 full resets in 42).
 diet under `LOCAL_ANALYZER_CONTEXT_WINDOW=24576` so the prompt lands ≈ 17k and the KV holds ~4.3 seqs
 (the actual throughput test); (c) cap RESET at 3 per level with a refusal in step_env and stop offering
 after the cap. Same pre-registration otherwise; one commit run ≈ 3 h quota.
+
+## RESULT 2026-09-21 — `keith_pack` v2 (cue lines back, diet under a 24,576 window, RESET cap 3; kernel v2, 13:26→15:56Z) — **VOID by the instrument law (KV preemption thrash), not a level read**
+
+Artifacts `offkaggle/results/20260921-1326-kaggle-keith_pack-v2/`. Attest: context_window=24576, graft c5af46c6….
+
+| metric | v1 (32k) | v2 (24k) | base |
+|---|---|---|---|
+| levels | 37 | **31** | 38.0 (9 flat draws) |
+| prompt tokens/request | 23,848 | **16,938** (gate ≤ 17k PASS) | 20,445 |
+| calls/game | 53 | **43.7** | 55-57 |
+| vLLM preemptions | 57 | **941 (0.86/request)** | 57-59 |
+| queue s/request | 127 | 151 | 124 |
+| gen tokens/request | 1,425 | 1,854 | 1,303 |
+| world model carried (non-re-entry prompts) | 22 % | **61 %** | 41 % |
+| RESET offered / taken / refused | 825 / 42 / — | 656 / 12 / 0 | — |
+| zero-level games | 4 | 9 | 2-5 |
+| game-overs | 19 | 11 | 48 |
+
+**Read.** The diet did what v2 asked (prompts −29 %), the cue lines restored the world-model harvest, and the
+RESET cap held. But shorter prompts let vLLM (max-num-seqs 8, 5 GiB KV = 105k tokens) admit ~6 sequences
+whose decodes then overflow the cache: 941 preemptions, each a recompute, so calls/game FELL 18 % and the
+wave reads 31 (paired −0.28 lv/game vs base). Preemptions/request 0.86 > 0.5 = **VOID** under the 09-12
+instrument law — the identical pathology that ran under the ctx16 (1,900) and nr16 (1,650) arms, now
+isolated to its cause: prompt length below ~20k with an admission cap of 8. **The throughput hypothesis
+is still unread**; what is read is that the stock 32k geometry is accidentally self-limiting (3 seqs fit,
+no thrash) and any prompt diet needs an admission cap to convert.
+
+**v3 (staged, one serving knob):** identical to v2 + `TAAF_VLLM_MAX_NUM_SEQS 8 → 5` (five ~19k sequences
+fit 105k tokens with no thrash; the profile name is stamped `-seqs5`). Gate added: preemptions/request
+≤ 0.1 and running sequences ≥ 4 in the server log. Same primary read.
