@@ -1886,3 +1886,44 @@ that engaged and cost nothing stays; one that cost calls goes).
 **Cost:** 2 waves ≈ 2 × 2.3 h on the RTX PRO 6000 ≈ $14 (Modal) or ≈ 6 h of Kaggle quota as two commit
 runs (`submission/_keith_copy/push_pack`, staged by `offkaggle/pack_kernel.py`, NOT pushed). Where it
 runs is Ahmed's call (D2 in `docs/research-2026-09-20/REVIEW-2026-09-20-field-shift-and-path.md`).
+
+## RESULT 2026-09-21 — `keith_pack` v1 on the Kaggle box (kernel `arc3-keith-pack` v1, 10:53→13:13Z, 2 h 20 m) — **FLAT; two gates failed by design → v2 before a level verdict**
+
+Artifacts `offkaggle/results/20260921-1053-kaggle-keith_pack/` (transcripts, prompts, benchmark, prom).
+Install + attest lines present in the log; stock bytes untouched; serving identical (kv5-bf16-mtp3-c8-cg32,
+KV 105,202 tokens, 3.21x concurrency).
+
+**PRIMARY: 37 levels.** Paired per game against the 9 flat live-geometry base draws on disk (mean 38.0):
+mean diff −0.04 lv/game, sd 0.59, t −0.34 → FLAT. Score 178.8 (7.15/game). Zero-level games 4
+(g50t, ls20, sc25, sk48). Game-overs 19 (base 48). Up: ar25 +1.1, tr87 +1.1, m0r0 +0.9, lp85 +0.7,
+ft09 +0.6, sp80 +0.6; down: ls20 −0.9, sc25 −0.9, tu93 −0.8, g50t/r11l −0.6. Co-primary: walls 0/12.
+
+**Mechanism gates:**
+| gate | target | read | verdict |
+|---|---|---|---|
+| 1 infra | 0 infra errors, timeouts ≤ 2 % | 4 timeouts / 1,248 calls, 8 restarts, 0 infra errors, 1 spawn/game | PASS |
+| 2 helper re-definitions | ≤ 25 % of base (≤ 9/game) | 276 of 823 defs (34 %), 11/game (base 36) | near miss |
+| 3 world model carried | ≥ 75 % of turns | 151 of 673 non-re-entry prompts = **22 %** (base 41 %); 54 of 273 assistant prose blocks labelled | **FAIL** |
+| 4 prompt tokens/request | ≤ 17k, images = 1 | **23,848** (base 20,445); images ≤ 1 per request ✓; static lines in user prompts 0 ✓ | **FAIL** |
+| 5 re-entries | ≥ 50 % of yields, prompt < 600 chars | 624 of 624 yields (48 % of all turns at the live cadence) | PASS |
+| 6 RESET | offered > 0; every taken RESET a level reset | offered on 825 turns, taken 42 (20 turns); level preserved in 20/20; sb26 took 26 (a `try_order()` helper = RESET + 7 placements + SPACE, searched orderings across lives) | PASS, but needs a cap |
+| tokens/game | ≤ 96k | 75.9k (base 74k) | PASS |
+Calls/game 53 (base 55-57), calls/turn 0.96, actions per executed call median 2 (base 4).
+
+**Why gate 3 failed (design, not noise):** P5 moved "BEFORE EXECUTING NEW ACTIONS YOU MUST ALWAYS GIVE
+THE REVISED VERSION OF THE WORLD MODEL" and the "Helpful optional prefixes `World model:` ..." line into
+the system prompt; the model then stopped writing the labelled block the regex harvests, so P2 (keep
+notes on game_over) had almost nothing to keep. **Why gate 4 failed:** with images and boilerplate gone,
+the trimmer fits ~1.4x more turns under the same 31,744 budget — the diet FILLED the window instead of
+shrinking it, so per-sequence KV did not fall and calls/game did not rise. The estimator's 68 % fill on
+the base was hiding this. The throughput hypothesis is therefore UNREAD, not refuted.
+
+**What did work and is new:** the persistent interpreter (re-defs −66 %, helpers like `try_order`,
+`objs`, planners carried across turns), cheap re-entries (48 % of turns at the live cadence are
+continuations and each now costs ~300 chars instead of ~2,800 + an image), one image per request, and a
+model-chosen level RESET that is live-safe (0 full resets in 42).
+
+**v2 (built next, same day):** (a) keep the two world-model cue lines in the per-turn prompt; (b) run the
+diet under `LOCAL_ANALYZER_CONTEXT_WINDOW=24576` so the prompt lands ≈ 17k and the KV holds ~4.3 seqs
+(the actual throughput test); (c) cap RESET at 3 per level with a refusal in step_env and stop offering
+after the cap. Same pre-registration otherwise; one commit run ≈ 3 h quota.

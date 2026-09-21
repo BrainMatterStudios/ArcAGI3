@@ -33,11 +33,13 @@ SRC_DIR = REPO / "submission/_keith_copy/push"
 SRC_NB = SRC_DIR / "arc3-keith-copy.ipynb"
 GRAFT = REPO / "submission/_throughput_v1/graft_pack.py"
 DEFAULT_OUT = REPO / "submission/_keith_copy/push_pack"
-KERNEL_SLUG = "arc3-keith-pack"
+KERNEL_SLUG = "arc3-keith-pack"   # v2 pushes as version 2 of the same kernel
 
 PACK_ENV = {"PACK_ENABLE": "1", "PACK_PERSIST": "1", "PACK_KEEP_NOTES": "1", "PACK_REENTRY": "1",
             "PACK_IMAGE_NEWEST": "1", "PACK_DEDUPE": "1", "PACK_RESET": "1", "PACK_RESET_MIN_TURNS": "8",
-            "PACK_CALIBRATE": "0"}
+            "PACK_RESET_MAX_PER_LEVEL": "3", "PACK_CALIBRATE": "0",
+            # v2 (2026-09-21): the diet under a 24k window — v1 under 32k just refilled the window (23.8k prompt tokens)
+            "LOCAL_ANALYZER_CONTEXT_WINDOW": "24576"}
 
 SETUP_ANCHOR = "        sys.path.insert(0, entry)"
 SETTINGS_ANCHOR = "    flush=True,\n)\n"
@@ -72,11 +74,14 @@ assert _PACK_STATUS == "pack: OK", _PACK_STATUS
 ATTEST_BLOCK = '''
 
 # PACK attestation: the graft must be live on the imported ToolAgent, else abort before any game.
+import os as _os
 import inference.agent.tool_agent as _ta
 assert getattr(_ta.ToolAgent.analyze, "_pack_stock", None) is not None, "graft_pack is not installed on ToolAgent.analyze"
 assert getattr(_ta.run_sandboxed_python, "_pack_stock", None) is not None, "graft_pack did not rebind run_sandboxed_python"
 import graft_pack as _gp
-print(f"PACK ATTEST installed={_gp.status()['installed']} flags={json.dumps(_gp.status()['flags'], sort_keys=True)}", flush=True)
+_want_ctx = int(_os.environ.get("LOCAL_ANALYZER_CONTEXT_WINDOW", "32768"))
+assert int(_ta._LOCAL_ANALYZER_CONTEXT_WINDOW) == _want_ctx, (_ta._LOCAL_ANALYZER_CONTEXT_WINDOW, _want_ctx)
+print(f"PACK ATTEST installed={_gp.status()['installed']} context_window={_ta._LOCAL_ANALYZER_CONTEXT_WINDOW} flags={json.dumps(_gp.status()['flags'], sort_keys=True)}", flush=True)
 '''
 
 
@@ -157,7 +162,7 @@ def main() -> int:
     env = dict(PACK_ENV)
     for kv in a.knob or []:
         k, v = kv.split("=", 1)
-        assert k.startswith("PACK_"), k
+        assert k.startswith("PACK_") or k.startswith("LOCAL_ANALYZER_"), k
         env[k] = v
     att = stage(a.out, slug=a.slug, env=env)
     print(json.dumps(att, indent=1))

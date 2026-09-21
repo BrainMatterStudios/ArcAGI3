@@ -28,7 +28,7 @@ os.environ.setdefault("MULTIMODAL_UPSCALE", "4")
 import graft_pack as gp  # noqa: E402
 
 _FLAGS = ("PACK_ENABLE", "PACK_PERSIST", "PACK_KEEP_NOTES", "PACK_REENTRY", "PACK_IMAGE_NEWEST", "PACK_DEDUPE",
-          "PACK_RESET", "PACK_RESET_MIN_TURNS", "PACK_CALIBRATE")
+          "PACK_RESET", "PACK_RESET_MIN_TURNS", "PACK_RESET_MAX_PER_LEVEL", "PACK_CALIBRATE")
 _GRID = tuple(tuple((r * 7 + c) % 5 for c in range(8)) for r in range(8))
 
 
@@ -190,11 +190,13 @@ class PackTests(unittest.TestCase):
         text = agent._build_user_prompt(3, valid_actions=["ACTION1", "ACTION6"], current_frame=frame, history_entries=[])
         for line in gp.STATIC_USER_LINES:
             self.assertNotIn(line, text)
+        self.assertIn("BEFORE EXECUTING NEW ACTIONS YOU MUST ALWAYS GIVE THE REVISED VERSION OF THE WORLD MODEL", text)
+        self.assertIn("Helpful optional prefixes are `World model:`", text)
         self.assertIn("Current state: step 4, level 1.", text)
         self.assertIn("World model: carried", text)
         self.assertIn("If you use MOUSE", text)
         stock_text = self.stock["prompt"](agent, 3, valid_actions=["ACTION1", "ACTION6"], current_frame=frame, history_entries=[])
-        self.assertLess(len(text), len(stock_text) - 2000)
+        self.assertLess(len(text), len(stock_text) - 1400)   # v2 keeps the two world-model cue lines per turn
         tools = agent._tools(Path("/tmp/x/tool_runtime_state.json"))
         self.assertIn("PERSISTS", tools[0]["function"]["description"])
         self.assertIn("persist across tool calls", tools[0]["function"]["parameters"]["properties"]["code"]["description"])
@@ -348,6 +350,31 @@ class PackTests(unittest.TestCase):
         finally:
             gp._STOCK["analyze"] = saved
         self.assertEqual(seen[0], ["ACTION1"])
+
+    def test_reset_cap_per_level(self):
+        import arcengine  # noqa: PLC0415
+        os.environ["PACK_RESET_MIN_TURNS"] = "1"
+        os.environ["PACK_RESET_MAX_PER_LEVEL"] = "2"
+        agent = self._agent()
+        st = gp._pstate(agent)
+        sess = self._fake_session(arcengine, actions=5)
+        gp._track_level(st, agent, sess)
+        sess.action_count = 6
+        self.assertTrue(gp._reset_eligible(st, sess, arcengine))
+        agent._compact_action_result({"executed": True, "action_display": "RESET", "action_num": 7, "level": 1})
+        agent._compact_action_result({"executed": True, "action_display": "RESET", "action_num": 9, "level": 1})
+        self.assertEqual(st.resets_on_level, 2)
+        sess.action_count = 10
+        self.assertFalse(gp._reset_eligible(st, sess, arcengine))     # cap reached -> no longer offered
+        # the session-side refusal: a RESET past the cap never reaches the engine
+        from inference.framework import solver as solver_mod  # noqa: PLC0415
+        fake = types.SimpleNamespace(analyzer=agent, _error_payload=lambda msg: {"executed": False, "error": msg})
+        out = solver_mod._HarnessGameSession.step_env(fake, {"actions": [{"action": "RESET"}]})
+        self.assertFalse(out["executed"]) ; self.assertIn("RESET refused", out["error"])
+        # a new level clears the count
+        sess2 = self._fake_session(arcengine, levels_completed=1, actions=12)
+        gp._track_level(st, agent, sess2)
+        self.assertEqual(st.resets_on_level, 0)
 
     def test_compact_action_result_counts_reset(self):
         agent = self._agent()

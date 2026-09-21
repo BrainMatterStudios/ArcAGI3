@@ -38,7 +38,7 @@ Seams (all on the stock ToolAgent / _HarnessGameSession; the bundle bytes are un
 
 Flags (read at call time; PACK_ENABLE=0 turns every seam into a pass-through):
   PACK_ENABLE=1 PACK_PERSIST=1 PACK_KEEP_NOTES=1 PACK_REENTRY=1 PACK_IMAGE_NEWEST=1 PACK_DEDUPE=1
-  PACK_RESET=1 PACK_RESET_MIN_TURNS=8 PACK_CALIBRATE=0
+  PACK_RESET=1 PACK_RESET_MIN_TURNS=8 PACK_RESET_MAX_PER_LEVEL=3 PACK_CALIBRATE=0
 
 Conventions: module-level _STATE/_STOCK, install() rebinds methods only, fail-open try/except
 around graft logic (the stock call itself is never wrapped in try/except), no threads of its own
@@ -74,6 +74,7 @@ _STATE: dict[str, Any] = {
     "dedupe_chars_saved": 0,
     "reset_offered_turns": 0,
     "resets_taken": 0,
+    "resets_refused": 0,
     "calib_samples": 0,
     "calib_ratio_last": None,
     "skips": {},
@@ -85,6 +86,7 @@ _TLS = threading.local()
 
 TRANSCRIPT_LABEL = "HARNESS PACK"
 DEFAULT_RESET_MIN_TURNS = 8
+DEFAULT_RESET_MAX_PER_LEVEL = 3
 CALIB_EMA = 0.3
 CALIB_FLOOR = 0.6
 CALIB_CEIL = 1.5
@@ -138,6 +140,13 @@ def reset_min_turns() -> int:
         return DEFAULT_RESET_MIN_TURNS
 
 
+def reset_max_per_level() -> int:
+    try:
+        return max(0, int(_env("PACK_RESET_MAX_PER_LEVEL", str(DEFAULT_RESET_MAX_PER_LEVEL))))
+    except ValueError:
+        return DEFAULT_RESET_MAX_PER_LEVEL
+
+
 def calibrate_on() -> bool:
     return enabled() and _on("PACK_CALIBRATE", "0")
 
@@ -148,7 +157,7 @@ def status() -> dict[str, Any]:
     out["enabled"] = enabled()
     out["flags"] = {"persist": persist_on(), "keep_notes": keep_notes_on(), "reentry": reentry_on(),
                     "image_newest": image_newest_on(), "dedupe": dedupe_on(), "reset": reset_on(),
-                    "reset_min_turns": reset_min_turns(), "calibrate": calibrate_on()}
+                    "reset_min_turns": reset_min_turns(), "reset_max_per_level": reset_max_per_level(), "calibrate": calibrate_on()}
     return out
 
 
@@ -483,12 +492,13 @@ STATIC_USER_LINES = (
     "For the most recent change, compare `previous_frame` to `current_frame`, or `last_transition.before_frame` to `last_transition.after_frame`; `history[-1].frame` is the current frame, not the previous one.",
     "Use Python to inspect the evidence, refine that world model from the newest history, and search or score candidate actions or short sequences against the current goal as you currently understand it.",
     "Maintain a compact working world model of what the current level seems to contain, what actions appear to do, what the goal seems to be, what is still uncertain, and what plan currently looks best.",
-    "Below you are provided with the current world model from the previous turn. The default behavior is to copy it and add or remove things based on the evidence that you gathered. BEFORE EXECUTING NEW ACTIONS YOU MUST ALWAYS GIVE THE REVISED VERSION OF THE WORLD MODEL.",
     "You may call `action(actions)` more than once in one Python snippet if your search or control loop needs it, but stop immediately if a result reports `game_over`, `run_complete`, `level_completed`, or `done`.",
     "When ready, call `action(actions)` from inside the `python` tool with the best valid action or ordered batch selected by your code. If your code has found a reliable short sequence, prefer batching it in one call.",
     "You may call `action(actions)` more than once in one Python snippet if your search or control loop needs it.",
-    "If you include assistant text before a tool call, keep it short and use it to update the world model. Helpful optional prefixes are `World model:`, `Goal model:`, `Action model:`, `Recent findings:`, `Open questions:`, `Plan:`, and `Cross-level notes:`.",
 )
+# v2 (2026-09-21): the two world-model CUE lines stay in the per-turn prompt on purpose — v1 moved them into the
+# system prompt and the labelled world-model block the harness harvests dropped from 41 % to 22 % of turns.
+
 STATIC_HEADER = "\n\nStanding per-turn instructions (they apply to every turn; the per-turn message carries only the state and your carried world model):\n"
 
 PERSIST_SYSTEM_OLD = (
@@ -534,6 +544,7 @@ class PackState:
         self.actions_at_level_start = 0
         self.actions_at_last_reset = 0
         self.reset_offered = False
+        self.resets_on_level = 0
         self.calib_ratio: float | None = None
 
 
@@ -590,6 +601,8 @@ def _reset_eligible(st: PackState, sess: Any, arcengine: Any) -> bool:
         actions_now = int(getattr(sess, "action_count", 0) or 0)
         if actions_now - st.actions_at_last_reset < 1:
             return False
+        if st.resets_on_level >= reset_max_per_level():
+            return False
         return st.deaths_on_level >= 1 or st.turns_on_level >= reset_min_turns()
     except Exception:  # noqa: BLE001
         return False
@@ -606,6 +619,7 @@ def _track_level(st: PackState, agent: Any, sess: Any) -> None:
             st.deaths_on_level = 0
             st.actions_at_level_start = actions_now
             st.actions_at_last_reset = actions_now
+            st.resets_on_level = 0
         st.turns_on_level += 1
         summary = getattr(agent, "_last_step_summary", None) or {}
         if summary.get("game_over") and not getattr(st, "_counted_summary", None) is summary:
@@ -824,6 +838,7 @@ def install() -> str:
             if reset_on() and compact.get("executed") and str(compact.get("action_display") or "").upper() == "RESET":
                 _bump("resets_taken")
                 st = _pstate(self)
+                st.resets_on_level += 1
                 st.actions_at_last_reset = int(payload.get("action_num") or 0)
                 _marker(agent_mod, getattr(self, "_pack_transcript", None),
                         f"[PACK-RESET] taken level={compact.get('level')} action={compact.get('action_num')} "
@@ -882,6 +897,33 @@ def install() -> str:
         setattr(cls, fn.__name__, fn)
     run_sandboxed_python._pack_stock = _STOCK["run_sandboxed_python"]
     agent_mod.run_sandboxed_python = run_sandboxed_python
+
+    # -- RESET cap: refuse a model RESET past PACK_RESET_MAX_PER_LEVEL (fail-open) -----------
+    if sess_cls is not None and getattr(sess_cls, "step_env", None) is not None:
+        _STOCK["step_env"] = sess_cls.step_env
+
+        def step_env(self, arguments):
+            try:
+                if reset_on():
+                    agent = getattr(self, "analyzer", None)
+                    st = _pstate(agent) if agent is not None else None
+                    raw = arguments.get("actions") if isinstance(arguments, dict) else None
+                    names = []
+                    if isinstance(raw, list):
+                        names = [str((a or {}).get("action", "")).upper() for a in raw if isinstance(a, dict)]
+                    elif isinstance(arguments, dict) and arguments.get("action"):
+                        names = [str(arguments.get("action")).upper()]
+                    if st is not None and "RESET" in names and st.resets_on_level >= reset_max_per_level():
+                        _bump("resets_refused")
+                        return self._error_payload(
+                            f"RESET refused: this level's RESET budget ({reset_max_per_level()}) is used up; "
+                            "continue from the current board.")
+            except Exception:  # noqa: BLE001
+                pass
+            return _STOCK["step_env"](self, arguments)
+
+        step_env._pack_stock = _STOCK["step_env"]
+        sess_cls.step_env = step_env
 
     # -- close the interpreter when the game ends (fail-open) --------------------------------
     if sess_cls is not None and getattr(sess_cls, "play", None) is not None:

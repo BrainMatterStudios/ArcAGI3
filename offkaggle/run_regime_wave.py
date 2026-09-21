@@ -277,13 +277,15 @@ KEITH_FXS_ENV = {**KEITH_FX_ENV, "SWEEP_ENABLE": "1", "SWEEP_MAX_ACTIONS": "8", 
 # Compact JSON (6.5x, byte-identical on read-back) + one write per step_env batch instead
 # of one per action (~2.8x at the measured 2.76 actions/call). Nothing model-visible changes.
 PACK_ENV_KEYS = ("PACK_ENABLE", "PACK_PERSIST", "PACK_KEEP_NOTES", "PACK_REENTRY", "PACK_IMAGE_NEWEST", "PACK_DEDUPE",
-                 "PACK_RESET", "PACK_RESET_MIN_TURNS", "PACK_CALIBRATE")
+                 "PACK_RESET", "PACK_RESET_MIN_TURNS", "PACK_RESET_MAX_PER_LEVEL", "PACK_CALIBRATE")
 # 09-20 mechanical harness pack (submission/_throughput_v1/graft_pack.py): persistent per-game sandbox, notes kept on
 # game_over, cheap yield re-entry, image only on the newest turn, static prompt block deduped into the system prompt,
 # model-chosen RESET gated on deaths / turns-on-level. Same window, yield, sampling and serving as `keith`.
 KEITH_PACK_ENV = {**KEITH_ANALYZER_ENV, "PACK_ENABLE": "1", "PACK_PERSIST": "1", "PACK_KEEP_NOTES": "1", "PACK_REENTRY": "1",
                   "PACK_IMAGE_NEWEST": "1", "PACK_DEDUPE": "1", "PACK_RESET": "1", "PACK_RESET_MIN_TURNS": "8",
-                  "PACK_CALIBRATE": "0"}
+                  "PACK_RESET_MAX_PER_LEVEL": "3", "PACK_CALIBRATE": "0",
+                  # v2 (09-21): the diet under a 24k window (v1 at 32k refilled the window: 23.8k prompt tokens, calls flat)
+                  "LOCAL_ANALYZER_CONTEXT_WINDOW": "24576"}
 CSTATE_ENV_KEYS = ()
 KEITH_BUDGET_ENV = {**KEITH_ANALYZER_ENV}
 # 09-11 CONTEXT-FOR-CALLS: the 3x budget arm proved budget CONVERTS (169.8 calls/game ->
