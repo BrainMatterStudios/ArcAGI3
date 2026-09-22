@@ -1,0 +1,22 @@
+{
+ "runs": 984,
+ "turns": 44811,
+ "dups": 25228,
+ "progress_turns": 2378,
+ "by_brain": {
+  "Qwen/Qwen3.8-Flash-Next-NVFP4": 36422,
+  "unknown": 684,
+  "duck-model": 18,
+  "vrfai/Qwen3.6-27B-FP8": 4087,
+  "Qwen/Qwen3.8-27B-FP8": 1776,
+  "mock-27b": 1728,
+  "mock-ls20-9607627b": 20,
+  "mock-sb26-7fbdac44": 17,
+  "mock-vc33-5430563c": 59
+ },
+ "by_outcome": {
+  "cleared": 12795,
+  "died": 15512,
+  "clock": 16504
+ }
+}
