@@ -1,0 +1,65 @@
+# PLAN — fine-tune the served Flash-Next on ONE RTX PRO 6000, Kaggle quota only (written 2026-09-22)
+
+Ahmed's constraint (09-22): no Modal; Kaggle GPU quota and daily submissions are the instruments. The
+8-GPU ms-swift recipe therefore does not apply. What follows is the single-card design and the gate
+sequence; nothing here has run yet.
+
+## The design (why it can fit at all)
+| component | storage on the served checkpoint | training treatment | resident bytes |
+|---|---|---|---|
+| 512 experts x 48 layers (120.8 B params) | NVFP4: U8 [out,in/2] + F8 per-16 scales + F32 scalar | **frozen, dequantised on the fly per hit expert** (`src/flashnext_train/experts.py`) | 68.0 GB packed on GPU (v0) or in pinned host RAM streamed per layer (v1) |
+| attention (12 full + QSA indexer) + linear attention (36 GDN) | bf16, in 4 of 206 shards (16 GB incl. embeddings, shared experts, hyper-connections, PLE projections) | **LoRA r=8 a=32 on q/k/v/o and in_proj_qkv/z/a/b/out_proj**; base frozen | 16 GB + adapters (<0.2 GB) |
+| PLE n-gram table (51.2 B params) | F8 e4m3 shards + one scalar scale (`model-plefp8-*`) | frozen, kept on CPU, gathered rows -> bf16 | 51 GB host RAM |
+| MTP head, vision tower | bf16 | not loaded (text-only training; the live prompt's one 64-token image is a recorded train/serve mismatch) | 0 |
+| activations at seq 4096-8192, full recompute | — | — | est. 6-12 GB |
+Host RAM on the Kaggle box is 189 GB (PLE 51 GB + experts 68 GB if streamed + working set fits). GPU: v0
+= 68 + 16 + adapters + activations ≈ 90-96 GB (marginal at 8k); v1 streaming frees ~60 GB and costs
+~1.4 GB/layer of PCIe traffic per pass (≈ 2 x 68 GB per step ≈ 6 s at 25 GB/s) — the safe layout.
+
+Software: transformers 5.17 (ships `qwen4_exp` with a pure-torch chunked gated-delta-rule fallback;
+`fla` + `causal_conv1d` pip-installable in a training kernel with internet ON), PEFT for LoRA, our
+`flashnext_train` package: `nvfp4.py` (dequant, verified against ModelOpt's `dequantize`: low nibble =
+even column, E2M1 table, block scale x global scale; local round-trip tests green), `experts.py`
+(drop-in for `Qwen4ExpTextExperts`; matches a bf16 reference to 1e-4 locally), `load.py` (to write:
+instantiate the HF model with `quantization_config` removed, swap experts, load the 4 bf16 shards by
+name, PLE from FP8 shards, skip `mtp.*`/`model.visual.*`). transformers' own `nvfp4` quantizer is not
+usable: it quantises full-precision weights on load and is `is_trainable = False`.
+
+## Serving the result without a 135 GB re-upload
+keith's `serving_setup.py` hashes every model file against a pinned manifest, so a tuned model needs
+OUR serving bundle: a copy of the smoke bundle with three constants (manifest sha, file count, total
+bytes) and `resolve_model_dir()` pointed at an overlay directory assembled in the notebook = symlinks
+to keith's mounted model + our 4 rewritten attention shards (16 GB, one Kaggle dataset) + a regenerated
+`MODEL_MANIFEST.json`. The merge itself = `offkaggle/attn_roundtrip.py`-style surgery run locally on
+the 4 shards (the LoRA only touches attention tensors). Everything else in the flown kernel is unchanged.
+
+## Gates (Kaggle quota; each ≤ one session; each fatal)
+G0 **corpus** DONE (5,549 train / 1,278 held-out, live emission shape).
+G1 **load + forward parity** (~2-3 h): training kernel with keith's model dataset mounted + internet:
+   boot vLLM exactly as the flown kernel does, record greedy 64-token continuations and prompt
+   logprobs for 5 corpus prompts, shut vLLM, load our PyTorch model, teacher-force the same tokens.
+   PASS = top-1 agreement ≥ 90 % and mean |Δ logprob| ≤ 0.3 nats (bf16 activations vs NVFP4 dynamic
+   activation quant at serving is the expected residual). FAIL = fix the loader; two sessions max.
+G2 **backward + memory** (~1 h): one LoRA step at seq 4096 and 8192, v0 then v1 layout; report peak
+   GPU/host memory and step time. PASS = a step completes at 8192 with ≥ 8 GB headroom.
+G3 **train** (2-3 sessions x ≤ 10 h, checkpoint the adapter to a Kaggle dataset every 200 steps,
+   resume across sessions): 1 epoch on 5,549 records, lr 1e-4, r=8, seq 8192. Kill test: on 3 held-out
+   prompts the tuned model's reasoning length stays within ±25 % of base (the −18.9 % distillation mode).
+G4 **merge + serve** (~1 h local + ~2.5 h commit run): 4-shard merge locally, overlay dataset, our
+   serving bundle with the regenerated manifest, commit run on the 25 public games = wave 1.
+G5 **read**: held-out games (cn04, ka59, re86, sb26, tu93) vs base first — adapter must be ≥ base there;
+   then the 25-game two-wave rule (≥ 45 step / ≤ 42 dead) with trained vs held-out reported separately.
+G6 **submissions**: on a G5 pass, daily draws of the tuned kernel replace yield900; three draws before
+   any selection claim; private scores are locked at run time, so every draw is also a private ticket.
+
+## Quota and calendar
+G1+G2 ≈ 4 h this week (Tue-Fri). G3 ≈ 25-30 h. G4 ≈ 3 h per wave. Total ≈ 35-40 h. The 09-12 reserve
+rule (≥ 30 h untouched Sat 09-26 → Fri 10-02 for the Oct-1 absorption) and this plan cannot both hold
+inside one 60 h week that also carries the RSNA training: **Ahmed decides the split**. Default proposal:
+G1-G2 now; G3 sessions overnight Wed-Fri; the absorption week keeps 20 h; G3 finishes Oct 3-5 if needed.
+
+## What each outcome means
+G1 fails twice → the single-card path is blocked on loader fidelity; fall back to the 27B FP8 (proven
+LoRA recipe `submission/_sft_k3`, weaker base 1.9 vs 3.2 live) as the data validator.
+G5 held-out below base → our winning turns do not transfer across games; SFT closes, RL is the next
+question and out of this window. G5 ≥ 45 → the campaign's first step, built here.
