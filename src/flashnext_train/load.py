@@ -84,6 +84,13 @@ def build_model(model_dir: str | Path, *, experts_device: str = "cuda", device: 
             layer.ple.ple_embedding.ngram_embedding = CPUFP8Embedding(emb.num_embeddings, emb.embedding_dim, dtype)
     model.to_empty(device=device)
     model = model.to(dtype)
+    # non-persistent buffers are garbage after a meta construction + to_empty: rebuild the rotary embedding
+    # (inv_freq / original_inv_freq are the only ones in the text model; verified in test_build_model.py)
+    lm = model.model.language_model
+    lm.rotary_emb = type(lm.rotary_emb)(config=tc, device=device)
+    _sd = set(model.state_dict().keys())
+    _stale = [n for n, _ in model.named_buffers() if n not in _sd and not n.startswith("model.visual") and not n.startswith("model.language_model.rotary_emb.")]
+    assert not _stale, f"non-persistent buffers left uninitialised: {_stale}"
     log(f"[load] skeleton on {device} in {time.time() - t0:.0f}s")
 
     # bf16 shards by name
@@ -96,7 +103,9 @@ def build_model(model_dir: str | Path, *, experts_device: str = "cuda", device: 
                 skipped += 1; continue
             if name == ple_scale_name:
                 continue
-            target = params.get(name) or buffers.get(name)
+            target = params.get(name)
+            if target is None:
+                target = buffers.get(name)
             if target is None:
                 unexpected.append(name); continue
             with torch.no_grad():
