@@ -193,7 +193,13 @@ never get back; yield900 is the fallback final (n=4 mean 3.46 vs v4 2.85) and ev
 family mean the endgame selects by. Cost: zero quota (existing svid). Stop rule: none before 09-30;
 from 10-01 the slot goes to the absorbed copy.
 
-**D2 — BUILT 09-20 evening (see `CODE-READ-2026-09-20-harness-redesign.md` and the `keith_pack`
+**D2 — READ 09-21/22 on Kaggle quota (3 commit runs): CLOSED as a step, KEPT as a rider.** v1 (32k) 37
+levels = flat; v2/v3 (24k diet, with and without an admission cap) void on KV preemption thrash — at
+5 GiB KV a shorter prompt lets a 4th sequence in whose decode overflows the cache, so calls/game fall,
+not rise. Details and laws: `offkaggle/REGIME_WAVE_STATUS.md` "PACK CLOSURE". The v1 configuration is
+the composable harness rider for October (persistent interpreter, notes kept through deaths, cheap
+re-entry, one image per request, capped live-safe RESET).
+**D2 (original) — BUILT 09-20 evening (see `CODE-READ-2026-09-20-harness-redesign.md` and the `keith_pack`
 pre-registration in `offkaggle/REGIME_WAVE_STATUS.md`): `submission/_throughput_v1/graft_pack.py`
 (15/15 unit tests, real-engine dry run PASS, runner loopback PASS), arm `keith_pack` in the rig, and a
 staged Kaggle kernel `submission/_keith_copy/push_pack` (NOT pushed). What remains is only WHERE to read

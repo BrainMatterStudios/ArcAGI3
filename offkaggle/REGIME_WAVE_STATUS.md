@@ -1957,3 +1957,48 @@ no thrash) and any prompt diet needs an admission cap to convert.
 **v3 (staged, one serving knob):** identical to v2 + `TAAF_VLLM_MAX_NUM_SEQS 8 → 5` (five ~19k sequences
 fit 105k tokens with no thrash; the profile name is stamped `-seqs5`). Gate added: preemptions/request
 ≤ 0.1 and running sequences ≥ 4 in the server log. Same primary read.
+
+## RESULT 2026-09-22 — `keith_pack` v3 (v2 + max-num-seqs 5; kernel v3, 05:35→07:55Z) — **VOID again; PACK CLOSED as a step, kept as a rider**
+
+Artifacts `offkaggle/results/20260922-0535-kaggle-keith_pack-v3/`. Attest: profile `kv5-bf16-mtp3-c8-cg32-seqs5`,
+server `'max_num_seqs': 5`, context_window=24576.
+
+| metric | v1 (32k, seqs 8) | v2 (24k, seqs 8) | v3 (24k, seqs 5) | base |
+|---|---|---|---|---|
+| levels (paired vs 38.0) | 37 (−0.04) | 31 (−0.28, VOID) | **32 (−0.24, VOID)** | 38.0 |
+| prompt tokens/request | 23,848 | 16,938 | 17,014 (21 % of prompts > 20k) | 20,445 |
+| calls/game | 53 | 43.7 | **44.3** | 55-57 |
+| preemptions / per request | 57 / 0.04 | 941 / 0.86 | **1,133 / 1.02** | 57 / 0.04 |
+| running sequences (server log samples) | ~3 | — | 4 (412), 3 (222), 5 (27) | 3 |
+| queue / inference s per request | 127 / — | 151 / — | 149 / 27 | 124 / 18 |
+| world model carried | 22 % | 61 % | 60 % | 41 % |
+| RESET offered / taken / refused | 825/42/— | 656/12/0 | 670/15/0 | — |
+| timeouts / restarts | 4 / 8 | 4 / 7 | **0 / 0** | — |
+| zero-level games / game-overs | 4 / 19 | 9 / 11 | 8 / 8 | 2-5 / 48 |
+
+**Why v3 thrashed with a cap of 5.** vLLM admits a request when its PROMPT fits the free blocks, then
+preempts during decode when the cache runs dry. Under the stock 32k geometry the prompts sit at
+20-31k, so only 3 sequences ever fit (3 x 31k ≈ 93k of 105k) and a 4th is never admitted: the stock
+regime is self-limiting and thrash-free by accident. Under the 24k diet the scheduler admits a 4th
+(4 x 20-24k ≈ 80-96k) whose decodes (≈ 1.8k each, up to several k) then overflow 105k → preempt →
+recompute. The admission cap of 5 never bound (5 running was seen only 27 times). The cap that would
+have bound is 3, which is the stock regime. So **at 5 GiB KV the prompt diet cannot buy calls**: the
+cache, not the admission count, is the constraint, and the only ways to move it are KV headroom (the
+09-14 rider family: +30 % calls at kv10/mtp0, flat live) or fewer tokens per sequence including
+generation. This is the mechanism behind the ctx16/nr16 deaths as well.
+
+**PACK CLOSURE (three commit runs, ≈ 7.3 h quota, 09-21..22).**
+* As a STEP: dead — v1 (the only valid wave) 37 = flat; v2/v3 void by the instrument law; no path to
+  the 45 bar exists in this KV regime.
+* As a RIDER: **keep v1's configuration** (32k window, no serving change): persistent interpreter
+  (re-defs −66 %, 0 timeouts in v3), world model kept through deaths + cue lines per turn (60 % carried
+  vs 41 %), cheap yield re-entry (half of all live turns), one image per request, live-safe capped RESET
+  (0 full-game resets in 69 taken). Cost-neutral, engaged, composable with any duck-descended release;
+  fly it only underneath something that raises the mean.
+* Laws added: (1) a prompt diet needs KV headroom, not an admission cap — check preemptions/request
+  first in any arm that shortens prompts; (2) the world-model harvest needs its two cue lines in the
+  per-turn prompt; (3) a model-chosen level RESET is live-safe when gated on ≥ 1 action since the last
+  reset (69/69 level resets), but must be capped (sb26 26 resets uncapped).
+* Not run (by choice): v4 = diet + KV 6 GiB + seqs 4. Sized at ≤ +25 % calls ≈ +5 % levels at the
+  measured elasticity ≈ +2 levels — unreadable in one wave and inside the 09-14 rider closure. The
+  reserve week (Sat 09-26 →) needs the quota.
