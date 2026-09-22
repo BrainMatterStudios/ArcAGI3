@@ -7,12 +7,14 @@ Cells (in order):
   R    reference capture: for N held-out corpus prompts (embedded), greedy 96-token continuations with
        per-token logprobs from vLLM (temperature 0), plus the prompt token count from /tokenize.
   T    teardown (the bundle's own teardown command) and a free-memory check.
-  P    pip install transformers==5.17.0 peft flash-linear-attention (internet ON); unpack our
+  P    put the OFFLINE deps bundle (kernel arc3-fn-deps: transformers==5.17.0 peft fla) on sys.path; unpack our
        src/flashnext_train; build the PyTorch model from the SAME mounted checkpoint (experts packed on
        the GPU, PLE table in host RAM); teacher-force prompt+continuation; compare logprobs -> PARITY line.
   G2   PEFT LoRA r=8 on the attention targets, one training step at seq 4096 then 8192 with gradient
        checkpointing; PEAK memory and step time -> MEMORY line. Never saves weights (20 GB output cap).
-Kernel: internet on, RTX PRO 6000, keith's two datasets + model mounted, 12 h cap, private.
+Kernel: internet OFF + competition attached (the only way Kaggle grants the RTX PRO 6000; v1 on 09-22 got 2x T4
+with internet on and no competition), keith's two datasets + model mounted, 12 h cap, private.
+Push with:  python3 -m kaggle kernels push -p submission/_fn_parity/push --accelerator NvidiaRtxPro6000
 Usage:  python3 offkaggle/fn_parity_kernel.py   # stages submission/_fn_parity/push (push needs Ahmed's go)
 """
 from __future__ import annotations
@@ -27,17 +29,23 @@ REPO = Path(__file__).resolve().parents[1]
 SRC_NB = REPO / "submission/_keith_copy/push/arc3-keith-copy.ipynb"
 OUT = REPO / "submission/_fn_parity/push"
 SLUG = "arc3-fn-parity"
+DEPS_KERNEL = "ahmedmobasher86/arc3-fn-deps"   # CPU kernel, internet on: submission/_fn_deps
 N_PROMPTS = 5
 MAX_NEW = 96
 
-PIP_CELL = r'''
-import subprocess, sys, time, json, os
-t0 = time.time()
-subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
-                       "transformers==5.17.0", "peft>=0.15", "safetensors>=0.5", "flash-linear-attention>=0.5.2", "accelerate"])
+PIP_CELL = r"""
+import sys, glob, os, time
+# OFFLINE: the RTX PRO 6000 only comes with the competition attached, and competition data => no internet
+# (July recipe, memory arcagi3-kaggle-27b-lora-works). transformers 5.17 + peft + fla come from the CPU
+# deps kernel ahmedmobasher86/arc3-fn-deps (kernel_sources), built with internet on.
+os.environ["HF_HUB_OFFLINE"] = "1"; os.environ["TRANSFORMERS_OFFLINE"] = "1"
+cands = [c for pat in ("/kaggle/input/*/deps", "/kaggle/input/*/*/deps", "/kaggle/input/*/*/*/deps", "/kaggle/usr/lib/*/*/deps", "/kaggle/usr/lib/*/*/*/deps") for c in sorted(glob.glob(pat))]
+if not cands:
+    raise RuntimeError("deps bundle not mounted: " + repr(sorted(glob.glob("/kaggle/input/*")) + sorted(glob.glob("/kaggle/usr/lib/*"))))
+sys.path.insert(0, cands[0]); print("DEPS on path:", cands[0], flush=True)
 import transformers, peft, torch
-print(f"PIP transformers={transformers.__version__} peft={peft.__version__} torch={torch.__version__} in {time.time()-t0:.0f}s", flush=True)
-'''
+print(f"PIP transformers={transformers.__version__} peft={peft.__version__} torch={torch.__version__}", flush=True)
+"""
 
 REF_CELL = r'''
 import json, time, base64, urllib.request
@@ -193,8 +201,8 @@ def main() -> int:
     (OUT / f"{SLUG}.ipynb").write_text(json.dumps(nb, indent=1, ensure_ascii=False) + "\n")
     meta = json.loads((SRC_NB.parent / "kernel-metadata.json").read_text())
     owner = meta["id"].split("/")[0]
-    meta.update({"id": f"{owner}/{SLUG}", "title": SLUG, "code_file": f"{SLUG}.ipynb", "enable_internet": True,
-                 "competition_sources": [], "is_private": True})
+    meta.update({"id": f"{owner}/{SLUG}", "title": SLUG, "code_file": f"{SLUG}.ipynb", "enable_internet": False,
+                 "competition_sources": ["arc-prize-2026-arc-agi-3"], "kernel_sources": [DEPS_KERNEL], "is_private": True})
     (OUT / "kernel-metadata.json").write_text(json.dumps(meta, indent=1) + "\n")
     print(json.dumps({"staged": str(OUT), "prompts": [(p["game"], len(json.dumps(p))) for p in picks], "src_tar_kb": len(src_b64) // 1024,
                       "cells": len(cells), "metadata": meta}, indent=1))
