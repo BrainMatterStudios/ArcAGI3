@@ -32,12 +32,16 @@ def unpack_e2m1(packed: torch.Tensor) -> torch.Tensor:
 
 
 def dequant_nvfp4(packed: torch.Tensor, scale: torch.Tensor, scale2: torch.Tensor, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
-    """[out, in/2] U8 + [out, in/16] F8 + [] F32 -> [out, in] dtype."""
-    vals = unpack_e2m1(packed)                                   # [out, in] f32
-    blk = scale.to(torch.float32) * scale2.to(torch.float32)     # [out, in/16]
-    out_dim = vals.shape[0]
-    vals = vals.view(out_dim, -1, BLOCK) * blk.unsqueeze(-1)
-    return vals.reshape(out_dim, -1).to(dtype)
+    """[..., out, in/2] U8 + [..., out, in/16] F8 + scale2 [] or [...] F32 -> [..., out, in] dtype.
+    Leading dims are experts (the grouped forward stacks G experts); scale2 is then [G]."""
+    vals = unpack_e2m1(packed)                                   # [..., out, in] f32
+    s2 = scale2.to(torch.float32)
+    if s2.dim() > 0:
+        s2 = s2.view(*s2.shape, 1, 1)                            # [G, 1, 1] broadcast over out, in/16
+    blk = scale.to(torch.float32) * s2                           # [..., out, in/16]
+    lead = vals.shape[:-1]
+    vals = vals.view(*lead, -1, BLOCK) * blk.unsqueeze(-1)
+    return vals.reshape(*lead, -1).to(dtype)
 
 
 def quant_nvfp4(w: torch.Tensor):

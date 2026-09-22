@@ -154,7 +154,9 @@ def build_model(model_dir: str | Path, *, experts_device: str = "cuda", device: 
             model.model.language_model.layers[li].mlp.experts.load_expert(ei, tensors); n_exp += 1
         if n_exp % (128 * 8) == 0:
             log(f"[load] experts {n_exp} ({time.time() - t1:.0f}s)")
-    log(f"[load] experts {n_exp} loaded in {time.time() - t1:.0f}s; total {time.time() - t0:.0f}s; unexpected keys: {unexpected[:5]}")
+    for layer in model.model.language_model.layers:
+        layer.mlp.experts.finalize()                                     # stack into per-group tensors (grouped forward)
+    log(f"[load] experts {n_exp} loaded + grouped in {time.time() - t1:.0f}s; total {time.time() - t0:.0f}s; unexpected keys: {unexpected[:5]}")
     for p in model.parameters():
         p.requires_grad_(False)
     model.eval()

@@ -55,3 +55,33 @@ def test_experts_match_bf16_reference():
 
 if __name__ == "__main__":
     test_unpack_nibble_order(); test_round_trip_error_bound(); test_experts_match_bf16_reference(); print("flashnext_train tests OK")
+
+
+def test_grouped_forward_matches_loop():
+    """Grouped (stacked, padded bmm, checkpointed) forward == per-expert loop, incl. gradients to the input."""
+    import torch
+    from torch import nn
+    from flashnext_train.experts import NVFP4Experts
+    from flashnext_train.nvfp4 import quant_nvfp4
+    torch.manual_seed(0)
+    E, H, I, T, k = 12, 32, 48, 37, 3
+    m = NVFP4Experts(E, H, I, nn.functional.silu, device="cpu", group=5)
+    for e in range(E):
+        t = {}
+        for proj, shape in (("gate_proj", (I, H)), ("up_proj", (I, H)), ("down_proj", (H, I))):
+            pk, sc, sc2 = quant_nvfp4(torch.randn(*shape))
+            t[f"{proj}.weight"], t[f"{proj}.weight_scale"], t[f"{proj}.weight_scale_2"] = pk, sc, sc2
+        m.load_expert(e, t)
+    x = torch.randn(T, H, dtype=torch.float32, requires_grad=True)
+    idx = torch.stack([torch.randperm(E)[:k] for _ in range(T)])
+    idx[:5] = 0                                              # skewed counts: one expert gets many tokens, some get none
+    w = torch.softmax(torch.randn(T, k), dim=-1)
+    ref = m.forward_loop(x, idx, w); (ref.sum()).backward(); g_ref = x.grad.clone(); x.grad = None
+    m.finalize()
+    assert m.groups is not None and len(m.groups) == 3 and m.groups[0]["gate_proj.weight"].shape[0] == 5
+    out = m(x, idx, w); (out.sum()).backward(); g_out = x.grad.clone()
+    assert torch.allclose(ref, out, atol=1e-4, rtol=1e-4), (ref - out).abs().max()
+    assert torch.allclose(g_ref, g_out, atol=1e-4, rtol=1e-4), (g_ref - g_out).abs().max()
+    # loop after finalize (slices the groups) still matches
+    ref2 = m.forward_loop(x, idx, w)
+    assert torch.allclose(ref2, out, atol=1e-4, rtol=1e-4)

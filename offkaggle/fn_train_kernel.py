@@ -179,6 +179,25 @@ def save(tag):
     print(f"SAVE {tag} step {state['step']} consumed {state['consumed']} in {time.time()-t:.0f}s", flush=True)
 
 print(f"TRAIN total_steps {TOTAL_STEPS} ga {GA} start_step {state['step']} records {len(train)}", flush=True)
+# ---- PROFILE: forward-only time per module class on the median-length record (synchronised hooks)
+if CFG.get("profile"):
+    import collections
+    _median = sorted(train, key=lambda e: len(e["ids"]))[len(train) // 2]
+    _acc = collections.defaultdict(float); _st = {}; _hooks = []
+    _classes = ("NVFP4Experts", "Qwen4ExpTextAttention", "Qwen4ExpGatedDeltaNet", "Qwen4ExpTextMLP", "Qwen4ExpTextPLELayer", "Qwen4ExpTextSparseMoeBlock", "Qwen4ExpTextIndexer")
+    for _n, _m in pm.named_modules():
+        _c = type(_m).__name__
+        if any(_c.startswith(x) or _c == x for x in _classes) or _n.endswith("shared_expert") or _n.endswith("lm_head") or "hyper_connection" in _n.split(".")[-1]:
+            _key = _c if _c in _classes or _c.startswith("Qwen4Exp") else _n.split(".")[-1]
+            def _pre(mod, inp, key=_key): torch.cuda.synchronize(); _st[id(mod)] = time.time()
+            def _post(mod, inp, out, key=_key): torch.cuda.synchronize(); _acc[key] += time.time() - _st.pop(id(mod))
+            _hooks += [_m.register_forward_pre_hook(_pre), _m.register_forward_hook(_post)]
+    pm.eval(); torch.cuda.synchronize(); _t = time.time()
+    with torch.no_grad(): _l = loss_of(_median)
+    torch.cuda.synchronize(); _tot = time.time() - _t
+    for _h in _hooks: _h.remove()
+    pm.train()
+    print("PROFILE seq=%d total_s=%.1f " % (len(_median["ids"]), _tot) + " ".join(f"{k}={v:.1f}" for k, v in sorted(_acc.items(), key=lambda kv: -kv[1])), flush=True)
 # ---- G2 memory probe: one forward+backward on the LONGEST kept record (the training peak), no optimizer step
 _longest = max(train, key=lambda e: len(e["ids"]))
 torch.cuda.reset_peak_memory_stats(); gc.collect(); torch.cuda.empty_cache(); _t = time.time()
@@ -231,10 +250,11 @@ def main(argv=None) -> int:
     ap.add_argument("--save-every", type=int, default=50)
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--max-steps", type=int, default=0, help="smoke mode: stop after this many optimizer steps this leg (0 = no cap)")
+    ap.add_argument("--profile", action="store_true", help="forward-only per-module timing on the median record before training")
     a = ap.parse_args(argv)
     cfg = {"seed": 20260922, "seq_len": a.seq_len, "experts_device": a.experts_device, "wall_budget_s": a.wall_budget_s,
            "lora_r": 8, "lora_alpha": 32, "lr": 1e-4, "warmup": 20, "grad_accum": 8, "epochs": a.epochs,
-           "log_every": 5, "save_every": a.save_every, "n_eval": 16 if a.max_steps else 64, "max_steps": a.max_steps}
+           "log_every": 5, "save_every": a.save_every, "n_eval": 16 if a.max_steps else 64, "max_steps": a.max_steps, "profile": bool(a.profile)}
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         tf.add(REPO / "src/flashnext_train", arcname="flashnext_train", filter=lambda ti: None if "__pycache__" in ti.name or ti.name.endswith("test_nvfp4.py") else ti)
