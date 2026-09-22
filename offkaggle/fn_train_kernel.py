@@ -40,6 +40,7 @@ import sys, glob, os, time, json
 from pathlib import Path
 WORKING_DIR = Path("/kaggle/working")
 os.environ["HF_HUB_OFFLINE"] = "1"; os.environ["TRANSFORMERS_OFFLINE"] = "1"; os.environ["TOKENIZERS_PARALLELISM"] = "false"
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 cands = [c for pat in ("/kaggle/input/*/deps", "/kaggle/input/*/*/deps", "/kaggle/input/*/*/*/deps", "/kaggle/usr/lib/*/*/deps", "/kaggle/usr/lib/*/*/*/deps") for c in sorted(glob.glob(pat))]
 if not cands:
     raise RuntimeError("deps bundle not mounted: " + repr(sorted(glob.glob("/kaggle/input/*")) + sorted(glob.glob("/kaggle/usr/lib/*"))))
@@ -145,13 +146,28 @@ def lr_at(step):
     prog = min(1.0, (step - CFG["warmup"]) / max(1, TOTAL_STEPS - CFG["warmup"]))
     return CFG["lr"] * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * prog)))
 
+from torch.utils.checkpoint import checkpoint as _ckpt
+def _ce_chunk(lg, tg):
+    return torch.nn.functional.cross_entropy(lg.float(), tg, reduction="sum")
+def loss_of(e, chunk=1024):
+    """Mean NLL over the answer tokens. Logits are computed ONLY for the answer positions (logits_to_keep =
+    n_answer + 1: full-vocab logits over 8k positions upcast to fp32 were 7.6 GiB and OOMed v1) and the
+    cross-entropy runs in checkpointed 1,024-row chunks so at most one fp32 chunk (~1 GiB) is live."""
+    ids = torch.tensor([e["ids"]], device="cuda"); n = e["n_answer"]
+    out = pm(input_ids=ids, attention_mask=torch.ones_like(ids), logits_to_keep=n + 1)
+    logits = out.logits[0, :-1]                     # rows predict ids[n_prompt:], the last row predicts past the end
+    targets = ids[0, -n:]
+    assert logits.shape[0] == n, (logits.shape, n)
+    tot = 0.0
+    for i in range(0, n, chunk):
+        tot = tot + _ckpt(_ce_chunk, logits[i:i + chunk], targets[i:i + chunk], use_reentrant=False)
+    return tot / n
+
 @torch.no_grad()
 def evaluate():
     pm.eval(); tot = 0.0; n = 0
     for e in held:
-        ids = torch.tensor([e["ids"]], device="cuda"); labels = ids.clone(); labels[:, :e["n_prompt"]] = -100
-        out = pm(input_ids=ids, attention_mask=torch.ones_like(ids), labels=labels)
-        tot += float(out.loss) * e["n_answer"]; n += e["n_answer"]
+        tot += float(loss_of(e)) * e["n_answer"]; n += e["n_answer"]
     pm.train(); return tot / max(1, n)
 
 def save(tag):
@@ -167,9 +183,8 @@ print(f"TRAIN total_steps {TOTAL_STEPS} ga {GA} start_step {state['step']} recor
 _longest = max(train, key=lambda e: len(e["ids"]))
 torch.cuda.reset_peak_memory_stats(); gc.collect(); torch.cuda.empty_cache(); _t = time.time()
 try:
-    _ids = torch.tensor([_longest["ids"]], device="cuda"); _lab = _ids.clone(); _lab[:, :_longest["n_prompt"]] = -100
-    _out = pm(input_ids=_ids, attention_mask=torch.ones_like(_ids), labels=_lab); _out.loss.backward(); torch.cuda.synchronize()
-    print(f"MEMORY seq={len(_longest['ids'])} ok=True loss={float(_out.loss):.4f} step_s={time.time()-_t:.1f} peak_gib={torch.cuda.max_memory_allocated()/2**30:.1f} reserved_gib={torch.cuda.memory_reserved()/2**30:.1f} total_gib={torch.cuda.get_device_properties(0).total_memory/2**30:.1f}", flush=True)
+    _loss = loss_of(_longest); _loss.backward(); torch.cuda.synchronize()
+    print(f"MEMORY seq={len(_longest['ids'])} ok=True loss={float(_loss):.4f} step_s={time.time()-_t:.1f} peak_gib={torch.cuda.max_memory_allocated()/2**30:.1f} reserved_gib={torch.cuda.memory_reserved()/2**30:.1f} total_gib={torch.cuda.get_device_properties(0).total_memory/2**30:.1f}", flush=True)
 except Exception as exc:  # noqa: BLE001
     print(f"MEMORY seq={len(_longest['ids'])} ok=False error={repr(exc)[:300]} peak_gib={torch.cuda.max_memory_allocated()/2**30:.1f}", flush=True); raise
 finally:
@@ -182,9 +197,8 @@ opt.zero_grad(set_to_none=True); micro = 0; run_loss = 0.0; run_tok = 0; t_log =
 pos = state["consumed"] % len(train)
 while state["step"] < TOTAL_STEPS and not stop:
     e = train[pos]; pos = (pos + 1) % len(train); state["consumed"] += 1
-    ids = torch.tensor([e["ids"]], device="cuda"); labels = ids.clone(); labels[:, :e["n_prompt"]] = -100
-    out = pm(input_ids=ids, attention_mask=torch.ones_like(ids), labels=labels)
-    (out.loss / GA).backward(); run_loss += float(out.loss); run_tok += e["n_answer"]; micro += 1
+    loss = loss_of(e)
+    (loss / GA).backward(); run_loss += float(loss); run_tok += e["n_answer"]; micro += 1
     if micro % GA == 0:
         for g in opt.param_groups: g["lr"] = lr_at(state["step"])
         torch.nn.utils.clip_grad_norm_(trainable, 1.0); opt.step(); opt.zero_grad(set_to_none=True); state["step"] += 1
