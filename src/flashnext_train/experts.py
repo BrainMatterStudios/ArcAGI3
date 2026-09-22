@@ -34,7 +34,12 @@ class NVFP4Experts(nn.Module):
         for proj in ("gate_proj", "up_proj", "down_proj"):
             for part in ("weight", "weight_scale", "weight_scale_2"):
                 t = tensors[f"{proj}.{part}"].detach()
-                t = t.to(dev) if dev.type == "cuda" else t.contiguous().pin_memory()
+                if dev.type == "cuda":
+                    t = t.to(dev)
+                else:
+                    t = t.contiguous()
+                    if torch.cuda.is_available():          # pinned host memory only where a CUDA device exists
+                        t = t.pin_memory()
                 d[f"{proj}.{part}"] = t
         self.packed[idx] = d
         self.loaded += 1
