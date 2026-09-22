@@ -111,7 +111,7 @@ def test_build_model_matches_reference(tmp_path):
     assert any(v.startswith("layer-") for v in wm.values()) and any("plefp8" in v for v in wm.values())
     logs = []
     ours = build_model(snap, experts_device="cpu", device="cpu", log=logs.append)
-    assert "unexpected keys: []" in logs[-1], logs[-1]
+    assert any("unexpected keys: []" in l for l in logs), logs[-3:]
     n_layers = len(ours.model.language_model.layers)
     assert all(l.mlp.experts.loaded == 8 for l in ours.model.language_model.layers)
     ple = [l for l in ours.model.language_model.layers if l.ple is not None][0].ple.ple_embedding.ngram_embedding

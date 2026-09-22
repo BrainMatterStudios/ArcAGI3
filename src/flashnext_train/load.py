@@ -157,6 +157,8 @@ def build_model(model_dir: str | Path, *, experts_device: str = "cuda", device: 
     for layer in model.model.language_model.layers:
         layer.mlp.experts.finalize()                                     # stack into per-group tensors (grouped forward)
     log(f"[load] experts {n_exp} loaded + grouped in {time.time() - t1:.0f}s; total {time.time() - t0:.0f}s; unexpected keys: {unexpected[:5]}")
+    from .indexer import install_fast_indexer  # noqa: PLC0415
+    log(f"[load] fast QSA indexer installed on {install_fast_indexer(model)} layers")
     for p in model.parameters():
         p.requires_grad_(False)
     model.eval()
