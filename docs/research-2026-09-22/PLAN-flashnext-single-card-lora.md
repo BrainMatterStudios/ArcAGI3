@@ -87,3 +87,12 @@ through the Kaggle mount — fixed to whole-file reads for the next session. G2 
 dispatch refused torchao 0.10 (image) — `torchao>=0.17` added to the deps bundle. Next session runs the
 training kernel in smoke mode (memory probe on the longest record + 6 steps + 2 checkpoints), which is
 G2 and the resume rehearsal together.
+
+**Pre-registered read for the next session (arc3-fn-train v1, smoke mode `--max-steps 6 --save-every 3`,
+wall guard 1.5 h after load):** G2 PASS = the `MEMORY` probe on the longest kept record (≤ 8192 tokens)
+completes forward + backward with `peak_gib ≤ 88` (≥ 8 GiB headroom on 96); FAIL = OOM or peak > 88 →
+drop seq_len to 6144 (records > 6144 dropped; report the share) before any training leg. Load-time gate:
+`LOAD done` ≤ 20 min (the whole-file read fix); > 60 min = the fix did not take, stop and read the log.
+Smoke PASS = 6 optimizer steps logged, two `SAVE` lines, three `EVAL … held_nll` lines, `LEG DONE`. The
+held-out NLL after 6 steps carries no verdict (warmup is 20 steps). A PASS unlocks the first real leg
+(no `--max-steps`, 10.5 h wall guard) — that push is Ahmed's call on the quota split.
