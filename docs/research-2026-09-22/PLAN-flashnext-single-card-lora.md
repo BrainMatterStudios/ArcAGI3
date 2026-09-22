@@ -63,3 +63,27 @@ G1 fails twice → the single-card path is blocked on loader fidelity; fall back
 LoRA recipe `submission/_sft_k3`, weaker base 1.9 vs 3.2 live) as the data validator.
 G5 held-out below base → our winning turns do not transfer across games; SFT closes, RL is the next
 question and out of this window. G5 ≥ 45 → the campaign's first step, built here.
+
+## Results log
+
+**2026-09-22 — G1 PASS (kernel arc3-fn-parity v3).** Reference = keith's vLLM (kv5-bf16-mtp3 profile,
+greedy, 96 tokens, logprobs) on the shortest held-out record of cn04/ka59/re86/sb26/tu93; ours = the
+PyTorch model built by `flashnext_train.load.build_model` from the same mounted snapshot, teacher-forced.
+
+| game | prompt tokens (ours = vLLM) | top-1 agree | mean \|Δlp\| | our NLL |
+|---|---|---|---|---|
+| cn04 | 3528 | 92/96 | 0.095 | 0.131 |
+| ka59 | 3648 | 93/96 | 0.101 | 0.122 |
+| re86 | 3548 | 93/96 | 0.094 | 0.113 |
+| sb26 | 3609 | 89/96 | 0.115 | 0.145 |
+| tu93 | 3633 | 90/96 | 0.126 | 0.161 |
+| **all** | | **95.2 %** (gate ≥ 90) | **0.106** (gate ≤ 0.3) | |
+
+GPU 72.5 GiB resident, 77.8 GiB peak in forward. Three sessions were needed: v1 landed on 2x T4 (the
+RTX PRO 6000 needs the competition attached + internet off), v2 died in the loader (a tensor in a
+boolean `or`; and, found by the synthetic-checkpoint test built afterwards, rotary `inv_freq` left as
+garbage after the meta construction), v3 passed. Cost: expert load 4.4 h because of per-tensor reads
+through the Kaggle mount — fixed to whole-file reads for the next session. G2 did not run: peft's LoRA
+dispatch refused torchao 0.10 (image) — `torchao>=0.17` added to the deps bundle. Next session runs the
+training kernel in smoke mode (memory probe on the longest record + 6 steps + 2 checkpoints), which is
+G2 and the resume rehearsal together.

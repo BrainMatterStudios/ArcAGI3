@@ -163,6 +163,19 @@ def save(tag):
     print(f"SAVE {tag} step {state['step']} consumed {state['consumed']} in {time.time()-t:.0f}s", flush=True)
 
 print(f"TRAIN total_steps {TOTAL_STEPS} ga {GA} start_step {state['step']} records {len(train)}", flush=True)
+# ---- G2 memory probe: one forward+backward on the LONGEST kept record (the training peak), no optimizer step
+_longest = max(train, key=lambda e: len(e["ids"]))
+torch.cuda.reset_peak_memory_stats(); gc.collect(); torch.cuda.empty_cache(); _t = time.time()
+try:
+    _ids = torch.tensor([_longest["ids"]], device="cuda"); _lab = _ids.clone(); _lab[:, :_longest["n_prompt"]] = -100
+    _out = pm(input_ids=_ids, attention_mask=torch.ones_like(_ids), labels=_lab); _out.loss.backward(); torch.cuda.synchronize()
+    print(f"MEMORY seq={len(_longest['ids'])} ok=True loss={float(_out.loss):.4f} step_s={time.time()-_t:.1f} peak_gib={torch.cuda.max_memory_allocated()/2**30:.1f} reserved_gib={torch.cuda.memory_reserved()/2**30:.1f} total_gib={torch.cuda.get_device_properties(0).total_memory/2**30:.1f}", flush=True)
+except Exception as exc:  # noqa: BLE001
+    print(f"MEMORY seq={len(_longest['ids'])} ok=False error={repr(exc)[:300]} peak_gib={torch.cuda.max_memory_allocated()/2**30:.1f}", flush=True); raise
+finally:
+    opt.zero_grad(set_to_none=True); gc.collect(); torch.cuda.empty_cache()
+if CFG.get("max_steps"):
+    TOTAL_STEPS = min(TOTAL_STEPS, state["step"] + CFG["max_steps"]); print(f"SMOKE max_steps -> total_steps {TOTAL_STEPS}", flush=True)
 ev = evaluate(); state["log"].append({"step": state["step"], "held_nll": ev}); print(f"EVAL step {state['step']} held_nll {ev:.4f}", flush=True)
 state["legs"].append({"start_step": state["step"], "start_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
 opt.zero_grad(set_to_none=True); micro = 0; run_loss = 0.0; run_tok = 0; t_log = time.time(); stop = False
@@ -203,10 +216,11 @@ def main(argv=None) -> int:
     ap.add_argument("--wall-budget-s", type=int, default=int(10.5 * 3600))
     ap.add_argument("--save-every", type=int, default=50)
     ap.add_argument("--epochs", type=int, default=1)
+    ap.add_argument("--max-steps", type=int, default=0, help="smoke mode: stop after this many optimizer steps this leg (0 = no cap)")
     a = ap.parse_args(argv)
     cfg = {"seed": 20260922, "seq_len": a.seq_len, "experts_device": a.experts_device, "wall_budget_s": a.wall_budget_s,
            "lora_r": 8, "lora_alpha": 32, "lr": 1e-4, "warmup": 20, "grad_accum": 8, "epochs": a.epochs,
-           "log_every": 5, "save_every": a.save_every, "n_eval": 64}
+           "log_every": 5, "save_every": a.save_every, "n_eval": 16 if a.max_steps else 64, "max_steps": a.max_steps}
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         tf.add(REPO / "src/flashnext_train", arcname="flashnext_train", filter=lambda ti: None if "__pycache__" in ti.name or ti.name.endswith("test_nvfp4.py") else ti)

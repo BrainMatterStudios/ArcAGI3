@@ -47,7 +47,17 @@ class CPUFP8Embedding(nn.Module):
         return out.to(self.out_dtype).view(*ids.shape, -1)
 
 
-def _iter_shard_tensors(path: Path):
+def _iter_shard_tensors(path: Path, whole_file: bool = True):
+    """Yield (name, tensor) from one shard. `whole_file` reads the file in ONE sequential read and parses
+    it in memory: on Kaggle's /kaggle/input mount a per-tensor `get_tensor` costs ~22 ms of round trip,
+    which made the 384 expert shards (1,536 small tensors each) take 4.4 h on 2026-09-22; a sequential
+    read of the same bytes runs at disk speed (the 16 GB bf16 + 51 GB PLE shards, few large tensors,
+    loaded in under a minute the same day)."""
+    if whole_file:
+        from safetensors.torch import load as st_load  # noqa: PLC0415
+        for name, t in st_load(path.read_bytes()).items():
+            yield name, t
+        return
     from safetensors import safe_open  # noqa: PLC0415
     with safe_open(str(path), framework="pt", device="cpu") as f:
         for name in f.keys():

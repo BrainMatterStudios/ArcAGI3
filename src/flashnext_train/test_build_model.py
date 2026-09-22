@@ -82,7 +82,7 @@ def _write_snapshot(ref, raw_cfg, quant_cfg, out: Path):
             save_file({f"{base}.weight_scale": scale.reshape(()).float().contiguous()}, str(out / fname)); weight_map[f"{base}.weight_scale"] = fname
             sd.pop(f"{base}.weight")
     for k, v in sd.items():
-        if ".mlp.experts." in k: continue
+        if ".mlp.experts." in k or k.startswith("model.visual."): continue   # visual is skipped by the loader (and is 300 MB even here)
         bf16[k] = v.contiguous()
     # split the bf16 tensors over two shards like the real snapshot (4 of them), plus a fake mtp tensor to test the skip
     keys = sorted(bf16); half = len(keys) // 2
