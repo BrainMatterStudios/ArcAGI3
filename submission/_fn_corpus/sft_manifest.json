@@ -1,0 +1,47 @@
+{
+ "brain": "Qwen/Qwen3.8-Flash-Next-NVFP4",
+ "heldout_games": [
+  "cn04",
+  "ka59",
+  "re86",
+  "sb26",
+  "tu93"
+ ],
+ "train": 5619,
+ "heldout": 1304,
+ "approx_tokens": 17052111,
+ "drops": {
+  "drop_no_action": 4302,
+  "drop_not_cleared": 25195,
+  "drop_no_reasoning": 2
+ },
+ "per_game": {
+  "ar25": 393,
+  "bp35": 185,
+  "cd82": 873,
+  "cn04": 196,
+  "dc22": 567,
+  "ft09": 282,
+  "ka59": 351,
+  "lf52": 532,
+  "lp85": 340,
+  "ls20": 177,
+  "m0r0": 171,
+  "r11l": 228,
+  "re86": 395,
+  "s5i5": 300,
+  "sb26": 175,
+  "sc25": 134,
+  "sp80": 34,
+  "su15": 296,
+  "tn36": 121,
+  "tr87": 122,
+  "tu93": 187,
+  "vc33": 367,
+  "wa30": 349,
+  "g50t": 80,
+  "sk48": 68
+ },
+ "selection": "life_outcome==cleared & executed tool call & not re-entry & reasoning>=40 chars",
+ "sha256_train": "23d3566d8ace294a"
+}

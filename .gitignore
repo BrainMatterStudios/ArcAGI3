@@ -36,3 +36,4 @@ scratchpad/tycho_eval/tycho/
 scratchpad/human_replays/extracted/
 scratchpad/human_replays/*.zip
 scratchpad/ab_dry_run/
+submission/_fn_corpus/*.jsonl
