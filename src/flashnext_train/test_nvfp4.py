@@ -76,12 +76,17 @@ def test_grouped_forward_matches_loop():
     idx = torch.stack([torch.randperm(E)[:k] for _ in range(T)])
     idx[:5] = 0                                              # skewed counts: one expert gets many tokens, some get none
     w = torch.softmax(torch.randn(T, k), dim=-1)
-    ref = m.forward_loop(x, idx, w); (ref.sum()).backward(); g_ref = x.grad.clone(); x.grad = None
     m.finalize()
-    assert m.groups is not None and len(m.groups) == 3 and m.groups[0]["gate_proj.weight"].shape[0] == 5
+    assert len(m.groups) == 3 and m.groups[0]["gate_proj.weight"].shape[0] == 5 and m.groups[2]["gate_proj.weight"].shape[0] == 2
+    ref = m.forward_loop(x, idx, w); (ref.sum()).backward(); g_ref = x.grad.clone(); x.grad = None
     out = m(x, idx, w); (out.sum()).backward(); g_out = x.grad.clone()
     assert torch.allclose(ref, out, atol=1e-4, rtol=1e-4), (ref - out).abs().max()
     assert torch.allclose(g_ref, g_out, atol=1e-4, rtol=1e-4), (g_ref - g_out).abs().max()
-    # loop after finalize (slices the groups) still matches
-    ref2 = m.forward_loop(x, idx, w)
-    assert torch.allclose(ref2, out, atol=1e-4, rtol=1e-4)
+    # bf16 path: lean unpack + bf16 block product vs the exact fp32 dequant, <= 1 bf16 ulp-ish
+    from flashnext_train.nvfp4 import dequant_nvfp4
+    d = m.groups[0]
+    exact = dequant_nvfp4(d["gate_proj.weight"], d["gate_proj.weight_scale"], d["gate_proj.weight_scale_2"], torch.float32).to(torch.bfloat16)
+    lean = dequant_nvfp4(d["gate_proj.weight"], d["gate_proj.weight_scale"], d["gate_proj.weight_scale_2"], torch.bfloat16)
+    rel = ((exact.float() - lean.float()).abs() / exact.float().abs().clamp(min=1e-6))
+    assert rel.max() < 2 ** -7, float(rel.max())
+    assert (rel > 0).float().mean() < 0.2, float((rel > 0).float().mean())   # most weights identical

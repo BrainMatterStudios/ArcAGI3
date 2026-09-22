@@ -20,27 +20,37 @@ E2M1_MAX = 6.0
 E4M3_MAX = 448.0
 
 
-def unpack_e2m1(packed: torch.Tensor) -> torch.Tensor:
-    """U8 [..., in/2] -> float32 [..., in] of E2M1 values (low nibble first)."""
-    lut = E2M1_VALUES.to(packed.device)
-    lo = (packed & 0x0F).long()
-    hi = (packed >> 4).long()
-    out = torch.empty(*packed.shape[:-1], packed.shape[-1] * 2, dtype=torch.float32, device=packed.device)
-    out[..., 0::2] = lut[lo]
-    out[..., 1::2] = lut[hi]
+def _e2m1_from_nibble(n: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """uint8 nibble (0..15) -> E2M1 value in `dtype`, arithmetically (no LUT gather, no int64):
+    magnitude code m = n & 7 -> [0, .5, 1, 1.5, 2, 3, 4, 6]; bit 3 = sign."""
+    m = (n & 7).to(dtype)
+    v = torch.where(m < 4, m * 0.5, torch.where(m < 6, m - 2, (m - 4) * 2))
+    return torch.where((n & 8).bool(), -v, v)
+
+
+def unpack_e2m1(packed: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """U8 [..., in/2] -> `dtype` [..., in] of E2M1 values (low nibble first). E2M1 values are exact in
+    bf16/fp16/fp32, so `dtype` only sets the memory footprint of the intermediate."""
+    out = torch.empty(*packed.shape[:-1], packed.shape[-1] * 2, dtype=dtype, device=packed.device)
+    out[..., 0::2] = _e2m1_from_nibble(packed & 0x0F, dtype)
+    out[..., 1::2] = _e2m1_from_nibble(packed >> 4, dtype)
     return out
 
 
 def dequant_nvfp4(packed: torch.Tensor, scale: torch.Tensor, scale2: torch.Tensor, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
     """[..., out, in/2] U8 + [..., out, in/16] F8 + scale2 [] or [...] F32 -> [..., out, in] dtype.
-    Leading dims are experts (the grouped forward stacks G experts); scale2 is then [G]."""
-    vals = unpack_e2m1(packed)                                   # [..., out, in] f32
+    Leading dims are experts (the grouped forward stacks G experts); scale2 is then [G].
+    fp32 target: exact ModelOpt arithmetic (e2m1 * (scale_f8 * scale2) in fp32). bf16 target: the block scale
+    is rounded to bf16 first and the product taken in bf16 (one extra rounding, <= 1 bf16 ulp; the
+    intermediates are then bf16-sized — the fp32/int64 path cost ~2.5 GiB transient per 64-expert group)."""
     s2 = scale2.to(torch.float32)
     if s2.dim() > 0:
         s2 = s2.view(*s2.shape, 1, 1)                            # [G, 1, 1] broadcast over out, in/16
-    blk = scale.to(torch.float32) * s2                           # [..., out, in/16]
+    blk = scale.to(torch.float32) * s2                           # [..., out, in/16] fp32
+    work = torch.float32 if dtype == torch.float32 else dtype
+    vals = unpack_e2m1(packed, work)                             # [..., out, in]
     lead = vals.shape[:-1]
-    vals = vals.view(*lead, -1, BLOCK) * blk.unsqueeze(-1)
+    vals = vals.view(*lead, -1, BLOCK).mul_(blk.to(work).unsqueeze(-1))
     return vals.reshape(*lead, -1).to(dtype)
 
 
