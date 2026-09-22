@@ -1,0 +1,18 @@
+[
+ {
+  "split": "train",
+  "in": 5619,
+  "kept": 5549,
+  "dropped_too_long": 70,
+  "approx_tokens": 18545569,
+  "mean_chars": 8071
+ },
+ {
+  "split": "heldout",
+  "in": 1304,
+  "kept": 1278,
+  "dropped_too_long": 26,
+  "approx_tokens": 4133841,
+  "mean_chars": 7684
+ }
+]
