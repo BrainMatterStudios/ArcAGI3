@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""fn_train_kernel.py — G3 of the single-card model axis (2026-09-22): stage the OFFLINE LoRA training kernel.
+
+One Kaggle session (≤ 12 h, RTX PRO 6000) = one training leg. Cells:
+  D   deps bundle (kernel arc3-fn-deps: transformers 5.17 / peft / fla) on sys.path, offline env.
+  B   unpack src/flashnext_train, build the PyTorch model from the mounted NVFP4 checkpoint
+      (experts packed on the GPU, PLE table in host RAM), tokenizer.
+  T   corpus: swift_train.jsonl from dataset arc3-flashnext-sft-corpus; every record = prompt
+      (chat template of system+user history with tools, add_generation_prompt) + the assistant turn
+      verbatim (<think>…</think> + text + <tool_call>) + <|im_end|>; loss on the assistant tokens only;
+      records longer than SEQ_LEN dropped; fixed-seed shuffle; resume skips consumed records.
+  R   PEFT LoRA r=8 on the attention + GDN projections; AdamW 1e-4, cosine, warmup 20, micro-batch 1,
+      grad-accum 8, gradient checkpointing; adapter + optimizer + state.json saved every SAVE_EVERY
+      optimizer steps and at the wall-clock guard; held-out NLL on N_EVAL records at each save.
+      Resume: if a mounted dataset carries adapter/ + state.json (--resume <owner/slug>), continue.
+Kernel: internet OFF + competition attached (RTX PRO 6000 rule), keith's datasets + model, corpus
+dataset, deps kernel; private. Push:  python3 -m kaggle kernels push -p submission/_fn_train/push --accelerator NvidiaRtxPro6000
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import tarfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+OUT = REPO / "submission/_fn_train/push"
+SLUG = "arc3-fn-train"
+OWNER = "ahmedmobasher86"
+DEPS_KERNEL = f"{OWNER}/arc3-fn-deps"
+CORPUS_DATASET = f"{OWNER}/arc3-flashnext-sft-corpus"
+KEITH_DATASETS = ["keithtyser/duck-qwen38-nvfp4-mtp-vllm-smoke-v1", "keithtyser/qwen38-flash-next-vllm-nvfp4-runtime-v1"]
+MODEL_SOURCE = "keithtyser/qwen3-8-flash-next-nvfp4/PyTorch/radixark-modelopt-fp4/1"
+DOCKER = "gcr.io/kaggle-private-byod/python@sha256:57e612b484cf3df5026ee4dcc3cb176974b22b2bc0937fb1e16132a8be4cb13c"
+
+DEPS_CELL = r'''
+import sys, glob, os, time, json
+from pathlib import Path
+WORKING_DIR = Path("/kaggle/working")
+os.environ["HF_HUB_OFFLINE"] = "1"; os.environ["TRANSFORMERS_OFFLINE"] = "1"; os.environ["TOKENIZERS_PARALLELISM"] = "false"
+cands = [c for pat in ("/kaggle/input/*/deps", "/kaggle/input/*/*/deps", "/kaggle/input/*/*/*/deps", "/kaggle/usr/lib/*/*/deps", "/kaggle/usr/lib/*/*/*/deps") for c in sorted(glob.glob(pat))]
+if not cands:
+    raise RuntimeError("deps bundle not mounted: " + repr(sorted(glob.glob("/kaggle/input/*")) + sorted(glob.glob("/kaggle/usr/lib/*"))))
+sys.path.insert(0, cands[0]); print("DEPS on path:", cands[0], flush=True)
+import transformers, peft, torch
+print(f"DEPS transformers={transformers.__version__} peft={peft.__version__} torch={torch.__version__} cuda={torch.cuda.get_device_name(0)} {torch.cuda.get_device_properties(0).total_memory/2**30:.0f} GiB", flush=True)
+CFG = json.loads("""__CFG_JSON__""")
+print("CFG", CFG, flush=True)
+'''
+
+BUILD_CELL = r'''
+import base64, io, tarfile, time, torch
+SRC_DIR = WORKING_DIR / "fnsrc"; SRC_DIR.mkdir(exist_ok=True)
+with tarfile.open(fileobj=io.BytesIO(base64.b64decode("__SRC_TAR_B64__")), mode="r:gz") as tf:
+    tf.extractall(SRC_DIR)
+sys.path.insert(0, str(SRC_DIR))
+from flashnext_train.load import build_model, lora_targets
+MODEL_DIR = Path("/kaggle/input/models/keithtyser/qwen3-8-flash-next-nvfp4/pytorch/radixark-modelopt-fp4/1")
+assert (MODEL_DIR / "config.json").is_file(), MODEL_DIR
+t0 = time.time()
+model = build_model(MODEL_DIR, experts_device=CFG["experts_device"], device="cuda", log=lambda s: print(s, flush=True))
+torch.cuda.synchronize()
+print(f"LOAD done in {time.time()-t0:.0f}s | gpu alloc {torch.cuda.memory_allocated()/2**30:.1f} GiB reserved {torch.cuda.memory_reserved()/2**30:.1f} GiB", flush=True)
+from transformers import AutoTokenizer
+tok = AutoTokenizer.from_pretrained(str(MODEL_DIR))
+IM_END = tok.convert_tokens_to_ids("<|im_end|>"); assert isinstance(IM_END, int) and IM_END >= 0, IM_END
+print("TOK im_end", IM_END, "vocab", len(tok), flush=True)
+'''
+
+DATA_CELL = r'''
+import glob, json, random, time
+def _find(name):
+    for pat in (f"/kaggle/input/*/{name}", f"/kaggle/input/*/*/{name}", f"/kaggle/input/*/*/*/{name}"):
+        hits = sorted(glob.glob(pat))
+        if hits: return Path(hits[0])
+    raise RuntimeError(f"{name} not mounted under /kaggle/input")
+TRAIN_PATH = _find("swift_train.jsonl"); HELD_PATH = _find("swift_heldout.jsonl")
+print("DATA", TRAIN_PATH, HELD_PATH, flush=True)
+
+def encode(rec):
+    msgs = rec["messages"]; assert msgs[-1]["role"] == "assistant", rec.get("id")
+    prompt = tok.apply_chat_template(msgs[:-1], tools=rec.get("tools"), add_generation_prompt=True, tokenize=True, return_dict=False)
+    if isinstance(prompt, dict): prompt = prompt["input_ids"]
+    prompt = list(prompt)
+    answer = tok(msgs[-1]["content"], add_special_tokens=False)["input_ids"] + [IM_END]
+    ids = prompt + answer
+    return {"ids": ids, "n_prompt": len(prompt), "n_answer": len(answer), "game": rec.get("game"), "id": rec.get("id")}
+
+t0 = time.time()
+train_raw = [json.loads(l) for l in TRAIN_PATH.open()]
+held_raw = [json.loads(l) for l in HELD_PATH.open()]
+rng = random.Random(CFG["seed"]); order = list(range(len(train_raw))); rng.shuffle(order)
+SEQ_LEN = CFG["seq_len"]
+train, dropped = [], 0
+for i in order:
+    e = encode(train_raw[i])
+    if len(e["ids"]) > SEQ_LEN: dropped += 1; continue
+    e["idx"] = i; train.append(e)
+held = []
+hrng = random.Random(CFG["seed"] + 1); hidx = list(range(len(held_raw))); hrng.shuffle(hidx)
+for i in hidx:
+    e = encode(held_raw[i])
+    if len(e["ids"]) <= SEQ_LEN: held.append(e)
+    if len(held) >= CFG["n_eval"]: break
+lens = sorted(len(e["ids"]) for e in train)
+print(f"DATA train {len(train)} kept / {dropped} dropped (> {SEQ_LEN}) | held {len(held)} | len p50 {lens[len(lens)//2]} p90 {lens[int(len(lens)*0.9)]} max {lens[-1]} | answer p50 {sorted(e['n_answer'] for e in train)[len(train)//2]} | {time.time()-t0:.0f}s", flush=True)
+ex = train[0]; print("DATA example tail:", repr(tok.decode(ex["ids"][ex["n_prompt"]:][:80])), "...", repr(tok.decode(ex["ids"][-12:])), flush=True)
+'''
+
+TRAIN_CELL = r'''
+import glob, json, math, time, gc, shutil, torch
+from peft import LoraConfig, get_peft_model, PeftModel
+from safetensors.torch import load_file
+OUT_DIR = WORKING_DIR / "adapter"; STATE_PATH = WORKING_DIR / "state.json"; OPT_PATH = WORKING_DIR / "optimizer.pt"
+T_START = time.time(); WALL_BUDGET = CFG["wall_budget_s"]
+# ---- resume?
+resume_dir = None
+for pat in ("/kaggle/input/*/state.json", "/kaggle/input/*/*/state.json", "/kaggle/input/*/*/*/state.json"):
+    hits = sorted(glob.glob(pat))
+    if hits: resume_dir = Path(hits[0]).parent; break
+state = {"step": 0, "consumed": 0, "elapsed_s": 0.0, "legs": [], "log": []}
+model.train(); model.enable_input_require_grads()
+model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+lcfg = LoraConfig(r=CFG["lora_r"], lora_alpha=CFG["lora_alpha"], lora_dropout=0.0, target_modules=lora_targets(), bias="none")
+if resume_dir is not None and (resume_dir / "adapter").is_dir():
+    state = json.loads((resume_dir / "state.json").read_text())
+    pm = PeftModel.from_pretrained(model, str(resume_dir / "adapter"), is_trainable=True)
+    print(f"RESUME from {resume_dir}: step {state['step']} consumed {state['consumed']} elapsed {state['elapsed_s']:.0f}s legs {len(state['legs'])}", flush=True)
+else:
+    pm = get_peft_model(model, lcfg)
+    print("FRESH adapter", flush=True)
+for n, p in pm.named_parameters():
+    if p.requires_grad: p.data = p.data.float()          # LoRA params in fp32 (master weights), base stays bf16
+trainable = [p for p in pm.parameters() if p.requires_grad]
+LEG_BASE_ELAPSED = float(state.get("elapsed_s", 0.0))
+print(f"TRAINABLE {sum(p.numel() for p in trainable)/1e6:.1f}M params in {len(trainable)} tensors", flush=True)
+GA = CFG["grad_accum"]; TOTAL_STEPS = math.ceil(len(train) / GA) * CFG["epochs"]
+opt = torch.optim.AdamW(trainable, lr=CFG["lr"], weight_decay=0.0, betas=(0.9, 0.95))
+if resume_dir is not None and (resume_dir / "optimizer.pt").is_file():
+    opt.load_state_dict(torch.load(resume_dir / "optimizer.pt", map_location="cuda")); print("RESUME optimizer state", flush=True)
+def lr_at(step):
+    if step < CFG["warmup"]: return CFG["lr"] * (step + 1) / CFG["warmup"]
+    prog = min(1.0, (step - CFG["warmup"]) / max(1, TOTAL_STEPS - CFG["warmup"]))
+    return CFG["lr"] * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * prog)))
+
+@torch.no_grad()
+def evaluate():
+    pm.eval(); tot = 0.0; n = 0
+    for e in held:
+        ids = torch.tensor([e["ids"]], device="cuda"); labels = ids.clone(); labels[:, :e["n_prompt"]] = -100
+        out = pm(input_ids=ids, attention_mask=torch.ones_like(ids), labels=labels)
+        tot += float(out.loss) * e["n_answer"]; n += e["n_answer"]
+    pm.train(); return tot / max(1, n)
+
+def save(tag):
+    t = time.time()
+    if OUT_DIR.exists(): shutil.rmtree(OUT_DIR)
+    pm.save_pretrained(str(OUT_DIR)); torch.save(opt.state_dict(), OPT_PATH)
+    state["elapsed_s"] = LEG_BASE_ELAPSED + (time.time() - T_START)
+    STATE_PATH.write_text(json.dumps(state))
+    print(f"SAVE {tag} step {state['step']} consumed {state['consumed']} in {time.time()-t:.0f}s", flush=True)
+
+print(f"TRAIN total_steps {TOTAL_STEPS} ga {GA} start_step {state['step']} records {len(train)}", flush=True)
+ev = evaluate(); state["log"].append({"step": state["step"], "held_nll": ev}); print(f"EVAL step {state['step']} held_nll {ev:.4f}", flush=True)
+state["legs"].append({"start_step": state["step"], "start_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+opt.zero_grad(set_to_none=True); micro = 0; run_loss = 0.0; run_tok = 0; t_log = time.time(); stop = False
+pos = state["consumed"] % len(train)
+while state["step"] < TOTAL_STEPS and not stop:
+    e = train[pos]; pos = (pos + 1) % len(train); state["consumed"] += 1
+    ids = torch.tensor([e["ids"]], device="cuda"); labels = ids.clone(); labels[:, :e["n_prompt"]] = -100
+    out = pm(input_ids=ids, attention_mask=torch.ones_like(ids), labels=labels)
+    (out.loss / GA).backward(); run_loss += float(out.loss); run_tok += e["n_answer"]; micro += 1
+    if micro % GA == 0:
+        for g in opt.param_groups: g["lr"] = lr_at(state["step"])
+        torch.nn.utils.clip_grad_norm_(trainable, 1.0); opt.step(); opt.zero_grad(set_to_none=True); state["step"] += 1
+        if state["step"] % CFG["log_every"] == 0:
+            dt = time.time() - t_log
+            print(f"STEP {state['step']}/{TOTAL_STEPS} loss {run_loss/GA/CFG['log_every']:.4f} lr {lr_at(state['step']):.2e} ans_tok/s {run_tok/dt:.0f} peak {torch.cuda.max_memory_allocated()/2**30:.1f} GiB elapsed {time.time()-T_START:.0f}s", flush=True)
+            state["log"].append({"step": state["step"], "loss": run_loss / GA / CFG["log_every"]}); run_loss = 0.0; run_tok = 0; t_log = time.time()
+        if state["step"] % CFG["save_every"] == 0:
+            ev = evaluate(); state["log"].append({"step": state["step"], "held_nll": ev}); print(f"EVAL step {state['step']} held_nll {ev:.4f}", flush=True); save("periodic")
+    if time.time() - T_START > WALL_BUDGET: stop = True
+if micro % GA != 0:
+    print(f"partial accumulation of {micro % GA} micro-batches discarded at stop", flush=True); opt.zero_grad(set_to_none=True)
+ev = evaluate(); state["log"].append({"step": state["step"], "held_nll": ev}); print(f"EVAL step {state['step']} held_nll {ev:.4f}", flush=True)
+state["legs"][-1].update({"end_step": state["step"], "end_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "stopped_by": "wall" if stop else "done"})
+save("final")
+print(f"LEG DONE step {state['step']}/{TOTAL_STEPS} stopped_by {'wall' if stop else 'done'} elapsed {time.time()-T_START:.0f}s", flush=True)
+'''
+
+
+def _cell(src: str) -> dict:
+    return {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None, "source": src.splitlines(keepends=True)}
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--resume", default=None, help="owner/slug of the dataset holding adapter/ + state.json + optimizer.pt from the previous leg")
+    ap.add_argument("--seq-len", type=int, default=8192)
+    ap.add_argument("--experts-device", default="cuda")
+    ap.add_argument("--wall-budget-s", type=int, default=int(10.5 * 3600))
+    ap.add_argument("--save-every", type=int, default=50)
+    ap.add_argument("--epochs", type=int, default=1)
+    a = ap.parse_args(argv)
+    cfg = {"seed": 20260922, "seq_len": a.seq_len, "experts_device": a.experts_device, "wall_budget_s": a.wall_budget_s,
+           "lora_r": 8, "lora_alpha": 32, "lr": 1e-4, "warmup": 20, "grad_accum": 8, "epochs": a.epochs,
+           "log_every": 5, "save_every": a.save_every, "n_eval": 64}
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        tf.add(REPO / "src/flashnext_train", arcname="flashnext_train", filter=lambda ti: None if "__pycache__" in ti.name or ti.name.endswith("test_nvfp4.py") else ti)
+    src_b64 = base64.b64encode(buf.getvalue()).decode()
+    cells = [_cell(DEPS_CELL.replace("__CFG_JSON__", json.dumps(cfg))), _cell(BUILD_CELL.replace("__SRC_TAR_B64__", src_b64)), _cell(DATA_CELL), _cell(TRAIN_CELL)]
+    nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"}, "language_info": {"name": "python"}},
+          "nbformat": 4, "nbformat_minor": 4}
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / f"{SLUG}.ipynb").write_text(json.dumps(nb, indent=1, ensure_ascii=False) + "\n")
+    datasets = KEITH_DATASETS + [CORPUS_DATASET] + ([a.resume] if a.resume else [])
+    meta = {"id": f"{OWNER}/{SLUG}", "title": SLUG, "code_file": f"{SLUG}.ipynb", "language": "python", "kernel_type": "notebook",
+            "is_private": True, "enable_gpu": True, "enable_tpu": False, "enable_internet": False,
+            "dataset_sources": datasets, "kernel_sources": [DEPS_KERNEL], "competition_sources": ["arc-prize-2026-arc-agi-3"],
+            "model_sources": [MODEL_SOURCE], "docker_image": DOCKER, "machine_shape": "NvidiaRtxPro6000"}
+    (OUT / "kernel-metadata.json").write_text(json.dumps(meta, indent=1) + "\n")
+    print(json.dumps({"staged": str(OUT), "cfg": cfg, "src_tar_kb": len(src_b64) // 1024, "metadata": meta}, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
