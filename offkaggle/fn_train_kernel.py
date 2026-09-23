@@ -27,7 +27,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 OUT = REPO / "submission/_fn_train/push"
-SLUG = "arc3-fn-train"
+SLUG_DEFAULT = "arc3-fn-train"
 OWNER = "ahmedmobasher86"
 DEPS_KERNEL = f"{OWNER}/arc3-fn-deps"
 CORPUS_DATASET = f"{OWNER}/arc3-flashnext-sft-corpus"
@@ -119,7 +119,7 @@ T_START = time.time(); WALL_BUDGET = CFG["wall_budget_s"]
 # ---- resume?
 resume_dir = None
 for pat in ("/kaggle/input/*/state.json", "/kaggle/input/*/*/state.json", "/kaggle/input/*/*/*/state.json"):
-    hits = sorted(glob.glob(pat))
+    hits = [h for h in sorted(glob.glob(pat)) if (Path(h).parent / "adapter" / "adapter_model.safetensors").is_file()]
     if hits: resume_dir = Path(hits[0]).parent; break
 state = {"step": 0, "consumed": 0, "elapsed_s": 0.0, "legs": [], "log": []}
 model.train(); model.enable_input_require_grads()
@@ -147,20 +147,23 @@ def lr_at(step):
     return CFG["lr"] * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * prog)))
 
 from torch.utils.checkpoint import checkpoint as _ckpt
-def _ce_chunk(lg, tg):
-    return torch.nn.functional.cross_entropy(lg.float(), tg, reduction="sum")
+_LM_HEAD = pm.base_model.model.lm_head if hasattr(pm, "base_model") else model.lm_head
+_INNER = pm.base_model.model.model if hasattr(pm, "base_model") else model.model      # Qwen4ExpModel (text + visual=None)
+def _head_ce_chunk(h, tg):
+    return torch.nn.functional.cross_entropy(_LM_HEAD(h).float(), tg, reduction="sum")
 def loss_of(e, chunk=1024):
-    """Mean NLL over the answer tokens. Logits are computed ONLY for the answer positions (logits_to_keep =
-    n_answer + 1: full-vocab logits over 8k positions upcast to fp32 were 7.6 GiB and OOMed v1) and the
-    cross-entropy runs in checkpointed 1,024-row chunks so at most one fp32 chunk (~1 GiB) is live."""
+    """Mean NLL over the answer tokens. The base model returns hidden states; the LM head + fp32 cross-entropy run
+    per 1,024-row checkpointed chunk so only hidden states [n_answer, 2560] are saved for backward — never the
+    [n_answer, 248k] logits (v1 OOMed on the full-length fp32 logits; leg 1 crept to 93.7 GiB and OOMed on a long-answer
+    record even with answer-only logits, because those logits + their fp32 grad still scaled with n_answer)."""
     ids = torch.tensor([e["ids"]], device="cuda"); n = e["n_answer"]
-    out = pm(input_ids=ids, attention_mask=torch.ones_like(ids), logits_to_keep=n + 1, use_cache=False)   # a cache object routes the QSA indexer to the slow reference path (v5: eval 3x slower than train)
-    logits = out.logits[0, :-1]                     # rows predict ids[n_prompt:], the last row predicts past the end
+    out = _INNER(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False)
+    hs = out.last_hidden_state[0, -(n + 1):-1]        # rows predict ids[n_prompt:]
     targets = ids[0, -n:]
-    assert logits.shape[0] == n, (logits.shape, n)
+    assert hs.shape[0] == n, (hs.shape, n)
     tot = 0.0
     for i in range(0, n, chunk):
-        tot = tot + _ckpt(_ce_chunk, logits[i:i + chunk], targets[i:i + chunk], use_reentrant=False)
+        tot = tot + _ckpt(_head_ce_chunk, hs[i:i + chunk], targets[i:i + chunk], use_reentrant=False)
     return tot / n
 
 @torch.no_grad()
@@ -219,8 +222,17 @@ opt.zero_grad(set_to_none=True); micro = 0; run_loss = 0.0; run_tok = 0; t_log =
 pos = state["consumed"] % len(train)
 while state["step"] < TOTAL_STEPS and not stop:
     e = train[pos]; pos = (pos + 1) % len(train); state["consumed"] += 1
-    loss = loss_of(e)
-    (loss / GA).backward(); run_loss += float(loss); run_tok += e["n_answer"]; micro += 1
+    try:
+        loss = loss_of(e)
+        (loss / GA).backward()
+    except torch.cuda.OutOfMemoryError:
+        state.setdefault("oom_skipped", []).append({"idx": e["idx"], "len": len(e["ids"]), "n_answer": e["n_answer"], "step": state["step"]})
+        print(f"OOM record idx={e['idx']} len={len(e['ids'])} n_answer={e['n_answer']} at step {state['step']} -> skipped (total skipped {len(state['oom_skipped'])})", flush=True)
+        loss = None; gc.collect(); torch.cuda.empty_cache()
+        if len(state["oom_skipped"]) > 20:
+            raise
+        continue
+    run_loss += float(loss); run_tok += e["n_answer"]; micro += 1
     if micro % GA == 0:
         for g in opt.param_groups: g["lr"] = lr_at(state["step"])
         torch.nn.utils.clip_grad_norm_(trainable, 1.0); opt.step(); opt.zero_grad(set_to_none=True); state["step"] += 1
@@ -246,7 +258,8 @@ def _cell(src: str) -> dict:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--resume", default=None, help="owner/slug of the dataset holding adapter/ + state.json + optimizer.pt from the previous leg")
+    ap.add_argument("--resume", default=None, help="previous leg: 'kernel:owner/slug' (its output via kernel_sources) or a dataset owner/slug holding adapter/ + state.json + optimizer.pt")
+    ap.add_argument("--slug", default=SLUG_DEFAULT, help="kernel slug for this leg (one slug per leg; a kernel cannot consume its own output)")
     ap.add_argument("--seq-len", type=int, default=8192)
     ap.add_argument("--experts-device", default="cuda")
     ap.add_argument("--wall-budget-s", type=int, default=int(10.5 * 3600))
@@ -258,6 +271,9 @@ def main(argv=None) -> int:
     cfg = {"seed": 20260922, "seq_len": a.seq_len, "experts_device": a.experts_device, "wall_budget_s": a.wall_budget_s,
            "lora_r": 8, "lora_alpha": 32, "lr": 1e-4, "warmup": 20, "grad_accum": 8, "epochs": a.epochs,
            "log_every": 5, "save_every": a.save_every, "n_eval": 16 if a.max_steps else 64, "max_steps": a.max_steps, "profile": bool(a.profile)}
+    SLUG = a.slug; OUT = REPO / f"submission/_fn_train/push_{SLUG}" if SLUG != SLUG_DEFAULT else REPO / "submission/_fn_train/push"
+    resume_kernel = a.resume[len("kernel:"):] if a.resume and a.resume.startswith("kernel:") else None
+    datasets = KEITH_DATASETS + [CORPUS_DATASET] + ([a.resume] if a.resume and not resume_kernel else [])
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         tf.add(REPO / "src/flashnext_train", arcname="flashnext_train", filter=lambda ti: None if "__pycache__" in ti.name or ti.name.endswith("test_nvfp4.py") else ti)
@@ -267,10 +283,9 @@ def main(argv=None) -> int:
           "nbformat": 4, "nbformat_minor": 4}
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f"{SLUG}.ipynb").write_text(json.dumps(nb, indent=1, ensure_ascii=False) + "\n")
-    datasets = KEITH_DATASETS + [CORPUS_DATASET] + ([a.resume] if a.resume else [])
     meta = {"id": f"{OWNER}/{SLUG}", "title": SLUG, "code_file": f"{SLUG}.ipynb", "language": "python", "kernel_type": "notebook",
             "is_private": True, "enable_gpu": True, "enable_tpu": False, "enable_internet": False,
-            "dataset_sources": datasets, "kernel_sources": [DEPS_KERNEL], "competition_sources": ["arc-prize-2026-arc-agi-3"],
+            "dataset_sources": datasets, "kernel_sources": [DEPS_KERNEL] + ([resume_kernel] if resume_kernel else []), "competition_sources": ["arc-prize-2026-arc-agi-3"],
             "model_sources": [MODEL_SOURCE], "docker_image": DOCKER, "machine_shape": "NvidiaRtxPro6000"}
     (OUT / "kernel-metadata.json").write_text(json.dumps(meta, indent=1) + "\n")
     print(json.dumps({"staged": str(OUT), "cfg": cfg, "src_tar_kb": len(src_b64) // 1024, "metadata": meta}, indent=1))
