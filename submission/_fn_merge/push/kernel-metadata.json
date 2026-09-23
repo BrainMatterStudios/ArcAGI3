@@ -1,0 +1,20 @@
+{
+ "id": "ahmedmobasher86/arc3-fn-merge",
+ "title": "arc3-fn-merge",
+ "code_file": "arc3-fn-merge.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": true,
+ "enable_gpu": false,
+ "enable_tpu": false,
+ "enable_internet": false,
+ "dataset_sources": [],
+ "kernel_sources": [
+  "ahmedmobasher86/arc3-fn-train"
+ ],
+ "competition_sources": [],
+ "model_sources": [
+  "keithtyser/qwen3-8-flash-next-nvfp4/PyTorch/radixark-modelopt-fp4/1"
+ ],
+ "docker_image": "gcr.io/kaggle-private-byod/python@sha256:57e612b484cf3df5026ee4dcc3cb176974b22b2bc0937fb1e16132a8be4cb13c"
+}
