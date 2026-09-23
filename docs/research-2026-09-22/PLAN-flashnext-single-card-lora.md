@@ -151,3 +151,22 @@ output (kernel_sources). G4 started on the step-50 adapter: merge kernel `arc3-f
 Reading rule for the first served read (pre-registered): the commit run must SERVE (vLLM boots on the
 assembled checkpoint, calls/game within 20 % of the base's 55) — that alone validates G4; held-out levels
 (cn04/ka59/re86/sb26/tu93) vs the base's commit runs carry no verdict at step 50 unless ≥ +4 on those five.
+
+**2026-09-23 — G4 SERVED (arc3-fn-serve v1, commit run 12:46-14:58Z, 2.2 h).** The assembled checkpoint
+(416 mounted files linked + 4 merged shards + manifest) passed keith's identity checks, vLLM booted on it
+and the flown harness played all 25 public games. Archive `offkaggle/results/20260923-1230-kaggle-fn_serve-step50/`.
+
+| | base rig wave 09-09 | pack v3 (Kaggle, 09-22) | **tuned step 50 (Kaggle, 09-23)** |
+|---|---|---|---|
+| levels / 25 games | 34 | 32 | **31** |
+| held-out five (cn04/ka59/re86/sb26/tu93) | 1/1/3/1/4 = 10 | 0/1/3/1/2 = 7 | 1/1/4/1/2 = **9** |
+| requests per game | 57.4 | 44.3 | **56.1** |
+| generated tokens per game | 70.0k | 72.9k | 77.3k |
+| MTP draft acceptance | 59.9 % | | **64.8 %** |
+| score.json (public-25 self-score) | | | 4.84 |
+
+Reading (pre-registered): SERVES = PASS — the whole path adapter → merge → overlay → keith's recipe → live
+harness works, at the base's call rate and a slightly higher speculative acceptance (the merged attention
+did not hurt the MTP head). Levels 31 vs the base family's 36-40 / sd 3.5: in the noise, no verdict at
+step 50 (the five held-out games read 9 vs 10). Per game: lp85 +2, re86 +1, bp35 +1; tu93 −2, and −1 on
+ar25/cd82/dc22/su15/ls20/sk48. Leg 2 (step 50 → ~200) is training; the next served read is on its adapter.

@@ -1,0 +1,45 @@
+{
+  "final_mtp_telemetry_source": "vllm-metrics-final.prom from teardown",
+  "mode": "fast",
+  "models_endpoint": {
+    "data": [
+      {
+        "created": 1790167588,
+        "id": "Qwen/Qwen3.8-Flash-Next-NVFP4",
+        "max_model_len": 32768,
+        "object": "model",
+        "owned_by": "vllm",
+        "parent": null,
+        "permission": [
+          {
+            "allow_create_engine": false,
+            "allow_fine_tuning": false,
+            "allow_logprobs": true,
+            "allow_sampling": true,
+            "allow_search_indices": false,
+            "allow_view": true,
+            "created": 1790167588,
+            "group": null,
+            "id": "modelperm-95a21081416358e0",
+            "is_blocking": false,
+            "object": "model_permission",
+            "organization": "*"
+          }
+        ],
+        "root": "/kaggle/working/model_tuned"
+      }
+    ],
+    "object": "list"
+  },
+  "reason": "the authorized one-game smoke is the integrated serving test",
+  "served_model": "Qwen/Qwen3.8-Flash-Next-NVFP4",
+  "skipped": true,
+  "skipped_requests": [
+    "synthetic text",
+    "synthetic tool call",
+    "synthetic vision",
+    "C1 throughput",
+    "C4 throughput",
+    "pre-game MTP telemetry"
+  ]
+}
