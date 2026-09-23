@@ -112,3 +112,29 @@ At 31 s/record one epoch (5,229 records, ~28M tokens) is ~45 h; a 10.5 h leg cov
 (~150 optimizer steps at accumulation 8). Next lever if more is needed: the expert path (5.7 s/forward,
 launch-bound at 120 ms/layer) or a corpus subset. The real-leg config is staged (no `--max-steps`,
 10.5 h wall guard, profile on); its push is Ahmed's call on the quota split.
+
+## G4 design (built 2026-09-23 while leg 1 trains; commit ca6444a)
+
+The flown kernel starts vLLM in fast mode, so keith's `serving_setup.py` checks only: its own sha
+(SOURCE_IDENTITY.json), the manifest's sha (`MODEL_MANIFEST_SHA256`), file count + `MODEL_TOTAL_BYTES`,
+the unchanged config / hf_quant_config hashes, and the HF repo/revision fields inside the manifest.
+Per-file hashes are deferred to vLLM's load. Therefore a tuned checkpoint = keith's 415 untouched files +
+4 rewritten bf16 shards + a regenerated manifest, and keith's recipe with three constants patched.
+
+1. **Merge (CPU, no quota)** `offkaggle/fn_merge_kernel.py` → kernel `arc3-fn-merge`: mounts the model +
+   the training kernel's output (adapter/ + state.json); `flashnext_train/merge.py` rewrites the 4
+   `model-bf16-*` shards (W + (α/r)·B·A in fp32 → bf16, shard metadata kept) and regenerates
+   MODEL_MANIFEST.json (untouched rows verbatim, 4 rows re-hashed, total_bytes, a `derived` block);
+   MERGE_ATTEST.json. Output ≈ 16 GB stays on Kaggle.
+2. **Bundle + kernel** `offkaggle/fn_serve_kernel.py --attest MERGE_ATTEST.json`: (a) keith's smoke bundle
+   copied with `MODEL_MANIFEST_SHA256`, `MODEL_TOTAL_BYTES`, `MODEL_KAGGLE_PATH=/kaggle/working/model_tuned`
+   patched and SOURCE_IDENTITY.json regenerated (script sha, manifest sha, `derived` naming the adapter) →
+   private dataset `arc3-fn-serving-bundle` (68 MB); (b) the flown notebook with ONE inserted cell that
+   assembles `model_tuned` from symlinks to the mount + the overlay (kernel_sources arc3-fn-merge) and
+   checks every manifest row exists with the right size → kernel `arc3-fn-serve` (competition attached,
+   RTX PRO 6000). Everything else byte-identical to the flown kernel (tests in offkaggle/test_fn_serve_kernel.py).
+3. **Read** the commit run plays the 25 public games (~2.3 h): first the 5 held-out games vs the flown base
+   (cn04/ka59/re86/sb26/tu93 levels in the base's 09-09/09-12 commit runs), then the 25-game two-wave rule
+   (≥ 45 step candidate, ≤ 42 dead, 38.5 / sd 3.5). A scored draw only after a commit run that serves.
+Open risk: MTP head trained against the base attention — acceptance may drop (slower decode, same outputs);
+the commit run's calls/game vs 55 is the tell.
