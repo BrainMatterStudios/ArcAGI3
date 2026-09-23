@@ -37,3 +37,8 @@ scratchpad/human_replays/extracted/
 scratchpad/human_replays/*.zip
 scratchpad/ab_dry_run/
 submission/_fn_corpus/*.jsonl
+submission/_fn_serve/bundle/*
+!submission/_fn_serve/bundle/serving_setup.py
+!submission/_fn_serve/bundle/SOURCE_IDENTITY.json
+!submission/_fn_serve/bundle/BUNDLE_ATTEST.json
+!submission/_fn_serve/bundle/dataset-metadata.json
