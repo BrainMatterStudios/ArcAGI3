@@ -96,3 +96,19 @@ drop seq_len to 6144 (records > 6144 dropped; report the share) before any train
 Smoke PASS = 6 optimizer steps logged, two `SAVE` lines, three `EVAL … held_nll` lines, `LEG DONE`. The
 held-out NLL after 6 steps carries no verdict (warmup is 20 steps). A PASS unlocks the first real leg
 (no `--max-steps`, 10.5 h wall guard) — that push is Ahmed's call on the quota split.
+
+**2026-09-22/23 — G2 PASS + throughput (arc3-fn-train v1-v5, 5.4 h of quota).** Whole-file shard reads:
+load 4.4 h → 9.5 min. Loss on answer positions only (`logits_to_keep`) + chunked fp32 CE: the memory probe on
+the longest record (8,178 tokens) passes at 93.2 / 95 GiB (marginal; the gate said ≤ 88). Six optimizer
+steps, checkpoints and held-out NLL work end to end (0.98 → 0.97 in six warmup steps, no verdict).
+
+| smoke | change | forward 5.2k tokens (warm) | longest record fwd+bwd | train s/record |
+|---|---|---|---|---|
+| v2 | per-expert loop | ~24 s | 136 s | 81 |
+| v4 | grouped experts (+ lean dequant, preallocated groups) | 21.0 s (indexer 14.5, experts 5.7) | 134 s | 81 |
+| v5 | vectorised QSA indexer | (eval path still slow: cache object → fallback; fixed) | 68 s | **31** |
+
+At 31 s/record one epoch (5,229 records, ~28M tokens) is ~45 h; a 10.5 h leg covers ~1,200 records
+(~150 optimizer steps at accumulation 8). Next lever if more is needed: the expert path (5.7 s/forward,
+launch-bound at 120 ms/layer) or a corpus subset. The real-leg config is staged (no `--max-steps`,
+10.5 h wall guard, profile on); its push is Ahmed's call on the quota split.

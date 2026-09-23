@@ -154,7 +154,7 @@ def loss_of(e, chunk=1024):
     n_answer + 1: full-vocab logits over 8k positions upcast to fp32 were 7.6 GiB and OOMed v1) and the
     cross-entropy runs in checkpointed 1,024-row chunks so at most one fp32 chunk (~1 GiB) is live."""
     ids = torch.tensor([e["ids"]], device="cuda"); n = e["n_answer"]
-    out = pm(input_ids=ids, attention_mask=torch.ones_like(ids), logits_to_keep=n + 1)
+    out = pm(input_ids=ids, attention_mask=torch.ones_like(ids), logits_to_keep=n + 1, use_cache=False)   # a cache object routes the QSA indexer to the slow reference path (v5: eval 3x slower than train)
     logits = out.logits[0, :-1]                     # rows predict ids[n_prompt:], the last row predicts past the end
     targets = ids[0, -n:]
     assert logits.shape[0] == n, (logits.shape, n)
