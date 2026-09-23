@@ -138,3 +138,16 @@ Per-file hashes are deferred to vLLM's load. Therefore a tuned checkpoint = keit
    (≥ 45 step candidate, ≤ 42 dead, 38.5 / sd 3.5). A scored draw only after a commit run that serves.
 Open risk: MTP head trained against the base attention — acceptance may drop (slower decode, same outputs);
 the commit run's calls/game vs 55 is the tell.
+
+**2026-09-23 — LEG 1 (arc3-fn-train v6, 5.1 h).** Load 1,448 s (mount slower than the day before), warm
+forward 6.4 s at 5.2k tokens (experts 5.6, everything else < 1), 44 answer tokens/s ≈ 25 s/record.
+Held-out NLL **0.980 → 0.790 at step 50** (400 records); train loss 1.10 → 0.86. Checkpoint at step 50
+saved (adapter 52 MB, optimizer 100 MB, state.json). OOM at step 65 during a layer recompute on a
+long-answer record (93.8 / 95 GiB): the answer-only logits and their fp32 gradient still scaled with
+n_answer. Fixed (ee24bcd): LM head + cross-entropy per checkpointed chunk on hidden states (only
+[n_answer, 2560] is saved; loss identical to the full path, verified), and a record that still OOMs is
+skipped and logged instead of killing the leg. Leg 2 staged as `arc3-fn-train-leg2` resuming from leg 1's
+output (kernel_sources). G4 started on the step-50 adapter: merge kernel `arc3-fn-merge` v1 (CPU) pushed.
+Reading rule for the first served read (pre-registered): the commit run must SERVE (vLLM boots on the
+assembled checkpoint, calls/game within 20 % of the base's 55) — that alone validates G4; held-out levels
+(cn04/ka59/re86/sb26/tu93) vs the base's commit runs carry no verdict at step 50 unless ≥ +4 on those five.
