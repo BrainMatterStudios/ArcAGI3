@@ -8,10 +8,10 @@
  "enable_gpu": false,
  "enable_tpu": false,
  "enable_internet": false,
- "dataset_sources": [],
- "kernel_sources": [
-  "ahmedmobasher86/arc3-fn-train"
+ "dataset_sources": [
+  "ahmedmobasher86/arc3-fn-leg1"
  ],
+ "kernel_sources": [],
  "competition_sources": [],
  "model_sources": [
   "keithtyser/qwen3-8-flash-next-nvfp4/PyTorch/radixark-modelopt-fp4/1"

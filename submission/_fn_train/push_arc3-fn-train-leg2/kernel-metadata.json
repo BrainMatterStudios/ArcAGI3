@@ -11,11 +11,11 @@
  "dataset_sources": [
   "keithtyser/duck-qwen38-nvfp4-mtp-vllm-smoke-v1",
   "keithtyser/qwen38-flash-next-vllm-nvfp4-runtime-v1",
-  "ahmedmobasher86/arc3-flashnext-sft-corpus"
+  "ahmedmobasher86/arc3-flashnext-sft-corpus",
+  "ahmedmobasher86/arc3-fn-leg1"
  ],
  "kernel_sources": [
-  "ahmedmobasher86/arc3-fn-deps",
-  "ahmedmobasher86/arc3-fn-train"
+  "ahmedmobasher86/arc3-fn-deps"
  ],
  "competition_sources": [
   "arc-prize-2026-arc-agi-3"
