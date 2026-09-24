@@ -9,7 +9,7 @@
  "enable_tpu": false,
  "enable_internet": false,
  "dataset_sources": [
-  "ahmedmobasher86/arc3-fn-leg1"
+  "ahmedmobasher86/arc3-fn-leg2"
  ],
  "kernel_sources": [],
  "competition_sources": [],

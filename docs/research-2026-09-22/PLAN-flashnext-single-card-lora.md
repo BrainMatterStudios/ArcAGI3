@@ -170,3 +170,10 @@ harness works, at the base's call rate and a slightly higher speculative accepta
 did not hurt the MTP head). Levels 31 vs the base family's 36-40 / sd 3.5: in the noise, no verdict at
 step 50 (the five held-out games read 9 vs 10). Per game: lp85 +2, re86 +1, bp35 +1; tu93 −2, and −1 on
 ar25/cd82/dc22/su15/ls20/sk48. Leg 2 (step 50 → ~200) is training; the next served read is on its adapter.
+
+**2026-09-24 — LEG 2 (arc3-fn-train-leg2 v1, 10.6 h, COMPLETE).** Resumed step 50 with optimizer state;
+199 steps total (1,595 records, 30 % of the corpus); held-out NLL 0.790 → 0.773 (100) → 0.765 (150) →
+**0.761 (199)**; train loss ~0.84; two long-answer records skipped by the OOM guard (no crash); 6.5 s warm
+forward, 25 s/record. Checkpoint published as dataset `arc3-fn-leg2`; merge v3 pushed. The curve is
+flattening (−0.20 in the first 50 steps, −0.03 over the next 150) at lr ~9e-5: one more leg buys little NLL;
+the served read decides whether NLL moved levels at all.
