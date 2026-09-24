@@ -177,3 +177,15 @@ ar25/cd82/dc22/su15/ls20/sk48. Leg 2 (step 50 → ~200) is training; the next se
 forward, 25 s/record. Checkpoint published as dataset `arc3-fn-leg2`; merge v3 pushed. The curve is
 flattening (−0.20 in the first 50 steps, −0.03 over the next 150) at lr ~9e-5: one more leg buys little NLL;
 the served read decides whether NLL moved levels at all.
+
+**2026-09-24 — G5 first scored draw of the step-50 brain: 1.53 (sub 56506760).** Below the band
+(yield900 family n=8 mean 3.30 sd 0.61; base family 3.22): −2.9 sd. The commit run served normally the day
+before, so this is most likely the brain, not the box; the one confound is that merge v3 and bundle
+dataset v2 were published ~3 h after the submission while its rerun was in flight (Kaggle pins input
+versions at push time, so the rerun should have used the step-50 overlay, but there is no channel out of
+the scored box to confirm). Read: rejection-sampling SFT on the base's own winning turns lowered
+held-out NLL by 20 % and did not raise levels on either the public 25 (31 vs 36-40) or the private set.
+Consistent with the 07-25 research (behavioural cloning of own outputs ≈ self-distillation, modest at
+best) and the 07-31 lesson that loss is not the gate. The step-199 serve run (staged, quota-blocked)
+remains the pre-registered second read; expectation is now low, and a second scored slot on this family
+needs its commit run to beat 40 levels first.
