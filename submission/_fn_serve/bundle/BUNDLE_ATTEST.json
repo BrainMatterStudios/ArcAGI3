@@ -1,19 +1,19 @@
 {
   "serving_setup.py": {
     "before_sha256": "037c041c9bd9dcffa9084b32f47af9cf1bf35849d5eaf2e1a3422daac098b2e2",
-    "after_sha256": "8c06b8a77a313b31cc5bcab9a4848ca21686fd208e4838b78e01792bd2b709fe",
+    "after_sha256": "1418e03871e61ba0f8ff8b739a7c27415e1c30d859178891714379c140052254",
     "constants_before": {
       "MODEL_MANIFEST_SHA256": "a09bdad3fe3240c73332c0f99f4388a547205cb488c127f9b9059c9267dd9a5b",
       "MODEL_TOTAL_BYTES": 135253622894
     },
     "constants_after": {
-      "MODEL_MANIFEST_SHA256": "84a96308ec5acc9affd5a7b5670c1c92d8a607bbb513f917909c399a51195e40",
+      "MODEL_MANIFEST_SHA256": "c98baf8b83dbae3739cf1d457a812fa212369b1bd2b62d0130392eb7639811f2",
       "MODEL_TOTAL_BYTES": 135253619160,
       "MODEL_KAGGLE_PATH": "/kaggle/working/model_tuned"
     }
   },
   "SOURCE_IDENTITY.json": {
     "before_sha256": "473e695998342160478e9066d8a0d45536942ef37c75ddb803f36d3e0abb397c",
-    "after_sha256": "0426f4baaa1c1ac9d3407d38b985fa59e53234e2a818458d1d0de489706f1003"
+    "after_sha256": "92588303d444c41c1019176f8198aac0690cef1d9051db1e8b0f5003c4168f8d"
   }
 }

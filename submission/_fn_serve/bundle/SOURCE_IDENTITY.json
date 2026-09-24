@@ -62,10 +62,10 @@
     "hf_repo": "RadixArk/Qwen3.8-Flash-Next-NVFP4",
     "hf_revision": "7b719225242aacd3dbd3f9407468c2ee9a9d2594",
     "kaggle_model_source": "keithtyser/qwen3-8-flash-next-nvfp4/PyTorch/radixark-modelopt-fp4/1",
-    "manifest_sha256": "84a96308ec5acc9affd5a7b5670c1c92d8a607bbb513f917909c399a51195e40",
+    "manifest_sha256": "c98baf8b83dbae3739cf1d457a812fa212369b1bd2b62d0130392eb7639811f2",
     "total_bytes": 135253619160
   },
-  "model_manifest_sha256": "84a96308ec5acc9affd5a7b5670c1c92d8a607bbb513f917909c399a51195e40",
+  "model_manifest_sha256": "c98baf8b83dbae3739cf1d457a812fa212369b1bd2b62d0130392eb7639811f2",
   "ple_patch": {
     "artifact": "radixark_nvfp4_ple_fp8.patch",
     "artifact_bytes": 3940,
@@ -250,7 +250,7 @@
     ],
     "tool_parser": "qwen3_coder"
   },
-  "serving_setup_sha256": "8c06b8a77a313b31cc5bcab9a4848ca21686fd208e4838b78e01792bd2b709fe",
+  "serving_setup_sha256": "1418e03871e61ba0f8ff8b739a7c27415e1c30d859178891714379c140052254",
   "serving_teardown_sha256": "c48368e330abf2574b155b42041bd5d42ea556d53340ccbbc5c8788acaa0eb19",
   "setup_commands_sha256": "64857a575388b8fcbf177ae68da0b884e12816213d68cfcdd206032763febb6a",
   "teardown_commands_sha256": "c6f82500ebc8d2e6f1348f504f8613cbe44fa5674173886049606f5b95753376",
@@ -261,12 +261,12 @@
     "base_bundle": "keithtyser/duck-qwen38-nvfp4-mtp-vllm-smoke-v1",
     "base_model_manifest_sha256": "a09bdad3fe3240c73332c0f99f4388a547205cb488c127f9b9059c9267dd9a5b",
     "assembled_dir": "/kaggle/working/model_tuned",
-    "staged_utc": "2026-09-23T12:22:50Z",
-    "adapter_ref": "ahmedmobasher86/arc3-fn-leg1 (leg 1 = arc3-fn-train v6, step 50, held_nll 0.790)",
+    "staged_utc": "2026-09-24T02:22:02Z",
+    "adapter_ref": "ahmedmobasher86/arc3-fn-leg2 (leg 2 = arc3-fn-train-leg2 v1, step 199, held_nll 0.761)",
     "adapter_sha256": null,
     "adapter_state": {
-      "step": 50,
-      "consumed": 400
+      "step": 199,
+      "consumed": 1595
     },
     "rewritten_shards": [
       "model-bf16-00001.safetensors",
