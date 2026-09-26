@@ -220,3 +220,10 @@ at 4 in every run); re86 3 → 2. Requests/game 58.9 (unchanged), tokens/game 78
 gate (≥ 40) failed twice, monotone with steps (34 → 31 → 29): **the SFT-on-own-winning-turns recipe is
 CLOSED.** No scored slot on this brain. The instrument (train → merge → serve, 2.2 h read) stands; the
 next signal is the outcome-contrastive pair objective above, pushed after the Oct-1 absorption.
+
+**2026-09-26 — pref smoke (arc3-fn-pref-smoke v1, 1.1 h): PASS.** 689 pairs kept / 75 dropped; memory probe on
+the longest side (8,139 tokens) 93.0 / 95 GiB; 6 optimizer steps, saves and evals work. Baseline on 16
+held-out pairs before training: pair accuracy 0.625, margin 0.07 nats (the base already prefers the
+clearing turn slightly). Throughput 21 answer tokens/s per pair (3 forwards + 2 backwards) ≈ 9 min per
+optimizer step of 8 pairs → a 10.5 h leg ≈ 70 steps ≈ 560 pairs (0.8 epoch). Real leg staged
+(`push_arc3-fn-pref-leg1`), pushes after the Oct-1 absorption.
