@@ -1,0 +1,63 @@
+{
+ "brain": "Qwen/Qwen3.8-Flash-Next-NVFP4",
+ "seed": 20260926,
+ "cap_fatal_per_key": 40,
+ "chosen_per_fatal": 2,
+ "heldout_games": [
+  "cn04",
+  "ka59",
+  "re86",
+  "sb26",
+  "tu93"
+ ],
+ "train_pairs": 764,
+ "heldout_pairs": 264,
+ "train_keys": 36,
+ "top_train_keys": [
+  [
+   "su15/2",
+   80
+  ],
+  [
+   "tn36/1",
+   77
+  ],
+  [
+   "sp80/1",
+   76
+  ],
+  [
+   "sc25/1",
+   60
+  ],
+  [
+   "dc22/1",
+   59
+  ],
+  [
+   "r11l/2",
+   40
+  ],
+  [
+   "vc33/4",
+   37
+  ],
+  [
+   "r11l/3",
+   34
+  ],
+  [
+   "g50t/1",
+   34
+  ],
+  [
+   "bp35/1",
+   32
+  ]
+ ],
+ "chosen_turn_progress_share": 0.368,
+ "rejected_all_fatal": true,
+ "fatal_capped_away": 327,
+ "keys_without_clearing": 17,
+ "dropped_too_long": 25
+}

@@ -90,24 +90,38 @@ def encode(rec):
     return {"ids": ids, "n_prompt": len(prompt), "n_answer": len(answer), "game": rec.get("game"), "id": rec.get("id")}
 
 t0 = time.time()
+PREF = CFG.get("objective") == "pref"
+if PREF:
+    TRAIN_PATH = _find("pref_train.jsonl"); HELD_PATH = _find("pref_heldout.jsonl"); print("DATA pref", TRAIN_PATH, HELD_PATH, flush=True)
 train_raw = [json.loads(l) for l in TRAIN_PATH.open()]
 held_raw = [json.loads(l) for l in HELD_PATH.open()]
 rng = random.Random(CFG["seed"]); order = list(range(len(train_raw))); rng.shuffle(order)
 SEQ_LEN = CFG["seq_len"]
+def encode_any(rec, i):
+    """SFT record -> example; pref record -> {"c": example, "r": example} (None if either side is too long)."""
+    if PREF:
+        c, r = encode(rec["chosen"]), encode(rec["rejected"])
+        if len(c["ids"]) > SEQ_LEN or len(r["ids"]) > SEQ_LEN: return None
+        return {"c": c, "r": r, "ids": c["ids"], "n_prompt": c["n_prompt"], "n_answer": c["n_answer"], "game": rec.get("game"), "idx": i}
+    e = encode(rec)
+    if len(e["ids"]) > SEQ_LEN: return None
+    e["idx"] = i; return e
 train, dropped = [], 0
 for i in order:
-    e = encode(train_raw[i])
-    if len(e["ids"]) > SEQ_LEN: dropped += 1; continue
-    e["idx"] = i; train.append(e)
+    e = encode_any(train_raw[i], i)
+    if e is None: dropped += 1; continue
+    train.append(e)
 held = []
 hrng = random.Random(CFG["seed"] + 1); hidx = list(range(len(held_raw))); hrng.shuffle(hidx)
 for i in hidx:
-    e = encode(held_raw[i])
-    if len(e["ids"]) <= SEQ_LEN: held.append(e)
+    e = encode_any(held_raw[i], i)
+    if e is not None: held.append(e)
     if len(held) >= CFG["n_eval"]: break
 lens = sorted(len(e["ids"]) for e in train)
-print(f"DATA train {len(train)} kept / {dropped} dropped (> {SEQ_LEN}) | held {len(held)} | len p50 {lens[len(lens)//2]} p90 {lens[int(len(lens)*0.9)]} max {lens[-1]} | answer p50 {sorted(e['n_answer'] for e in train)[len(train)//2]} | {time.time()-t0:.0f}s", flush=True)
+print(f"DATA train {len(train)} kept / {dropped} dropped (> {SEQ_LEN}) | held {len(held)} | len p50 {lens[len(lens)//2]} p90 {lens[int(len(lens)*0.9)]} max {lens[-1]} | answer p50 {sorted(e['n_answer'] for e in train)[len(train)//2]} | objective {CFG.get('objective', 'sft')} | {time.time()-t0:.0f}s", flush=True)
 ex = train[0]; print("DATA example tail:", repr(tok.decode(ex["ids"][ex["n_prompt"]:][:80])), "...", repr(tok.decode(ex["ids"][-12:])), flush=True)
+if PREF:
+    rl = sorted(len(e["r"]["ids"]) for e in train); print(f"DATA rejected len p50 {rl[len(rl)//2]} max {rl[-1]} | rejected answer p50 {sorted(e['r']['n_answer'] for e in train)[len(train)//2]}", flush=True)
 '''
 
 TRAIN_CELL = r'''
@@ -166,12 +180,22 @@ def loss_of(e, chunk=1024):
         tot = tot + _ckpt(_head_ce_chunk, hs[i:i + chunk], targets[i:i + chunk], use_reentrant=False)
     return tot / n
 
+from flashnext_train.pref import pref_weights
+BETA, GAMMA = float(CFG.get("beta", 1.0)), float(CFG.get("gamma", 0.3))
 @torch.no_grad()
 def evaluate():
-    pm.eval(); tot = 0.0; n = 0
+    """SFT: token-weighted held-out NLL. pref: chosen NLL + pair accuracy (nll_c < nll_r) + mean margin."""
+    pm.eval(); tot = 0.0; n = 0; acc = 0; margin = 0.0
     for e in held:
-        tot += float(loss_of(e)) * e["n_answer"]; n += e["n_answer"]
-    pm.train(); return tot / max(1, n)
+        if PREF:
+            nc, nr = float(loss_of(e["c"])), float(loss_of(e["r"]))
+            tot += nc * e["n_answer"]; n += e["n_answer"]; acc += int(nc < nr); margin += (nr - nc)
+        else:
+            tot += float(loss_of(e)) * e["n_answer"]; n += e["n_answer"]
+    pm.train()
+    if PREF:
+        print(f"EVALPREF pair_acc {acc / max(1, len(held)):.3f} margin {margin / max(1, len(held)):.4f} chosen_nll {tot / max(1, n):.4f}", flush=True)
+    return tot / max(1, n)
 
 def save(tag):
     t = time.time()
@@ -186,7 +210,7 @@ print(f"TRAIN total_steps {TOTAL_STEPS} ga {GA} start_step {state['step']} recor
 # passes: the first pays triton/fla kernel compiles, the second is the steady state that sets the epoch cost.
 if CFG.get("profile"):
     import collections
-    _median = sorted(train, key=lambda e: len(e["ids"]))[len(train) // 2]
+    _median = sorted([e["c"] for e in train] if PREF else train, key=lambda e: len(e["ids"]))[len(train) // 2]
     _classes = ("NVFP4Experts", "Qwen4ExpTextAttention", "Qwen4ExpTextQSAIndexer", "Qwen4ExpTextGatedDeltaNet", "Qwen4ExpTextMLP",
                 "Qwen4ExpTextPLELayer", "Qwen4ExpTextSparseMoeBlock", "Qwen4ExpTextGatedResidual", "Qwen4ExpTextTopKRouter")
     for _pass in ("cold", "warm"):
@@ -206,6 +230,7 @@ if CFG.get("profile"):
         print(f"PROFILE {_pass} seq={len(_median['ids'])} total_s={_tot:.1f} " + " ".join(f"{k}={v:.1f}" for k, v in sorted(_acc.items(), key=lambda kv: -kv[1])), flush=True)
 # ---- G2 memory probe: one forward+backward on the LONGEST kept record (the training peak), no optimizer step
 _longest = max(train, key=lambda e: len(e["ids"]))
+if PREF: _longest = max([e["c"] for e in train] + [e["r"] for e in train], key=lambda e: len(e["ids"]))
 torch.cuda.reset_peak_memory_stats(); gc.collect(); torch.cuda.empty_cache(); _t = time.time()
 try:
     _loss = loss_of(_longest); _loss.backward(); torch.cuda.synchronize()
@@ -218,13 +243,22 @@ if CFG.get("max_steps"):
     TOTAL_STEPS = min(TOTAL_STEPS, state["step"] + CFG["max_steps"]); print(f"SMOKE max_steps -> total_steps {TOTAL_STEPS}", flush=True)
 ev = evaluate(); state["log"].append({"step": state["step"], "held_nll": ev}); print(f"EVAL step {state['step']} held_nll {ev:.4f}", flush=True)
 state["legs"].append({"start_step": state["step"], "start_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
-opt.zero_grad(set_to_none=True); micro = 0; run_loss = 0.0; run_tok = 0; t_log = time.time(); stop = False
+opt.zero_grad(set_to_none=True); micro = 0; run_loss = 0.0; run_tok = 0; run_pref = 0.0; run_margin = 0.0; run_acc = 0; t_log = time.time(); stop = False
 pos = state["consumed"] % len(train)
 while state["step"] < TOTAL_STEPS and not stop:
     e = train[pos]; pos = (pos + 1) % len(train); state["consumed"] += 1
     try:
-        loss = loss_of(e)
-        (loss / GA).backward()
+        if PREF:
+            with torch.no_grad(): n_r0 = float(loss_of(e["r"]))
+            loss = loss_of(e["c"]); n_c0 = float(loss)
+            w_c, w_r, pref_term, s_pref = pref_weights(n_c0, n_r0, BETA, GAMMA)
+            (w_c * loss / GA).backward(); del loss
+            loss_r = loss_of(e["r"]); (w_r * loss_r / GA).backward(); del loss_r
+            loss = torch.tensor(n_c0 + BETA * pref_term)
+            run_pref += pref_term; run_margin += (n_r0 - n_c0); run_acc += int(n_c0 < n_r0)
+        else:
+            loss = loss_of(e)
+            (loss / GA).backward()
     except torch.cuda.OutOfMemoryError:
         state.setdefault("oom_skipped", []).append({"idx": e["idx"], "len": len(e["ids"]), "n_answer": e["n_answer"], "step": state["step"]})
         print(f"OOM record idx={e['idx']} len={len(e['ids'])} n_answer={e['n_answer']} at step {state['step']} -> skipped (total skipped {len(state['oom_skipped'])})", flush=True)
@@ -238,8 +272,10 @@ while state["step"] < TOTAL_STEPS and not stop:
         torch.nn.utils.clip_grad_norm_(trainable, 1.0); opt.step(); opt.zero_grad(set_to_none=True); state["step"] += 1
         if state["step"] % CFG["log_every"] == 0:
             dt = time.time() - t_log
-            print(f"STEP {state['step']}/{TOTAL_STEPS} loss {run_loss/GA/CFG['log_every']:.4f} lr {lr_at(state['step']):.2e} ans_tok/s {run_tok/dt:.0f} peak {torch.cuda.max_memory_allocated()/2**30:.1f} GiB elapsed {time.time()-T_START:.0f}s", flush=True)
-            state["log"].append({"step": state["step"], "loss": run_loss / GA / CFG["log_every"]}); run_loss = 0.0; run_tok = 0; t_log = time.time()
+            _n = GA * CFG["log_every"]
+            extra = f" pref {run_pref/_n:.4f} margin {run_margin/_n:.4f} pair_acc {run_acc/_n:.2f}" if PREF else ""
+            print(f"STEP {state['step']}/{TOTAL_STEPS} loss {run_loss/_n:.4f}{extra} lr {lr_at(state['step']):.2e} ans_tok/s {run_tok/dt:.0f} peak {torch.cuda.max_memory_allocated()/2**30:.1f} GiB elapsed {time.time()-T_START:.0f}s", flush=True)
+            state["log"].append({"step": state["step"], "loss": run_loss / _n, **({"pref": run_pref / _n, "margin": run_margin / _n, "pair_acc": run_acc / _n} if PREF else {})}); run_loss = 0.0; run_tok = 0; run_pref = 0.0; run_margin = 0.0; run_acc = 0; t_log = time.time()
         if state["step"] % CFG["save_every"] == 0:
             ev = evaluate(); state["log"].append({"step": state["step"], "held_nll": ev}); print(f"EVAL step {state['step']} held_nll {ev:.4f}", flush=True); save("periodic")
     if time.time() - T_START > WALL_BUDGET: stop = True
@@ -267,10 +303,13 @@ def main(argv=None) -> int:
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--max-steps", type=int, default=0, help="smoke mode: stop after this many optimizer steps this leg (0 = no cap)")
     ap.add_argument("--profile", action="store_true", help="forward-only per-module timing on the median record before training")
+    ap.add_argument("--objective", choices=("sft", "pref"), default="sft", help="pref = outcome-contrastive pairs (pref_train.jsonl), see flashnext_train/pref.py")
+    ap.add_argument("--beta", type=float, default=1.0); ap.add_argument("--gamma", type=float, default=0.3)
+    ap.add_argument("--lr", type=float, default=1e-4)
     a = ap.parse_args(argv)
     cfg = {"seed": 20260922, "seq_len": a.seq_len, "experts_device": a.experts_device, "wall_budget_s": a.wall_budget_s,
-           "lora_r": 8, "lora_alpha": 32, "lr": 1e-4, "warmup": 20, "grad_accum": 8, "epochs": a.epochs,
-           "log_every": 5, "save_every": a.save_every, "n_eval": 16 if a.max_steps else 64, "max_steps": a.max_steps, "profile": bool(a.profile)}
+           "lora_r": 8, "lora_alpha": 32, "lr": a.lr, "warmup": 20, "grad_accum": 8, "epochs": a.epochs,
+           "log_every": 5, "save_every": a.save_every, "n_eval": 16 if a.max_steps else 64, "max_steps": a.max_steps, "profile": bool(a.profile), "objective": a.objective, "beta": a.beta, "gamma": a.gamma}
     SLUG = a.slug; OUT = REPO / f"submission/_fn_train/push_{SLUG}" if SLUG != SLUG_DEFAULT else REPO / "submission/_fn_train/push"
     resume_kernel = a.resume[len("kernel:"):] if a.resume and a.resume.startswith("kernel:") else None
     datasets = KEITH_DATASETS + [CORPUS_DATASET] + ([a.resume] if a.resume and not resume_kernel else [])
