@@ -25,6 +25,7 @@ LOG = ROOT / "scratchpad/release_watch/warroom.log"
 
 
 def _csv(args: list[str]) -> list[dict]:
+    time.sleep(1.5)                      # ~100 calls per poll; the API 429s on bursts
     try:
         out = subprocess.run(["kaggle", *args, "-v"], capture_output=True, text=True, timeout=120).stdout
     except Exception as exc:  # noqa: BLE001
