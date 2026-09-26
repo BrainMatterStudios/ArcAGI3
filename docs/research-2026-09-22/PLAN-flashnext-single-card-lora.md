@@ -213,3 +213,10 @@ signal encodes negatives from our own play:
 Caveat recorded: a fatal turn is not always the causal error (a timer death's last action may be
 innocent); the cap and the margin-saturating loss limit the damage; if held-out pair accuracy rises but
 levels do not, the negatives are wrong, not the objective.
+
+**2026-09-26 — step-199 served read (arc3-fn-serve v2, commit run 08:49-11:0xZ): 29 levels.** Base rig 34,
+Kaggle base family 36-40, step 50 read 31. Held-out five 8 (base 10). ft09 fell 4 → 1 (the base clears it
+at 4 in every run); re86 3 → 2. Requests/game 58.9 (unchanged), tokens/game 78.7k (+12 %). Pre-registered
+gate (≥ 40) failed twice, monotone with steps (34 → 31 → 29): **the SFT-on-own-winning-turns recipe is
+CLOSED.** No scored slot on this brain. The instrument (train → merge → serve, 2.2 h read) stands; the
+next signal is the outcome-contrastive pair objective above, pushed after the Oct-1 absorption.
