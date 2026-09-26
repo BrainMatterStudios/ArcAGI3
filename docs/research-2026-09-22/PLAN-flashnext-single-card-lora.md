@@ -189,3 +189,27 @@ Consistent with the 07-25 research (behavioural cloning of own outputs ≈ self-
 best) and the 07-31 lesson that loss is not the gate. The step-199 serve run (staged, quota-blocked)
 remains the pre-registered second read; expectation is now low, and a second scored slot on this family
 needs its commit run to beat 40 levels first.
+
+## Second signal: outcome-contrastive pairs (built 2026-09-26, commit 5aa7bdd)
+
+SFT on own winning turns lowered NLL and moved no levels (public 31, private 1.53). The 07-25 research
+said "SCoRe corpus beats behavioural cloning"; the transcripts (tu93: 12 lives learning one patrol;
+tn36: 8 timers re-testing the same pattern) say the loss is in what the model does NOT avoid. So the next
+signal encodes negatives from our own play:
+* **pairs** (`scripts/build_pref_corpus.py`): rejected = the fatal turn (executed turn right before a
+  GAME_OVER in the same life), chosen = a turn from a life that cleared the same game + level (clearing
+  turns weighted 3x, two chosen per fatal); fatal turns capped at 40 per key (timer games would be 28 %).
+  764 train pairs over 36 game-levels, 264 held-out pairs (cn04/ka59/re86/sb26/tu93).
+* **objective** (`flashnext_train/pref.py`): L = nll_c + β·softplus(γ − nll_r + nll_c) on per-token mean
+  NLLs (length-normalised, no reference model; SFT term on the chosen side). Backpropagated exactly as
+  w_c·∇nll_c + w_r·∇nll_r with one graph alive, so memory equals the SFT path; the rejected push stops once
+  the margin γ is met. β = 1, γ = 0.3, lr 1e-4, one epoch ≈ 764 × (3 fwd + 2 bwd) ≈ 12 h.
+* **read (pre-registered)**: training telemetry = pair accuracy (nll_c < nll_r) and margin on the
+  held-out pairs (base ≈ 0.5 by construction; a signal shows as ≥ 0.7). Levels gate unchanged: the served
+  commit run must reach ≥ 40 on the public 25 before any scored slot; the five held-out games are read
+  first. Kernel staged: `submission/_fn_train/push_arc3-fn-pref-leg1` (push after the Oct-1 absorption,
+  on whichever brain we fly; if a released brain is open and fits one card, retarget the pairs' chat
+  format to it first).
+Caveat recorded: a fatal turn is not always the causal error (a timer death's last action may be
+innocent); the cap and the margin-saturating loss limit the damage; if held-out pair accuracy rises but
+levels do not, the negatives are wrong, not the objective.
