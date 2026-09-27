@@ -17,11 +17,11 @@
   {
    "submission_id": 56564096,
    "date_utc": "2026-09-26T00:12:36.477Z",
-   "status": "pending",
-   "public_score": "",
+   "status": "error",
+   "public_score": null,
    "total_bytes": 0,
    "description": "YIELD900 DAILY DRAW (2026-09-26) arc3-keith-yield900 v1 [BYTE-IDENTICAL to subs 56080757 (4.31), 56088705 (2.45), 56111215 (4.01), 56184013 (3.07); svid 347926973; flown base keithtyser V14 byte-copy on Flash-Next NVFP4 + ONE knob LOCAL_ANALYZER_YIELD_SECONDS 60 -> 900]. WHY: review 2026-09-20 D1 (docs/research-2026-09-20/REVIEW-2026-09-20-field-shift-and-path.md) — five slots 09-16..20 went unused; every slot is a locked private-set draw and yield900 is the fallback final (n=4 mean 3.46 sd 0.86 vs v4 2.85). READING RULE: a draw of a known config; 2.0-4.7 in band, banked into the family mean the endgame selects by; no lever verdict. Ahmed's go 2026-09-20 18:40Z.",
-   "notes": "auto-appended by submit_gated.py"
+   "notes": "auto-appended by submit_gated.py | ERROR (09-27 read): Kaggle 'A system error. Please try resubmitting' on the scored box — same svid 347926973 as nine scored draws; not a kernel fault; costs no slot (08-01 law). Refired 09-27 06:53Z."
   },
   {
    "submission_id": 56535007,
