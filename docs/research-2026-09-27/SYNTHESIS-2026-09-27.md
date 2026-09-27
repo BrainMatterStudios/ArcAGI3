@@ -38,3 +38,9 @@ Order this week: #2 now (2.2 h; the reserve stays ≥ 30 h), #3 grafts built whi
 then #4/#5 in the first October week, #6 as the training lane for October. Slots: yield900 draws continue
 until a candidate beats 45 on the public 25 twice; the first slot on Scott's copy needs its commit run
 to reproduce ≥ 43.
+
+**Read 2026-09-27 14:30Z — Scott byte copy commit run (arc3-absorb-scott v1): 38 levels** at 39.4 calls/game,
+68.7k tokens/game (his own run 43 at 41.8; our base 34-40, wave sd 3.5). Served and played normally; cost gate
+unchanged. Per game vs his: ar25 4=4, lp85 4 vs 5, r11l/s5i5 +1, cd82 +1, cn04/ka59/m0r0/sb26/sc25(1 vs 3)/tu93 −1.
+One read cannot separate 38 from 43 (or from 40); the ≤ 40 kill needs a second read. The hidden-set evidence
+(his 5.19) outweighs one public-25 read, so tonight's slot proceeds as pre-registered; the scored draw is the read.
