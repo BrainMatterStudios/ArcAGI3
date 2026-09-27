@@ -1,0 +1,31 @@
+{
+ "source_kernel": "scottlegrand/taaf-flashnext-sheetu12b-0922",
+ "source_id_no": 135382875,
+ "pulled_utc": "2026-09-27T10:00Z",
+ "file_sha256": "1c93a19c8c59ed6f0f0b13d3c1e65d95a5316235b0b31c4971a3abae0997b8cd",
+ "code_cell_sha256": "16cee9228c27e3be3a38beda8820a175bfe11a22ec5ab330aeb73ce26ab251d2",
+ "copy_kernel": "ahmedmobasher86/arc3-absorb-scott",
+ "byte_identical_notebook": true,
+ "kernel_type": "notebook",
+ "sources": {
+  "datasets": [
+   "keithtyser/duck-qwen38-nvfp4-mtp-vllm-smoke-v1",
+   "keithtyser/qwen38-flash-next-vllm-nvfp4-runtime-v1"
+  ],
+  "models": [
+   "keithtyser/qwen3-8-flash-next-nvfp4/PyTorch/radixark-modelopt-fp4/1"
+  ],
+  "docker": "gcr.io/kaggle-private-byod/python@sha256:37c64f7dd9c54116ecd1bcc88817c5469b88387388fade02bfa8bf3fc647d461"
+ },
+ "machine_shape": "NvidiaRtxPro6000",
+ "n_code_cells": 9,
+ "bytes": 175124,
+ "license": "Apache 2.0 (kernel page, read 2026-09-27 via browser)",
+ "public_score": 5.19,
+ "public25_commit_run": {
+  "levels": 43,
+  "requests_per_game": 41.8,
+  "tokens_per_game": 68053,
+  "archive": "offkaggle/results/20260922-1552-kaggle-scott-sheetu12b-public"
+ }
+}
