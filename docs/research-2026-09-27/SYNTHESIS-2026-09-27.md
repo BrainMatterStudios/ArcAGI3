@@ -44,3 +44,12 @@ to reproduce ≥ 43.
 unchanged. Per game vs his: ar25 4=4, lp85 4 vs 5, r11l/s5i5 +1, cd82 +1, cn04/ka59/m0r0/sb26/sc25(1 vs 3)/tu93 −1.
 One read cannot separate 38 from 43 (or from 40); the ≤ 40 kill needs a second read. The hidden-set evidence
 (his 5.19) outweighs one public-25 read, so tonight's slot proceeds as pre-registered; the scored draw is the read.
+
+**Pre-registered (2026-09-28) — composed read `arc3-scott-grafts`:** Scott's attested copy + one inserted cell
+(G1 graft_deaths death-protocol/budget block, G2 game-over explanation) — `offkaggle/scott_grafts_kernel.py`,
+GRAFTS_ATTEST.json. Read on the public 25 against the copy's own 38 (his 43; base 34-40; sd 3.5): ≥ 45 = candidate
+(second wave), 41-44 = repeat once, ≤ 40 = the grafts add nothing on his stack (his regression hunt found extra
+harness text can mislead) → drop them, keep his copy. Telemetry: deaths per cleared level and refusal-loop
+minutes (text-only attempts after a game over) vs the copy's run. Also pre-registered: `arc3-fn-serve-mtp0`
+(step-199 brain with MTP off) — if levels return to ≥ 34 the training reads were confounded by the draft head;
+if ≤ 31 the recipe was genuinely harmful/neutral and the pipeline is clean. Draws 09-29/09-30 = Scott copy #2/#3.

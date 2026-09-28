@@ -1,0 +1,12 @@
+{
+ "base_kernel": "scottlegrand/taaf-flashnext-sheetu12b-0922",
+ "base_code_cell_sha256": "16cee9228c27e3be3a38beda8820a175bfe11a22ec5ab330aeb73ce26ab251d2",
+ "inserted_after_code_cell": 4,
+ "inserted_cell_sha256": "6bbdccc9b43a0fda0809658a8dd8134d8bc19648b7df2905dec780df37bb6bcc",
+ "graft_deaths_sha256": "5736805d04c3600712430dbc1f8ce086e21a5c34140f85e72e899f0da57ec9df",
+ "grafts": [
+  "G1 deaths (TP7_ENABLE=1)",
+  "G2 game-over text"
+ ],
+ "everything_else": "byte-identical to the attested copy"
+}
