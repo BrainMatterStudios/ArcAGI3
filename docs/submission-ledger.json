@@ -15,6 +15,24 @@
  },
  "submissions": [
   {
+   "submission_id": 56623352,
+   "date_utc": "2026-09-28T00:12:07.56Z",
+   "status": "pending",
+   "public_score": 3.59,
+   "total_bytes": 0,
+   "description": "SCOTT BYTE COPY DRAW #1 (2026-09-28) arc3-absorb-scott v1 [BYTE-IDENTICAL copy of scottlegrand/taaf-flashnext-sheetu12b-0922 (Apache 2.0; his hidden 5.19; code-cell sha 16cee922; same keithtyser datasets + Flash-Next NVFP4 model as our base, his docker digest, profile kv5-bf16-mtp3-c16-cg32-ctx16k; agentfix F1 history images dropped, F3 lenient world-model parser + no wipe on game_over, F4 yield bookkeeping, F7 effect ledger, F13 animation frames, refusal/stall handlers)]. WHY: research round 2026-09-27 (docs/research-2026-09-27/SYNTHESIS-2026-09-27.md): a memory-blind read of our 75 transcripts ranked exactly these harness fixes first (label-parser bug verified at tool_agent.py:240; refusal loops 212 min in 4 games; memory wiped on death); his public-25 commit run reads 43 lv at 42 calls/game vs our base 34-40. Track D absorption path (absorb_kernel.py stage/verify). READING RULE (pre-registered): ERROR = his regime does not survive the scored box; >= 4.5 = keeps the stack as the new base family (his 5.19 reproduced within a draw); 3.6-4.5 = in band with his draw, bank as draw #1 of the family; < 3.6 = below his family, read the commit log before a second draw. Ahmed's go 2026-09-27.",
+   "notes": "auto-appended by submit_gated.py | SCORED 3.59 (09-28): Scott family draw #1 (his 5.19); pre-registered 3.6-4.5 = in band with his draw -> 3.59 sits at the band's edge; above our base family (n=10 mean 3.20) by ~0.7 sd; one draw, no verdict."
+  },
+  {
+   "submission_id": 56601407,
+   "date_utc": "2026-09-27T07:03:22.453Z",
+   "status": "pending",
+   "public_score": 2.87,
+   "total_bytes": 0,
+   "description": "YIELD900 DAILY DRAW (2026-09-27, manual refire 06:55Z after the 00:02Z fire hit a Kaggle API outage for 6 h) arc3-keith-yield900 v1 [BYTE-IDENTICAL to subs 56080757 (4.31), 56088705 (2.45), 56111215 (4.01), 56184013 (3.07), 56404021 (3.41), 56408839 (2.81), 56446567 (3.17), 56477157 (3.19), 56535007 (2.75); 56564096 ERRORed on Kaggle's side ('A system error. Please try resubmitting'); svid 347926973; flown base keithtyser V14 byte-copy on Flash-Next NVFP4 + ONE knob LOCAL_ANALYZER_YIELD_SECONDS 60 -> 900]. WHY: review 2026-09-20 D1 — every slot is a locked private-set draw and yield900 is the fallback final (n=9 mean 3.24 sd 0.60). READING RULE: a draw of a known config; 2.0-4.7 in band, banked into the family mean; no lever verdict. Ahmed's go 2026-09-20 18:40Z.",
+   "notes": "auto-appended by submit_gated.py | SCORED 2.87 (09-28): in band; yield900 family n=10 mean 3.20 sd 0.58."
+  },
+  {
    "submission_id": 56564096,
    "date_utc": "2026-09-26T00:12:36.477Z",
    "status": "error",
