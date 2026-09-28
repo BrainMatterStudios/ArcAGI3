@@ -227,3 +227,13 @@ held-out pairs before training: pair accuracy 0.625, margin 0.07 nats (the base 
 clearing turn slightly). Throughput 21 answer tokens/s per pair (3 forwards + 2 backwards) ≈ 9 min per
 optimizer step of 8 pairs → a 10.5 h leg ≈ 70 steps ≈ 560 pairs (0.8 epoch). Real leg staged
 (`push_arc3-fn-pref-leg1`), pushes after the Oct-1 absorption.
+
+**2026-09-28 — THE TRAINING READS WERE CONFOUNDED: step-199 brain served with MTP OFF = 40 levels** (same brain
+with MTP on: 29; base 34-40; base with MTP off (kv10 apc arm, 09-13): 38). Calls/game 63.8 (vs 58.9), tokens/game
+83.5k. A 3-sd swing from the draft head alone: the served NEXTN/MTP head stays the BASE's while the merged
+attention moved, and on this vLLM build (SM120 MTP bug #55357 open) that path is not lossless for the tuned
+weights. Consequences: (1) every "tuned brain" verdict (public 31/29, private 1.53, "SFT recipe closed") is
+VOID as a verdict on the training; (2) tuned-with-MTP-off ties the base — no evidence the SFT helped either,
+at one-read resolution; (3) every future tuned brain is served with MTP off (or with a retrained/aligned draft
+head); (4) the 09-24 private draw of the step-50 brain was a draw of a degraded serving path.
+Archive offkaggle/results/20260928-2217-kaggle-fn_serve-step199-mtp0.
