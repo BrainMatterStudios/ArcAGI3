@@ -261,8 +261,15 @@ while state["step"] < TOTAL_STEPS and not stop:
             (loss / GA).backward()
     except torch.cuda.OutOfMemoryError:
         state.setdefault("oom_skipped", []).append({"idx": e["idx"], "len": len(e["ids"]), "n_answer": e["n_answer"], "step": state["step"]})
-        print(f"OOM record idx={e['idx']} len={len(e['ids'])} n_answer={e['n_answer']} at step {state['step']} -> skipped (total skipped {len(state['oom_skipped'])})", flush=True)
-        loss = None; gc.collect(); torch.cuda.empty_cache()
+        loss = None
+        for _ in range(2):
+            torch.cuda.synchronize(); gc.collect(); torch.cuda.empty_cache()
+        print(f"OOM record idx={e['idx']} len={len(e['ids'])} n_answer={e['n_answer']} at step {state['step']} -> skipped (total skipped {len(state['oom_skipped'])}) | after cleanup alloc {torch.cuda.memory_allocated()/2**30:.1f} GiB reserved {torch.cuda.memory_reserved()/2**30:.1f} GiB", flush=True)
+        if torch.cuda.memory_allocated() / 2**30 > 80:            # leg 1 of the pref lane: 21 consecutive OOMs at 93.7 GiB allocated = a leaked graph, not a long record
+            opt.zero_grad(set_to_none=True); micro = 0; run_loss = 0.0; run_tok = 0; run_pref = 0.0; run_margin = 0.0; run_acc = 0
+            for _ in range(2):
+                torch.cuda.synchronize(); gc.collect(); torch.cuda.empty_cache()
+            print(f"OOM cleanup: dropped the partial accumulation; alloc now {torch.cuda.memory_allocated()/2**30:.1f} GiB", flush=True)
         if len(state["oom_skipped"]) > 20:
             raise
         continue
@@ -274,7 +281,8 @@ while state["step"] < TOTAL_STEPS and not stop:
             dt = time.time() - t_log
             _n = GA * CFG["log_every"]
             extra = f" pref {run_pref/_n:.4f} margin {run_margin/_n:.4f} pair_acc {run_acc/_n:.2f}" if PREF else ""
-            print(f"STEP {state['step']}/{TOTAL_STEPS} loss {run_loss/_n:.4f}{extra} lr {lr_at(state['step']):.2e} ans_tok/s {run_tok/dt:.0f} peak {torch.cuda.max_memory_allocated()/2**30:.1f} GiB elapsed {time.time()-T_START:.0f}s", flush=True)
+            print(f"STEP {state['step']}/{TOTAL_STEPS} loss {run_loss/_n:.4f}{extra} lr {lr_at(state['step']):.2e} ans_tok/s {run_tok/dt:.0f} peak {torch.cuda.max_memory_allocated()/2**30:.1f} alloc {torch.cuda.memory_allocated()/2**30:.1f} GiB elapsed {time.time()-T_START:.0f}s", flush=True)
+            gc.collect(); torch.cuda.empty_cache()
             state["log"].append({"step": state["step"], "loss": run_loss / _n, **({"pref": run_pref / _n, "margin": run_margin / _n, "pair_acc": run_acc / _n} if PREF else {})}); run_loss = 0.0; run_tok = 0; run_pref = 0.0; run_margin = 0.0; run_acc = 0; t_log = time.time()
         if state["step"] % CFG["save_every"] == 0:
             ev = evaluate(); state["log"].append({"step": state["step"], "held_nll": ev}); print(f"EVAL step {state['step']} held_nll {ev:.4f}", flush=True); save("periodic")
