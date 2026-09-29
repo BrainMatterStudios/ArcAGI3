@@ -1,0 +1,18 @@
+{
+ "manifest_sha256": "efb6565a5520a7de8b61ebaa2c4397067787239fa2754393b453339079d2882a",
+ "total_bytes": 135253619160,
+ "file_count": 419,
+ "adapter_ref": "ahmedmobasher86/arc3-fn-pref-leg1-ckpt (pref leg 1 = arc3-fn-pref-leg1 v2, step 61, held-out pair_acc 0.688)",
+ "adapter_sha256": null,
+ "adapter_state": {
+  "step": 61,
+  "consumed": 490
+ },
+ "rewritten": {
+  "model-bf16-00001.safetensors": {},
+  "model-bf16-00010.safetensors": {},
+  "model-bf16-00011.safetensors": {},
+  "model-bf16-00012.safetensors": {}
+ },
+ "source": "arc3-fn-merge v4 log (MERGE DONE line), 2026-09-29"
+}
