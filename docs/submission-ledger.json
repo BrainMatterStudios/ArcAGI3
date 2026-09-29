@@ -15,6 +15,15 @@
  },
  "submissions": [
   {
+   "submission_id": 56657883,
+   "date_utc": "2026-09-29T00:57:39.227Z",
+   "status": "pending",
+   "public_score": 3.87,
+   "total_bytes": 0,
+   "description": "SCOTT BYTE COPY DRAW #2 (2026-09-29, manual refire 01:05Z: the 00:02Z fire failed with rc=127 — .venv missing) arc3-absorb-scott v1 [BYTE-IDENTICAL copy of scottlegrand/taaf-flashnext-sheetu12b-0922 (Apache 2.0; his hidden 5.19; code-cell sha 16cee922; our draw #1 = 56623352 3.59); same keithtyser datasets + Flash-Next NVFP4 model, his docker digest, profile kv5-bf16-mtp3-c16-cg32-ctx16k; agentfix F1/F3/F13 + ARM P]. WHY: research round 2026-09-27; two more draws decide whether this family replaces yield900 (n=10 mean 3.20) as the base; composed grafts on his stack read 36 vs the copy's 38 (closed). READING RULE: 2.0-4.7 in band, banked into the Scott family mean (3.59, 5.19 his); ERROR = read the commit log; no lever verdict from one draw. Ahmed's go 2026-09-27/28.",
+   "notes": "auto-appended by submit_gated.py | SCORED 3.87 (09-29): Scott family draw #2 (3.59, 3.87; his 5.19) — above the yield900 family (n=10 mean 3.20) on both draws; still one more draw (09-30) before the family replaces yield900 as the base."
+  },
+  {
    "submission_id": 56623352,
    "date_utc": "2026-09-28T00:12:07.56Z",
    "status": "pending",

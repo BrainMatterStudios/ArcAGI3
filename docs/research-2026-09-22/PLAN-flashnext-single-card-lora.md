@@ -237,3 +237,10 @@ VOID as a verdict on the training; (2) tuned-with-MTP-off ties the base — no e
 at one-read resolution; (3) every future tuned brain is served with MTP off (or with a retrained/aligned draft
 head); (4) the 09-24 private draw of the step-50 brain was a draw of a degraded serving path.
 Archive offkaggle/results/20260928-2217-kaggle-fn_serve-step199-mtp0.
+
+**2026-09-29 — pref leg 1 (arc3-fn-pref-leg1 v2, 10.7 h, COMPLETE; v1 died at step 22 on an OOM cascade).**
+608 pairs at seq ≤ 7,168; 61 optimizer steps (490 pairs, 0.8 epoch); peak 91.6 GiB, no OOM. Held-out pairs
+(64, five held-out games): pair accuracy **0.609 → 0.688**, margin 0.088 → 0.126 nats, chosen NLL 1.056 → 0.882;
+training-batch pair accuracy 0.70-0.82. The pre-registered training-side signal (≥ 0.70) is missed by 0.012
+— a real but modest preference shift. Checkpoint → dataset `arc3-fn-pref-leg1-ckpt`; merge v4; the served read
+is with MTP OFF against the base mtp0 arm (38) and the SFT-199 mtp0 read (40); gate ≥ 45 for a candidate.
