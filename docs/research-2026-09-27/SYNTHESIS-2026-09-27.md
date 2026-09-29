@@ -53,3 +53,9 @@ harness text can mislead) → drop them, keep his copy. Telemetry: deaths per cl
 minutes (text-only attempts after a game over) vs the copy's run. Also pre-registered: `arc3-fn-serve-mtp0`
 (step-199 brain with MTP off) — if levels return to ≥ 34 the training reads were confounded by the draft head;
 if ≤ 31 the recipe was genuinely harmful/neutral and the pipeline is clean. Draws 09-29/09-30 = Scott copy #2/#3.
+
+**Read 2026-09-29 00:43Z — arc3-scott-grafts v1: 36 levels** (grafts installed: "deaths: OK | gameover: OK"),
+40.9 calls/game, 65.2k tokens/game; the plain copy read 38, his own run 43. Pre-registered ≤ 40 → the deaths
+protocol + game-over text add nothing on his stack (consistent with his own regression hunt: extra harness
+text does not convert). Lane closed; his copy stays the base. Per game: lp85 2 (copy 4), re86 1 (3), ka59 0 (1),
+m0r0 0 (1), wa30 0 (1); cd82/dc22/sc25/sp80 +1.
