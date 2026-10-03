@@ -1,0 +1,11 @@
+{
+ "base": "dfranzen/arc-agi-3-milestone-2-solution",
+ "base_code_cell_sha256": "56832b5910b923b6900ead05650554a4317e9d95b505a6bde72e0aa0583fda68",
+ "changes": [
+  "demo_excluded_games",
+  "max_runtime_s_per_game",
+  "assemble cell before the launcher (adapter ahmedmobasher86/arc3-fn-pref-leg1-ckpt)"
+ ],
+ "file_sha256": "a659a366a43a5076100b268991d7feccaf0c97113885eb98a1e4090fd65d92c0",
+ "purpose": "public-25 read, not for submission"
+}
