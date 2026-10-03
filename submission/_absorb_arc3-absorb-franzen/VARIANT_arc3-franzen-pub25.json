@@ -1,0 +1,10 @@
+{
+ "base": "dfranzen/arc-agi-3-milestone-2-solution",
+ "base_code_cell_sha256": "56832b5910b923b6900ead05650554a4317e9d95b505a6bde72e0aa0583fda68",
+ "changes": [
+  "demo_excluded_games",
+  "max_runtime_s_per_game"
+ ],
+ "file_sha256": "db1d8cc50a73e014ed8547f85cff16ccbdd3db15791f47dbecb99b285241c95c",
+ "purpose": "public-25 read, not for submission"
+}
