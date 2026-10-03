@@ -1,0 +1,29 @@
+{
+ "source_kernel": "dfranzen/arc-agi-3-milestone-2-solution",
+ "source_id_no": 136499478,
+ "pulled_utc": "2026-10-03T07:52Z",
+ "file_sha256": "7b76c194b478faa0309b01e5fba05840f1314da7f288e05e5f4b09972e4f9b4c",
+ "code_cell_sha256": "56832b5910b923b6900ead05650554a4317e9d95b505a6bde72e0aa0583fda68",
+ "copy_kernel": "ahmedmobasher86/arc3-absorb-franzen",
+ "byte_identical_notebook": true,
+ "kernel_type": "notebook",
+ "sources": {
+  "datasets": [
+   "dfranzen/pennyroyal-v253",
+   "dfranzen/taaf-kaggle-source-bundle-copy"
+  ],
+  "models": [
+   "dfranzen/albucino-qwen3-8-flash-next-drafter/Transformers/default/1",
+   "dfranzen/intel-qwen3.8-flash-next-w4a16-autoround/Transformers/default/1"
+  ],
+  "docker": "gcr.io/kaggle-private-byod/python@sha256:57e612b484cf3df5026ee4dcc3cb176974b22b2bc0937fb1e16132a8be4cb13c"
+ },
+ "machine_shape": "NvidiaRtxPro6000",
+ "n_code_cells": 11,
+ "bytes": 568776,
+ "license": "Apache 2.0 (kernel page, read 2026-10-03)",
+ "public_score": 31.47,
+ "source_commit_runtime": "34m 12s",
+ "source_votes": 299,
+ "note": "Copied from Jeroen Cottaar (+10776,-123); models: Intel W4A16 AutoRound Flash-Next + albucino drafter"
+}

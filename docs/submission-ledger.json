@@ -15,6 +15,15 @@
  },
  "submissions": [
   {
+   "submission_id": 56691513,
+   "date_utc": "2026-09-30T00:12:39.02Z",
+   "status": "pending",
+   "public_score": 3.8,
+   "total_bytes": 0,
+   "description": "SCOTT BYTE COPY DRAW (2026-09-30; draw #1 = 56623352 3.59) arc3-absorb-scott v1 [BYTE-IDENTICAL copy of scottlegrand/taaf-flashnext-sheetu12b-0922 (Apache 2.0; his hidden 5.19; code-cell sha 16cee922; same keithtyser datasets + Flash-Next NVFP4 model as our base, his docker digest, profile kv5-bf16-mtp3-c16-cg32-ctx16k; agentfix F1 history images dropped, F3 lenient world-model parser + no wipe on game_over, F4 yield bookkeeping, F7 effect ledger, F13 animation frames, refusal/stall handlers)]. WHY: research round 2026-09-27 (docs/research-2026-09-27/SYNTHESIS-2026-09-27.md): a memory-blind read of our 75 transcripts ranked exactly these harness fixes first (label-parser bug verified at tool_agent.py:240; refusal loops 212 min in 4 games; memory wiped on death); his public-25 commit run reads 43 lv at 42 calls/game vs our base 34-40. Track D absorption path (absorb_kernel.py stage/verify). READING RULE (pre-registered): ERROR = his regime does not survive the scored box; >= 4.5 = keeps the stack as the new base family (his 5.19 reproduced within a draw); 3.6-4.5 = in band with his draw, bank as draw #1 of the family; < 3.6 = below his family, read the commit log before a second draw. Ahmed's go 2026-09-27.",
+   "notes": "auto-appended by submit_gated.py | SCORED 3.80 (09-30): Scott family n=3 (3.59/3.87/3.80) mean 3.75 vs yield900 n=10 mean 3.20."
+  },
+  {
    "submission_id": 56657883,
    "date_utc": "2026-09-29T00:57:39.227Z",
    "status": "pending",
