@@ -15,6 +15,24 @@
  },
  "submissions": [
   {
+   "submission_id": 56809701,
+   "date_utc": "2026-10-04T00:12:14.047Z",
+   "status": "pending",
+   "public_score": 30.51,
+   "total_bytes": 0,
+   "description": "FRANZEN M2 BYTE COPY DRAW (2026-10-04) arc3-absorb-franzen v1 [BYTE-IDENTICAL copy of dfranzen/arc-agi-3-milestone-2-solution (Apache 2.0; code-cell sha 56832b59; harness patch on Tufa duck-harness 7652836; Intel W4A16 AutoRound Flash-Next + albucino MTP drafter; Pennyroyal SGLang v2.5.3)]. WHY: Track D absorption; single-submission copies of this release read mean 27.4 sd 2.7 (n=35, digest docs/research-2026-10-03/RELEASES-digest.md); the endgame selects by family MEAN, so the copy needs >= 3 draws on our account. READING RULE: 22-33 in band, banked into the family mean; ERROR or < 20 = read the commit log before the next draw; no lever verdict. Ahmed's go 2026-10-03.",
+   "notes": "auto-appended by submit_gated.py | SCORED 30.51 (10-04): Franzen copy draw #2; family n=2 mean 29.4."
+  },
+  {
+   "submission_id": 56793737,
+   "date_utc": "2026-10-03T08:37:43.13Z",
+   "status": "pending",
+   "public_score": 28.24,
+   "total_bytes": 0,
+   "description": "FRANZEN M2 BYTE COPY DRAW #1 (2026-10-03) arc3-absorb-franzen v1 [BYTE-IDENTICAL copy of dfranzen/arc-agi-3-milestone-2-solution (Apache 2.0; his public 31.47; code-cell sha 56832b59; harness patch on Tufa duck-harness 7652836; Intel W4A16 AutoRound Flash-Next + albucino MTP drafter; Pennyroyal SGLang v2.5.3; his datasets + models mounted unchanged)]. WHY: Track D absorption (docs/TRACK-D-absorption-checklist.md): the three M2 releases landed 09-30; ~40 teams read 32-36 with copies; our best is 3.87. License + regime + attest recorded in submission/_absorb_arc3-absorb-franzen/ATTEST.json. READING RULE (pre-registered): ERROR = the copy does not survive the scored box on our account (read the commit log); 28-36 = reproduces his family (bank as draw #1; select by mean over >= 3 draws); < 25 = read the commit log before a second draw. Ahmed's go 2026-10-03.",
+   "notes": "auto-appended by submit_gated.py | SCORED 28.24 (10-03): Franzen copy draw #1, reproduces his family (single-draw copies mean 27.4 sd 2.7)."
+  },
+  {
    "submission_id": 56691513,
    "date_utc": "2026-09-30T00:12:39.02Z",
    "status": "pending",
