@@ -91,11 +91,47 @@ def encode(rec):
 
 t0 = time.time()
 PREF = CFG.get("objective") == "pref"
+CHAT = CFG.get("corpus") == "fr"
+if CHAT:
+    TRAIN_PATH = _find("fr_train.jsonl"); HELD_PATH = _find("fr_heldout.jsonl"); print("DATA chat corpus", TRAIN_PATH, HELD_PATH, flush=True)
+_TK = dict(preserve_thinking=True)
+def _ntok(m):
+    t = (m.get("content") or "") + (m.get("reasoning_content") or "") + "".join(json.dumps(c["function"]["arguments"]) for c in (m.get("tool_calls") or []))
+    return len(tok(t, add_special_tokens=False)["input_ids"]) + 8
+def encode_chat(rec):
+    """OpenAI-format record (system, user/assistant/tool history, final assistant = target) -> ids, left-truncated:
+    system message + the longest suffix of the history that starts at a user message and fits CFG['seq_len']."""
+    msgs = rec["messages"]; assert msgs[-1]["role"] == "assistant" and msgs[0]["role"] == "system", rec.get("id")
+    sizes = [_ntok(m) for m in msgs]; tools = rec.get("tools")
+    budget = CFG["seq_len"] - sizes[0] - sizes[-1] - 1400            # tool schema + template overhead
+    start = len(msgs) - 1; acc = 0
+    for i in range(len(msgs) - 2, 0, -1):
+        if acc + sizes[i] > budget: break
+        acc += sizes[i]
+        if msgs[i]["role"] == "user": start = i
+    if start == len(msgs) - 1: return None                           # not even the current user turn fits
+    kept = [msgs[0]] + msgs[start:]
+    prompt = tok.apply_chat_template(kept[:-1], tools=tools, add_generation_prompt=True, tokenize=True, return_dict=False, **_TK)
+    full = tok.apply_chat_template(kept, tools=tools, add_generation_prompt=False, tokenize=True, return_dict=False, **_TK)
+    if isinstance(prompt, dict): prompt = prompt["input_ids"]
+    if isinstance(full, dict): full = full["input_ids"]
+    prompt, full = list(prompt), list(full)
+    if full[:len(prompt)] != prompt:
+        STATS["prefix_mismatch"] = STATS.get("prefix_mismatch", 0) + 1; return None
+    answer = full[len(prompt):]
+    if IM_END in answer: answer = answer[:answer.index(IM_END) + 1]
+    else: answer = answer + [IM_END]
+    ids = prompt + answer
+    return {"ids": ids, "n_prompt": len(prompt), "n_answer": len(answer), "game": rec.get("game"), "id": rec.get("id"), "kept_msgs": len(kept), "of_msgs": len(msgs)}
+STATS = {}
 if PREF:
     TRAIN_PATH = _find("pref_train.jsonl"); HELD_PATH = _find("pref_heldout.jsonl"); print("DATA pref", TRAIN_PATH, HELD_PATH, flush=True)
 train_raw = [json.loads(l) for l in TRAIN_PATH.open()]
 held_raw = [json.loads(l) for l in HELD_PATH.open()]
 rng = random.Random(CFG["seed"]); order = list(range(len(train_raw))); rng.shuffle(order)
+if CHAT:                                                             # weighted order without replacement (Efraimidis-Spirakis): deeper levels + clearing turns first
+    order = sorted(range(len(train_raw)), key=lambda i: -(rng.random() ** (1.0 / float(train_raw[i].get("weight", 1.0)))))
+    order = order[: CFG.get("max_records") or len(order)]            # a leg only consumes a few hundred long records: do not tokenise 100k-token contexts we will never reach
 SEQ_LEN = CFG["seq_len"]
 def encode_any(rec, i):
     """SFT record -> example; pref record -> {"c": example, "r": example} (None if either side is too long)."""
@@ -103,8 +139,8 @@ def encode_any(rec, i):
         c, r = encode(rec["chosen"]), encode(rec["rejected"])
         if len(c["ids"]) > SEQ_LEN or len(r["ids"]) > SEQ_LEN: return None
         return {"c": c, "r": r, "ids": c["ids"], "n_prompt": c["n_prompt"], "n_answer": c["n_answer"], "game": rec.get("game"), "idx": i}
-    e = encode(rec)
-    if len(e["ids"]) > SEQ_LEN: return None
+    e = encode_chat(rec) if CHAT else encode(rec)
+    if e is None or len(e["ids"]) > SEQ_LEN: return None
     e["idx"] = i; return e
 train, dropped = [], 0
 for i in order:
@@ -119,6 +155,7 @@ for i in hidx:
     if len(held) >= CFG["n_eval"]: break
 lens = sorted(len(e["ids"]) for e in train)
 print(f"DATA train {len(train)} kept / {dropped} dropped (> {SEQ_LEN}) | held {len(held)} | len p50 {lens[len(lens)//2]} p90 {lens[int(len(lens)*0.9)]} max {lens[-1]} | answer p50 {sorted(e['n_answer'] for e in train)[len(train)//2]} | objective {CFG.get('objective', 'sft')} | {time.time()-t0:.0f}s", flush=True)
+if CHAT: print("DATA chat stats", STATS, "| kept msgs p50", sorted(e["kept_msgs"] for e in train)[len(train)//2], "of", sorted(e["of_msgs"] for e in train)[len(train)//2], flush=True)
 ex = train[0]; print("DATA example tail:", repr(tok.decode(ex["ids"][ex["n_prompt"]:][:80])), "...", repr(tok.decode(ex["ids"][-12:])), flush=True)
 if PREF:
     rl = sorted(len(e["r"]["ids"]) for e in train); print(f"DATA rejected len p50 {rl[len(rl)//2]} max {rl[-1]} | rejected answer p50 {sorted(e['r']['n_answer'] for e in train)[len(train)//2]}", flush=True)
@@ -314,13 +351,17 @@ def main(argv=None) -> int:
     ap.add_argument("--objective", choices=("sft", "pref"), default="sft", help="pref = outcome-contrastive pairs (pref_train.jsonl), see flashnext_train/pref.py")
     ap.add_argument("--beta", type=float, default=1.0); ap.add_argument("--gamma", type=float, default=0.3)
     ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--corpus", choices=("swift", "fr"), default="swift", help="fr = chat-format records harvested from our Franzen-stack runs (fr_train.jsonl), left-truncated to seq_len")
+    ap.add_argument("--corpus-dataset", default=None, help="extra dataset owner/slug holding the corpus files")
+    ap.add_argument("--grad-accum", type=int, default=8); ap.add_argument("--warmup", type=int, default=20)
+    ap.add_argument("--max-records", type=int, default=0); ap.add_argument("--n-eval", type=int, default=0)
     a = ap.parse_args(argv)
     cfg = {"seed": 20260922, "seq_len": a.seq_len, "experts_device": a.experts_device, "wall_budget_s": a.wall_budget_s,
-           "lora_r": 8, "lora_alpha": 32, "lr": a.lr, "warmup": 20, "grad_accum": 8, "epochs": a.epochs,
-           "log_every": 5, "save_every": a.save_every, "n_eval": 16 if a.max_steps else 64, "max_steps": a.max_steps, "profile": bool(a.profile), "objective": a.objective, "beta": a.beta, "gamma": a.gamma}
+           "lora_r": 8, "lora_alpha": 32, "lr": a.lr, "warmup": a.warmup, "grad_accum": a.grad_accum, "epochs": a.epochs, "corpus": a.corpus, "max_records": a.max_records,
+           "log_every": 1 if a.grad_accum <= 2 else 5, "save_every": a.save_every, "n_eval": a.n_eval or (16 if a.max_steps else 64), "max_steps": a.max_steps, "profile": bool(a.profile), "objective": a.objective, "beta": a.beta, "gamma": a.gamma}
     SLUG = a.slug; OUT = REPO / f"submission/_fn_train/push_{SLUG}" if SLUG != SLUG_DEFAULT else REPO / "submission/_fn_train/push"
     resume_kernel = a.resume[len("kernel:"):] if a.resume and a.resume.startswith("kernel:") else None
-    datasets = KEITH_DATASETS + [CORPUS_DATASET] + ([a.resume] if a.resume and not resume_kernel else [])
+    datasets = KEITH_DATASETS + [CORPUS_DATASET] + ([a.corpus_dataset] if a.corpus_dataset else []) + ([a.resume] if a.resume and not resume_kernel else [])
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         tf.add(REPO / "src/flashnext_train", arcname="flashnext_train", filter=lambda ti: None if "__pycache__" in ti.name or ti.name.endswith("test_nvfp4.py") else ti)
