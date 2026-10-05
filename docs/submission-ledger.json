@@ -15,6 +15,15 @@
  },
  "submissions": [
   {
+   "submission_id": 56837146,
+   "date_utc": "2026-10-05T00:12:54.373Z",
+   "status": "pending",
+   "public_score": 24.55,
+   "total_bytes": 0,
+   "description": "FRANZEN M2 BYTE COPY DRAW (2026-10-05) arc3-absorb-franzen v1 [BYTE-IDENTICAL copy of dfranzen/arc-agi-3-milestone-2-solution (Apache 2.0; code-cell sha 56832b59; harness patch on Tufa duck-harness 7652836; Intel W4A16 AutoRound Flash-Next + albucino MTP drafter; Pennyroyal SGLang v2.5.3)]. WHY: Track D absorption; single-submission copies of this release read mean 27.4 sd 2.7 (n=35, digest docs/research-2026-10-03/RELEASES-digest.md); the endgame selects by family MEAN, so the copy needs >= 3 draws on our account. READING RULE: 22-33 in band, banked into the family mean; ERROR or < 20 = read the commit log before the next draw; no lever verdict. Ahmed's go 2026-10-03.",
+   "notes": "auto-appended by submit_gated.py | SCORED 24.55 (10-05): Franzen copy draw #3; family n=3 (28.24/30.51/24.55) mean 27.77 sd 3.0 — matches the single-draw copy population (27.4 sd 2.7)."
+  },
+  {
    "submission_id": 56809701,
    "date_utc": "2026-10-04T00:12:14.047Z",
    "status": "pending",
