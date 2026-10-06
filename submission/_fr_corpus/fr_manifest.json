@@ -1,0 +1,37 @@
+{
+ "runs": [
+  "20261003-kaggle-franzen-pub25-v1",
+  "20261005-kaggle-franzen-pub25-v2"
+ ],
+ "train": 2320,
+ "heldout": 731,
+ "heldout_games": [
+  "cn04",
+  "ka59",
+  "re86",
+  "sb26",
+  "tu93"
+ ],
+ "train_by_level": {
+  "1": 661,
+  "2": 460,
+  "3": 443,
+  "4": 300,
+  "5": 264,
+  "6": 98,
+  "7": 94
+ },
+ "clearing_turns": 138,
+ "prompt_tokens_p50_p90_max": [
+  68996,
+  105085,
+  118559
+ ],
+ "completion_tokens_mean": 1515,
+ "kept": 3051,
+ "reply_found_after_trim": 175,
+ "drop_uncleared_level": 1359,
+ "drop_no_reply": 50,
+ "drop_no_toolcall": 46,
+ "selection": "turns on levels this run cleared; weight 2x level>=2, 2x clearing turn; images dropped"
+}
