@@ -1,0 +1,986 @@
+- generic [ref=f4e2]:
+  - navigation "Main Kaggle page navigation" [ref=f4e3]:
+    - generic [ref=f4e5]:
+      - button "Navigation menu" [ref=f4e7] [cursor=pointer]: menu
+      - link "Skip to content" [ref=f4e8] [cursor=pointer]:
+        - /url: "#site-content"
+        - text: Skip tocontent
+      - link "Return to Kaggle home page" [ref=f4e10] [cursor=pointer]:
+        - /url: /
+    - button "Create" [ref=f4e12] [cursor=pointer]
+    - generic [ref=f4e21]:
+      - list [ref=f4e22]:
+        - listitem "Home List Item" [ref=f4e23]:
+          - link "Home" [ref=f4e25] [cursor=pointer]:
+            - /url: /
+            - generic [ref=f4e26]:
+              - generic [aria-hidden] [ref=f4e29]: explore
+              - paragraph [ref=f4e31]: Home
+        - listitem "Competitions List Item" [ref=f4e32]:
+          - link "Competitions" [ref=f4e34] [cursor=pointer]:
+            - /url: /competitions
+            - generic [ref=f4e35]:
+              - generic [aria-hidden] [ref=f4e38]: emoji_events
+              - paragraph [ref=f4e40]: Competitions
+        - listitem "Benchmarks List Item" [ref=f4e41]:
+          - link "Benchmarks" [ref=f4e43] [cursor=pointer]:
+            - /url: /benchmarks
+            - generic [ref=f4e44]:
+              - generic [aria-hidden] [ref=f4e47]: leaderboard
+              - paragraph [ref=f4e49]: Benchmarks
+        - listitem "Game Arena List Item" [ref=f4e50]:
+          - link "Game Arena" [ref=f4e52] [cursor=pointer]:
+            - /url: /game-arena
+            - generic [ref=f4e53]:
+              - generic [aria-hidden] [ref=f4e56]: smart_toy
+              - paragraph [ref=f4e58]: Game Arena
+      - list [ref=f4e59]:
+        - listitem "Data Hub List Item" [ref=f4e60]:
+          - generic [ref=f4e61]:
+            - link "Data Hub" [expanded] [ref=f4e62] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=f4e63]:
+                - generic [aria-hidden] [ref=f4e66]: code
+                - paragraph [ref=f4e68]: Data Hub
+            - button "Collapse" [ref=f4e70] [cursor=pointer]: expand_less
+      - list [ref=f4e71]:
+        - listitem "More on Kaggle List Item" [ref=f4e72]:
+          - generic [ref=f4e73]:
+            - link "More on Kaggle" [expanded] [ref=f4e74] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=f4e75]:
+                - generic [aria-hidden] [ref=f4e78]: format_list_bulleted
+                - paragraph [ref=f4e80]: More
+            - button "Collapse" [ref=f4e82] [cursor=pointer]: expand_less
+  - navigation "Main menu, search and your account" [ref=f4e84]:
+    - generic [ref=f4e85]:
+      - generic [ref=f4e89]:
+        - generic [ref=f4e90]: search
+        - textbox "Search" [ref=f4e91]
+        - group [aria-hidden]
+      - generic [ref=f4e93]:
+        - link [ref=f4e94] [cursor=pointer]:
+          - /url: /account/login?phase=startSignInTab&returnUrl=%2Fcode%2Fyocybercode%2Fthui-avo-v0
+          - button "Sign In" [ref=f4e95]
+        - link [ref=f4e97] [cursor=pointer]:
+          - /url: /account/login?phase=startRegisterTab&returnUrl=%2Fcode%2Fyocybercode%2Fthui-avo-v0
+          - button "Register" [ref=f4e98]
+  - main [ref=f4e100]:
+    - generic [ref=f4e102]:
+      - generic [ref=f4e103]: Kaggle uses cookies from Google to deliver and enhance the quality of its services and to analyze traffic.
+      - generic [ref=f4e104]:
+        - link "Learn more" [ref=f4e105] [cursor=pointer]:
+          - /url: /cookies
+        - generic [ref=f4e107] [cursor=pointer]: OK, Got it.
+    - generic [ref=f4e110]:
+      - generic [ref=f4e112]:
+        - generic [ref=f4e113]:
+          - link "yocyber-code's profile" [ref=f4e114] [cursor=pointer]:
+            - /url: /yocybercode
+            - generic "yocyber-code" [ref=f4e115]
+          - generic [ref=f4e119]:
+            - generic [ref=f4e120]: yocyber-code
+            - generic [ref=f4e122]: · 6d ago · 32 views
+          - generic [ref=f4e123]:
+            - generic [ref=f4e125]:
+              - button "Upvote" [ref=f4e126] [cursor=pointer]:
+                - generic [ref=f4e127]: arrow_drop_up
+              - button "0 votes" [ref=f4e128] [cursor=pointer]: "0"
+            - button "Copy & Edit" [disabled] [ref=f4e132]
+            - button "Download" [ref=f4e135] [cursor=pointer]:
+              - generic [aria-hidden] [ref=f4e136]: file_download
+            - button "More options for this notebook" [ref=f4e139] [cursor=pointer]: more_vert
+        - heading "thui-avo-v0" [level=1] [ref=f4e142]
+      - generic [ref=f4e144]:
+        - tablist [ref=f4e151]:
+          - tab "Notebook, 1 of 5" [selected] [ref=f4e152] [cursor=pointer]:
+            - generic [ref=f4e153]: Notebook
+          - tab "Input, 2 of 5" [ref=f4e154] [cursor=pointer]:
+            - generic [ref=f4e155]: Input
+          - tab "Output, 3 of 5" [ref=f4e156] [cursor=pointer]:
+            - generic [ref=f4e157]: Output
+          - tab "Logs, 4 of 5" [ref=f4e158] [cursor=pointer]:
+            - generic [ref=f4e159]: Logs
+          - tab "Comments (0), 5 of 5" [ref=f4e160] [cursor=pointer]:
+            - generic [ref=f4e161]: Comments (0)
+        - separator [ref=f4e163]
+      - generic [ref=f4e164]:
+        - generic [ref=f4e165]:
+          - generic [ref=f4e166]:
+            - button "Version 1 of 1" [ref=f4e167] [cursor=pointer]:
+              - generic [aria-hidden] [ref=f4e168]: history
+            - button "Collapse Sidebar" [ref=f4e170] [cursor=pointer]: chevron_right
+            - heading "Runtime" [level=2] [ref=f4e171]
+            - generic [ref=f4e172]:
+              - generic [ref=f4e173]: play_arrow
+              - paragraph [ref=f4e174]: 2h 19m 33s · GPU RTX Pro 6000
+            - generic [ref=f4e175]:
+              - button "Go to input tab" [ref=f4e176] [cursor=pointer]: Input
+              - generic [ref=f4e177]:
+                - generic [ref=f4e178]: COMPETITIONS
+                - paragraph [ref=f4e185] [cursor=pointer]: ARC Prize 2026 - ARC-AGI-3
+              - generic [ref=f4e186]:
+                - generic [ref=f4e187]: DATASETS
+                - paragraph [ref=f4e194] [cursor=pointer]: ARC3 vLLM H100 Wheelhouse V3
+                - paragraph [ref=f4e201] [cursor=pointer]: Qwen3.8-27B-FP8 HF snapshot
+                - paragraph [ref=f4e208] [cursor=pointer]: TAAF Kaggle Source Bundle
+            - heading "Tags" [level=2] [ref=f4e209]
+            - group "Tags" [ref=f4e211]:
+              - link "GPU opens in new window" [ref=f4e212] [cursor=pointer]:
+                - /url: /code?tagIds=16580-GPU
+                - generic [ref=f4e213]: GPU
+            - heading "Language" [level=2] [ref=f4e214]
+            - paragraph [ref=f4e215]: Python
+            - generic [ref=f4e220]:
+              - heading "Table of Contents" [level=2] [ref=f4e222]
+              - tablist [ref=f4e227]:
+                - tab "thui-avo-v0 (Thuitanium / Knowless Crew) — the upstream AVO bundle, unmodified, on the thui chassis, 1 of 9" [selected] [ref=f4e228] [cursor=pointer]:
+                  - generic [ref=f4e229]: thui-avo-v0 (Thuitanium / Knowless Crew) — the upstream AVO bundle, unmodified, on the thui chassis
+                - tab "1. Environment and submission mode, 2 of 9" [ref=f4e230] [cursor=pointer]:
+                  - generic [ref=f4e231]: 1. Environment and submission mode
+                - tab "2. Install the ARC runtime, 3 of 9" [ref=f4e232] [cursor=pointer]:
+                  - generic [ref=f4e233]: 2. Install the ARC runtime
+                - tab "3. Locate the source bundle, 4 of 9" [ref=f4e234] [cursor=pointer]:
+                  - generic [ref=f4e235]: 3. Locate the source bundle
+                - tab "4. Import the bundled source and run solver setup, 5 of 9" [ref=f4e236] [cursor=pointer]:
+                  - generic [ref=f4e237]: 4. Import the bundled source and run solver setup
+                - tab "5. Load the benchmark, 6 of 9" [ref=f4e238] [cursor=pointer]:
+                  - generic [ref=f4e239]: 5. Load the benchmark
+                - tab "6. Customization hook, 7 of 9" [ref=f4e240] [cursor=pointer]:
+                  - generic [ref=f4e241]: 6. Customization hook
+                - tab "7. Run the benchmark, 8 of 9" [ref=f4e242] [cursor=pointer]:
+                  - generic [ref=f4e243]: 7. Run the benchmark
+                - tab "8. Show the diagnostics, 9 of 9" [ref=f4e244] [cursor=pointer]:
+                  - generic [ref=f4e245]: 8. Show the diagnostics
+          - generic [ref=f4e247]:
+            - generic [ref=f4e252]:
+              - generic [ref=f4e253]:
+                - img "Profile picture for undefined" [ref=f4e255]
+                - generic [ref=f4e256]:
+                  - generic [ref=f4e257]: Competition Notebook
+                  - paragraph [ref=f4e258]:
+                    - link "ARC Prize 2026 - ARC-AGI-3 opens in new window" [ref=f4e259] [cursor=pointer]:
+                      - /url: /competitions/arc-prize-2026-arc-agi-3
+                      - text: ARC Prize 2026 - ARC-AGI-3
+              - generic [ref=f4e260]:
+                - generic [ref=f4e261]: Public Score
+                - paragraph [ref=f4e262]: "1.15"
+              - generic [ref=f4e263]:
+                - generic [ref=f4e264]: Best Score
+                - paragraph [ref=f4e265]:
+                  - link "1.15, V,1 opens in new window" [ref=f4e266] [cursor=pointer]:
+                    - /url: /code/yocybercode/thui-avo-v0?scriptVersionId=347495465
+                    - text: 1.15 V1
+            - iframe [ref=f4e270]:
+              - generic [ref=f5e3]:
+                - generic [ref=f5e8]:
+                  - heading "thui-avo-v0 (Thuitanium / Knowless Crew) — the upstream AVO bundle, unmodified, on the thui chassis" [level=1] [ref=f5e9]
+                  - paragraph [ref=f5e10]:
+                    - strong [ref=f5e11]:
+                      - text: This kernel swaps ONE thing against
+                      - code [ref=f5e12]: thui-v1-1
+                      - text: ": the source bundle."
+                    - code [ref=f5e13]: jakobbrggen/taaf-kaggle-source
+                    - text: (branch
+                    - code [ref=f5e14]: experiment/avo
+                    - text: ) ships
+                    - code [ref=f5e15]: avo_agent=True
+                    - text: in its own
+                    - code [ref=f5e16]: deploy_target.pkl
+                    - text: ", so the run executes Tufa's AVO agent — durable memory, inspect/plan/implement/evaluate, stagnation supervisor — exactly as they publish it. Sampler seed and the Qwen3.8-27B-FP8 model swap are inherited from"
+                    - code [ref=f5e17]: thui-v1-1
+                    - text: unchanged.
+                  - paragraph [ref=f5e18]: "Solver credit: Tufa Labs (Harold Bessis, Jeroen Cottaar, Isaiah Pressman, Andries Smit, Michal Tesnar, Stefano Viel) — executed unmodified from their attached dataset. This is a Knowless Crew / Thuitanium fork; none of their scores are ours."
+                - generic [ref=f5e23]:
+                  - heading "1. Environment and submission mode" [level=2] [ref=f5e24]
+                  - paragraph [ref=f5e25]: Detect whether this is a real competition rerun (which minimises diagnostics), set the framework's environment flags, and put the CUDA libraries on the linker path.
+                - generic [ref=f5e27]:
+                  - generic [ref=f5e28]:
+                    - generic [ref=f5e29]: "In [1]:"
+                    - generic [ref=f5e30]: "import json import os import pickle import subprocess import sys import sysconfig import time from datetime import datetime, timedelta from pathlib import Path from urllib.request import urlopen # True only inside a real competition rerun; switches diagnostics + soft deadline. TRUE_SUBMISSION = os.environ.get(\"KAGGLE_IS_COMPETITION_RERUN\", \"\").strip().lower() in {\"1\", \"true\"} NOTEBOOK_START_EPOCH = time.time() # Non-interactive matplotlib backend: diagnostics render plots with no display attached. os.environ[\"MPLBACKEND\"] = \"Agg\" # Marks the run as a (real or emulated) submission so the framework + solver can adjust. os.environ[\"TAAF_RUN_AS_SUBMISSION\"] = \"1\" if TRUE_SUBMISSION else \"0\" # In submission, disable the periodic JSON/HTML diagnostics writes and per-frame logging. os.environ[\"TAAF_MINIMAL_DIAGNOSTICS\"] = \"1\" if TRUE_SUBMISSION else \"0\" # Pin arc_agi's cached level_reset_only before its client is built (RESET keeps the level). os.environ[\"ONLY_RESET_LEVELS\"] = \"true\" # Prepend the CUDA toolkit to the linker path (it is off it on Kaggle GPU images) so the # solver's GPU libraries (e.g. vllm / torch) can link against libcuda. cuda_library_path = \"/usr/local/nvidia/lib64\" os.environ[\"LIBRARY_PATH\"] = os.pathsep.join( entry for entry in [cuda_library_path, *os.environ.get(\"LIBRARY_PATH\", \"\").split(os.pathsep)] if entry ) # Everything the run produces is written here. WORKING_DIR = Path(\"/kaggle/working\") WORKING_DIR.mkdir(parents=True, exist_ok=True) print(f\"taaf.kaggle: TRUE_SUBMISSION={TRUE_SUBMISSION}\")"
+                  - generic [ref=f5e34]: "taaf.kaggle: TRUE_SUBMISSION=False"
+                - generic [ref=f5e44]:
+                  - heading "2. Install the ARC runtime" [level=2] [ref=f5e45]
+                  - paragraph [ref=f5e46]:
+                    - text: Install
+                    - code [ref=f5e47]: arc-agi
+                    - text: from the offline competition wheelhouse (the Kaggle submission environment has no internet).
+                - generic [ref=f5e49]:
+                  - generic [ref=f5e50]:
+                    - generic [ref=f5e51]: "In [2]:"
+                    - generic [ref=f5e52]: "# Install the ARC runtime from the bundled competition wheels. # Quiet: stdout is discarded; stderr (and a non-zero exit) still surface real failures. subprocess.check_call( [ sys.executable, \"-m\", \"pip\", \"install\", \"--quiet\", \"--no-index\", \"--no-warn-conflicts\", \"--disable-pip-version-check\", \"--find-links\", \"/kaggle/input/competitions/arc-prize-2026-arc-agi-3/arc_agi_3_wheels\", \"arc-agi\", ], stdout=subprocess.DEVNULL, )"
+                  - generic [ref=f5e58]:
+                    - generic [ref=f5e59]: "Out[2]:"
+                    - generic [ref=f5e60]: "0"
+                - generic [ref=f5e66]:
+                  - heading "3. Locate the source bundle" [level=2] [ref=f5e67]
+                  - paragraph [ref=f5e68]: Find the uploaded TAAF source dataset by its marker file, and record where Kaggle mounted every attached input so setup commands and the solver can find them.
+                - generic [ref=f5e70]:
+                  - generic [ref=f5e71]:
+                    - generic [ref=f5e72]: "In [3]:"
+                    - generic [ref=f5e73]: "# Kaggle inputs attached to this notebook, plus bookkeeping paths used below. DATASET_SOURCES = [\"jakobbrggen/taaf-kaggle-source\", \"driessmit1/arc3-vllm-h100-wheelhouse-v3\", \"jakobbrggen/qwen3-8-27b-fp8-hf-snapshot\"] KERNEL_SOURCES = [] DATASET_BUNDLE_MARKER = \"taaf-kaggle-bundle.json\" SETUP_ENV_PATH = WORKING_DIR / \"taaf_setup_env.json\" # Locate the source dataset by its marker file rather than a fixed mount path. def _find_bundle_dir() -> Path: for marker in Path(\"/kaggle/input\").rglob(DATASET_BUNDLE_MARKER): return marker.parent raise RuntimeError(\"TAAF source bundle not found under /kaggle/input.\") # Kaggle mounts a dataset at /kaggle/input/<slug> or /kaggle/input/datasets/<owner>/<slug> # (depending on owner / slug collisions), so probe both and use whichever exists. Utility # scripts mount under /kaggle/usr/lib/notebooks/<owner>/<slug>. def _dataset_mount_candidates(ref: str) -> list[Path]: owner, slug = ref.split(\"/\", 1) return [Path(\"/kaggle/input\") / slug, Path(\"/kaggle/input/datasets\") / owner / slug] def _kernel_mount_candidates(ref: str) -> list[Path]: owner, slug = ref.split(\"/\", 1) return [Path(\"/kaggle/usr/lib/notebooks\") / owner / slug] def _first_existing(candidates: list[Path]) -> Path | None: return next((c for c in candidates if c.exists()), None) BUNDLE_DIR = _find_bundle_dir() print(f\"taaf.kaggle: source bundle = {BUNDLE_DIR}\") # Map each attached input to where Kaggle actually mounted it (the source bundle is index 0). kaggle_input_paths: dict[str, str] = {} for i, ref in enumerate(DATASET_SOURCES): candidates = _dataset_mount_candidates(ref) resolved = BUNDLE_DIR if i == 0 else _first_existing(candidates) kaggle_input_paths[ref] = str(resolved or candidates[0]) for ref in KERNEL_SOURCES: candidates = _kernel_mount_candidates(ref) kaggle_input_paths[ref] = str(_first_existing(candidates) or candidates[0]) # Published to setup commands and the solver via the environment: setup_env = { # JSON {ref: mount_path} so they can locate every attached dataset / utility script. \"TAAF_KAGGLE_INPUT_PATHS\": json.dumps(kaggle_input_paths, sort_keys=True), # The attached dataset refs in order (index 0 is this source bundle). \"TAAF_KAGGLE_DATASET_SOURCES\": json.dumps(DATASET_SOURCES), # The attached utility-script / kernel refs. \"TAAF_KAGGLE_KERNEL_SOURCES\": json.dumps(KERNEL_SOURCES), } os.environ.update(setup_env) SETUP_ENV_PATH.write_text(json.dumps(setup_env, indent=2, sort_keys=True) + \"\\n\") print(f\"taaf.kaggle: input paths = {setup_env['TAAF_KAGGLE_INPUT_PATHS']}\")"
+                  - generic [ref=f5e77]: "taaf.kaggle: source bundle = /kaggle/input/datasets/jakobbrggen/taaf-kaggle-source taaf.kaggle: input paths = {\"driessmit1/arc3-vllm-h100-wheelhouse-v3\": \"/kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3\", \"jakobbrggen/qwen3-8-27b-fp8-hf-snapshot\": \"/kaggle/input/datasets/jakobbrggen/qwen3-8-27b-fp8-hf-snapshot\", \"jakobbrggen/taaf-kaggle-source\": \"/kaggle/input/datasets/jakobbrggen/taaf-kaggle-source\"}"
+                - generic [ref=f5e87]:
+                  - heading "4. Import the bundled source and run solver setup" [level=2] [ref=f5e88]
+                  - paragraph [ref=f5e89]: Put the snapshotted repositories on the path (this process and any child processes), then run the solver's setup commands — installing wheels, fetching model weights, and so on.
+                - generic [ref=f5e91]:
+                  - generic [ref=f5e92]:
+                    - generic [ref=f5e93]: "In [4]:"
+                    - generic [ref=f5e94]: "import re # Each bundled repo exposes its importable tree at <repo>/src or <repo>. def _source_path_entries(bundle_dir: Path) -> list: entries = [] for repo in sorted((bundle_dir / \"src\").iterdir(), reverse=True): for candidate in (repo / \"src\", repo): if candidate.is_dir(): entries.append(candidate) return entries # Environment handed to each setup command (paths + any keys it has persisted). def _command_env() -> dict: env = os.environ.copy() # \"$PYTHON\" in a command resolves to this notebook's interpreter. env[\"PYTHON\"] = sys.executable # Absolute path to the mounted source bundle. env[\"TAAF_KAGGLE_BUNDLE_DIR\"] = str(BUNDLE_DIR) # The writable /kaggle/working directory. env[\"TAAF_KAGGLE_WORKING_DIR\"] = str(WORKING_DIR) # A command writes a JSON object here to persist env keys to later commands + the run. env[\"TAAF_KAGGLE_SETUP_ENV\"] = str(SETUP_ENV_PATH) env.update({str(k): str(v) for k, v in json.loads(SETUP_ENV_PATH.read_text()).items()}) return env # Make the bundled repos importable here (sys.path) and in child processes (.pth). source_entries = _source_path_entries(BUNDLE_DIR) for entry in source_entries: sys.path.insert(0, str(entry)) pth_path = Path(sysconfig.get_paths()[\"purelib\"]) / \"taaf_kaggle_sources.pth\" pth_path.write_text(\"\".join(f\"{entry}\\n\" for entry in source_entries)) print(f\"taaf.kaggle: wrote {pth_path} ({len(source_entries)} source roots)\") # Solver setup commands (wheels, vLLM server startup, ...) run before the benchmark loads. env = _command_env() for command in json.loads((BUNDLE_DIR / \"setup_commands.json\").read_text()): # duckv10: model swap only (R12 seam). NO output cap - v9 proved a 768-token ceiling # truncates the tool call that carries the action itself. command = ( command .replace(\"MODEL_OWNER = 'driessmit1'\", \"MODEL_OWNER = 'jakobbrggen'\") .replace( \"MODEL_SLUG = 'vrfai-qwen3-6-27b-fp8-hf-snapshot'\", \"MODEL_SLUG = 'qwen3-8-27b-fp8-hf-snapshot'\", ) .replace( \"SERVED_MODEL_NAME = 'vrfai/Qwen3.6-27B-FP8'\", \"SERVED_MODEL_NAME = 'vrfai/Qwen3.8-27B-FP8'\", ) .replace( \" 'LOCAL_ANALYZER_TEMPERATURE':\", \" 'LOCAL_ANALYZER_SEED': '20260825',\\n 'LOCAL_ANALYZER_TEMPERATURE':\", ) ) assert \"vrfai-qwen3-6-27b-fp8-hf-snapshot\" not in command, \"duckv10: model slug rewrite missed\" assert \"Qwen3.6-27B-FP8\" not in command, \"duckv10: served-name rewrite missed\" assert \"'LOCAL_ANALYZER_MAX_OUTPUT': '0'\" in command, \"duckv10: output must stay UNCAPPED\" # thui-v1-1 TEETH, in-kernel, before the benchmark starts. The seed IS this # build: if the anchor moved in a newer bundle the replace is a silent no-op and the # run would score normally while measuring nothing. assert \"'LOCAL_ANALYZER_SEED': '20260825'\" in command, ( \"thui-v1-1 TEETH FAIL: seed injection missed -- the setup_env anchor \" \"\\\" 'LOCAL_ANALYZER_TEMPERATURE':\\\" is not in this bundle's setup command\" ) assert command.count(\"'LOCAL_ANALYZER_SEED'\") == 1, ( \"thui-v1-1 TEETH FAIL: seed key injected more than once\" ) assert \"'LOCAL_ANALYZER_TEMPERATURE': '0.6'\" in command, ( \"thui-v1-1 TEETH FAIL: temperature is not 0.6 -- this arm must not touch it\" ) _ups = re.search(r\"'MULTIMODAL_UPSCALE': '([^']*)'\", command) print(f\"thui-avo-v0: upstream MULTIMODAL_UPSCALE={_ups.group(1) if _ups else 'ABSENT'} \" \"(as shipped -- deliberately not pinned to 4)\", flush=True) print(\"thui-v1-1: sampler pinned, seed=20260825, temperature untouched\", flush=True) print(f\"taaf.kaggle: setup command: {command}\", flush=True) subprocess.run(command, shell=True, check=True, cwd=WORKING_DIR, env=env) # Re-read in case the command persisted new env keys. env = _command_env() os.environ.update(env) # Honour any PYTHONPATH a setup command exported. for entry in reversed([e for e in os.environ.get(\"PYTHONPATH\", \"\").split(os.pathsep) if e]): if entry not in sys.path: sys.path.insert(0, entry)"
+                  - generic [ref=f5e98]: "taaf.kaggle: wrote /usr/local/lib/python3.12/dist-packages/taaf_kaggle_sources.pth (3 source roots) thui-avo-v0: upstream MULTIMODAL_UPSCALE=8 (as shipped -- deliberately not pinned to 4) thui-v1-1: sampler pinned, seed=20260825, temperature untouched taaf.kaggle: setup command: \"$PYTHON\" - <<'PYSETUP' import json import os import shutil import subprocess import sys import time import urllib.request from pathlib import Path WHEELHOUSE_OWNER = 'driessmit1' WHEELHOUSE_SLUG = 'arc3-vllm-h100-wheelhouse-v3' MODEL_OWNER = 'jakobbrggen' MODEL_SLUG = 'qwen3-8-27b-fp8-hf-snapshot' SERVED_MODEL_NAME = 'Qwen/Qwen3.8-27B-FP8' VLLM_HOST = '127.0.0.1' VLLM_PORT = 1234 VLLM_BASE_URL = f'http://{VLLM_HOST}:{VLLM_PORT}/v1' VLLM_MAX_MODEL_LEN = 65536 ANALYZER_CONTEXT_WINDOW = 32768 VLLM_TENSOR_PARALLEL_SIZE = 1 WORKING_DIR = Path(os.environ['TAAF_KAGGLE_WORKING_DIR']) SITE_PACKAGES = WORKING_DIR / 'vllm-site-packages' VLLM_SERVER_LOG = WORKING_DIR / 'vllm-openai-server.log' VLLM_SERVER_PID = WORKING_DIR / 'vllm-openai-server.pid' INSTALL_STAMP = SITE_PACKAGES / f'.{WHEELHOUSE_SLUG}' STAMP_TEXT = 'vllm==0.19.0 torch==2.10.0 flashinfer==0.6.6\\n' GPU_NAME_PATTERNS = {'rtx-pro-6000': ('rtx pro 6000',), 'h100': ('h100',), 'l4': ('l4',)} def taaf_kaggle_input_paths() -> dict[str, Path]: raw = os.getenv('TAAF_KAGGLE_INPUT_PATHS', '').strip() if not raw: return {} data = json.loads(raw) if not isinstance(data, dict): raise RuntimeError('TAAF_KAGGLE_INPUT_PATHS must contain a JSON object.') return {str(ref): Path(str(path)) for ref, path in data.items()} def resolve_kaggle_dataset_path(owner: str, slug: str) -> Path: mapped = taaf_kaggle_input_paths().get(f'{owner}/{slug}') if mapped is not None: return mapped for dataset_path in (Path('/kaggle/input') / slug, Path('/kaggle/input/datasets') / owner / slug): if dataset_path.exists(): return dataset_path return Path('/kaggle/input') / slug WHEELHOUSE = resolve_kaggle_dataset_path(WHEELHOUSE_OWNER, WHEELHOUSE_SLUG) MODEL_PATH = resolve_kaggle_dataset_path(MODEL_OWNER, MODEL_SLUG) def assert_expected_cuda_gpu() -> None: if not Path('/kaggle/input').exists(): return assert shutil.which('nvidia-smi'), 'CUDA GPU check failed: nvidia-smi is not available.' result = subprocess.run(['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'], capture_output=True, text=True) assert result.returncode == 0, f'nvidia-smi failed: {result.stderr.strip()}' gpu_names = [line.strip() for line in result.stdout.splitlines() if line.strip()] assert gpu_names, 'nvidia-smi did not report any CUDA GPUs.' expected_gpu_type = os.getenv('KAGGLE_GPU_TYPE', 'rtx-pro-6000').strip().lower() expected_count = os.getenv('KAGGLE_GPU_COUNT', '1') if expected_count.isdigit(): assert len(gpu_names) == int(expected_count), f'Expected {expected_count} CUDA GPU(s), found {gpu_names}' patterns = GPU_NAME_PATTERNS.get(expected_gpu_type, (expected_gpu_type.replace('-', ' '),)) mismatched = [name for name in gpu_names if not any(pattern in name.lower() for pattern in patterns)] assert not mismatched, f'Expected GPU type {expected_gpu_type!r}, found {gpu_names}' print(f'CUDA GPU check passed for {expected_gpu_type} x{expected_count}: {gpu_names}', flush=True) def vllm_env() -> dict[str, str]: env = os.environ.copy() existing = env.get('PYTHONPATH', '') env['PYTHONPATH'] = str(SITE_PACKAGES) if not existing else f'{SITE_PACKAGES}{os.pathsep}{existing}' env.update( { 'USE_TF': '0', 'TRANSFORMERS_NO_TF': '1', 'TRANSFORMERS_NO_TORCHVISION': '1', 'VLLM_NO_USAGE_STATS': '1', } ) return env def cached_install_is_usable() -> bool: if not INSTALL_STAMP.exists() or INSTALL_STAMP.read_text(encoding='utf-8') != STAMP_TEXT: return False result = subprocess.run( [sys.executable, '-c', \"import vllm, torch; print(f'Cached vLLM {vllm.__version__}, torch {torch.__version__}')\"], env=vllm_env(), text=True, ) return result.returncode == 0 def install_vllm_wheelhouse() -> None: requirements = WHEELHOUSE / 'requirements.lock' if not requirements.exists(): raise FileNotFoundError(f'Missing wheelhouse lock file: {requirements}') if cached_install_is_usable(): print(f'Using cached vLLM target install at {SITE_PACKAGES}', flush=True) return shutil.rmtree(SITE_PACKAGES, ignore_errors=True) SITE_PACKAGES.mkdir(parents=True, exist_ok=True) cmd = [ sys.executable, '-m', 'pip', 'install', '--no-index', '--find-links', str(WHEELHOUSE), '--requirement', str(requirements), '--target', str(SITE_PACKAGES), '--upgrade', '--ignore-installed', '--only-binary', ':all:', '--no-compile', '--disable-pip-version-check', '--no-warn-conflicts', ] print('Installing vLLM wheelhouse into', SITE_PACKAGES, flush=True) subprocess.run(cmd, check=True) INSTALL_STAMP.write_text(STAMP_TEXT, encoding='utf-8') def request_json(url: str, payload: dict | None = None, timeout: int = 30) -> dict: data = None if payload is None else json.dumps(payload).encode('utf-8') request = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'}) with urllib.request.urlopen(request, timeout=timeout) as response: return json.loads(response.read().decode('utf-8')) def tail_server_log(lines: int = 80) -> str: if not VLLM_SERVER_LOG.exists(): return '' return '\\n'.join(VLLM_SERVER_LOG.read_text(encoding='utf-8', errors='replace').splitlines()[-lines:]) def wait_for_vllm_server(timeout_seconds: int = 900) -> None: deadline = time.monotonic() + timeout_seconds url = f'{VLLM_BASE_URL}/models' while time.monotonic() < deadline: if VLLM_SERVER_PID.exists(): try: os.kill(int(VLLM_SERVER_PID.read_text().strip()), 0) except OSError as exc: raise RuntimeError(f'vLLM server process is not alive: {exc}\\n{tail_server_log()}') from exc try: models = request_json(url, timeout=5) print('vLLM server ready:', models, flush=True) return except Exception: time.sleep(5) raise TimeoutError(f'Timed out waiting for vLLM server at {url}.\\nLast server log lines:\\n{tail_server_log()}') def start_vllm_server() -> None: install_vllm_wheelhouse() VLLM_SERVER_LOG.parent.mkdir(parents=True, exist_ok=True) VLLM_SERVER_PID.unlink(missing_ok=True) log_handle = VLLM_SERVER_LOG.open('w', encoding='utf-8') cmd = [ sys.executable, '-m', 'vllm.entrypoints.openai.api_server', '--model', str(MODEL_PATH), '--served-model-name', SERVED_MODEL_NAME, '--host', VLLM_HOST, '--port', str(VLLM_PORT), '--tensor-parallel-size', str(VLLM_TENSOR_PARALLEL_SIZE), '--enable-auto-tool-choice', '--tool-call-parser', 'qwen3_coder', '--generation-config', 'vllm', '--enable-prefix-caching', '--default-chat-template-kwargs', '{\"preserve_thinking\": true}', '--reasoning-parser', 'qwen3', '--max-model-len', str(VLLM_MAX_MODEL_LEN), ] print('Starting vLLM OpenAI server:', ' '.join(cmd), flush=True) process = subprocess.Popen(cmd, env=vllm_env(), stdout=log_handle, stderr=subprocess.STDOUT, text=True) VLLM_SERVER_PID.write_text(str(process.pid), encoding='utf-8') wait_for_vllm_server() def run_vllm_api_smoke_test() -> None: payload = { 'model': SERVED_MODEL_NAME, 'messages': [{'role': 'user', 'content': 'Answer in one short sentence: what is 2 + 2?'}], 'temperature': 0.0, 'max_tokens': 96, 'chat_template_kwargs': {'enable_thinking': False}, } response = request_json(f'{VLLM_BASE_URL}/chat/completions', payload=payload, timeout=120) generated = response['choices'][0]['message'].get('content', '').strip() print('\\n' + '=' * 88, flush=True) print('VLLM OPENAI SERVER QWEN SMOKE TEST REAL MODEL OUTPUT', flush=True) print('Generated:', generated, flush=True) print('=' * 88 + '\\n', flush=True) print(f'vLLM wheelhouse path: {WHEELHOUSE}', flush=True) print(f'Qwen model path: {MODEL_PATH}', flush=True) assert_expected_cuda_gpu() missing = [str(path) for path in (WHEELHOUSE, MODEL_PATH) if not path.exists()] if missing: raise FileNotFoundError('Missing attached dataset path(s): ' + ', '.join(missing)) start_vllm_server() run_vllm_api_smoke_test() setup_env = { 'USE_TF': '0', 'TRANSFORMERS_NO_TF': '1', 'TRANSFORMERS_NO_TORCHVISION': '1', 'VLLM_NO_USAGE_STATS': '1', 'PYTHONPATH': str(SITE_PACKAGES) + os.pathsep + os.environ.get('PYTHONPATH', ''), 'LOCAL_ANALYZER_BASE_URL': VLLM_BASE_URL, 'OPENAI_BASE_URL': VLLM_BASE_URL, 'LOCAL_ANALYZER_PROVIDER': 'vllm', 'OPENAI_PROVIDER': 'vllm', 'LOCAL_ANALYZER_MODEL_ID': SERVED_MODEL_NAME, 'INFERENCE_ANALYZER_MODEL': SERVED_MODEL_NAME, 'LOCAL_ANALYZER_APP_NAME': 'ARC3 Agent Harness', 'LOCAL_ANALYZER_CONTEXT_WINDOW': str(ANALYZER_CONTEXT_WINDOW), 'LOCAL_ANALYZER_MAX_OUTPUT': '0', 'LOCAL_ANALYZER_TOOL_STEPS': '0', 'LOCAL_ANALYZER_TOOL_TIMEOUT': '30', 'LOCAL_ANALYZER_TOOL_OUTPUT_TOKENS': '1024', 'LOCAL_ANALYZER_YIELD_SECONDS': '60', 'LOCAL_ANALYZER_SEED': '20260825', 'LOCAL_ANALYZER_TEMPERATURE': '0.6', 'LOCAL_ANALYZER_TOP_P': '0.95', 'LOCAL_ANALYZER_TOP_K': '20', 'LOCAL_ANALYZER_ENABLE_THINKING': 'true', 'MULTIMODAL_CONTEXT': 'current_grid', 'MULTIMODAL_UPSCALE': '8', 'MULTIMODAL_GRID_LINES': '1', } setup_env_path = Path(os.environ['TAAF_KAGGLE_SETUP_ENV']) existing_setup_env = {} if setup_env_path.exists(): existing_setup_env = json.loads(setup_env_path.read_text(encoding='utf-8')) if not isinstance(existing_setup_env, dict): raise RuntimeError('TAAF_KAGGLE_SETUP_ENV must contain a JSON object.') existing_setup_env.update(setup_env) setup_env_path.write_text(json.dumps(existing_setup_env, indent=2), encoding='utf-8') PYSETUP vLLM wheelhouse path: /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3 Qwen model path: /kaggle/input/datasets/jakobbrggen/qwen3-8-27b-fp8-hf-snapshot CUDA GPU check passed for rtx-pro-6000 x1: ['NVIDIA RTX PRO 6000 Blackwell Server Edition'] Installing vLLM wheelhouse into /kaggle/working/vllm-site-packages Looking in links: /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3 Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/aiohappyeyeballs-2.6.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 1)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/aiohttp-3.13.5-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 2)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/aiosignal-1.4.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 3)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/annotated_doc-0.0.4-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 4)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/annotated_types-0.7.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 5)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/anthropic-0.97.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 6)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/anyio-4.13.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 7)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/apache_tvm_ffi-0.1.10-cp312-abi3-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 8)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/astor-0.8.1-py2.py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 9)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/attrs-26.1.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 10)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/blake3-1.0.8-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 11)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/cachetools-7.0.6-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 12)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/cbor2-6.0.1-cp312-cp312-manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 13)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/certifi-2026.4.22-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 14)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/cffi-2.0.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 15)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/charset_normalizer-3.4.7-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 16)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/click-8.3.3-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 17)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/cloudpickle-3.1.2-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 18)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/compressed_tensors-0.14.0.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 19)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/cryptography-47.0.0-cp311-abi3-manylinux_2_34_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 20)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/cuda_bindings-12.9.4-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 21)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/cuda_pathfinder-1.5.4-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 22)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/cuda_python-12.9.4-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 23)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/depyf-0.20.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 24)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/dill-0.4.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 25)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/diskcache-5.6.3-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 26)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/distro-1.9.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 27)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/dnspython-2.8.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 28)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/docstring_parser-0.18.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 29)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/einops-0.8.2-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 30)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/email_validator-2.3.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 31)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/fastapi_cli-0.0.24-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 32)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/fastapi_cloud_cli-0.17.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 33)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/fastapi-0.136.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 34)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/fastar-0.11.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 35)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/filelock-3.29.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 36)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/flashinfer_cubin-0.6.6-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 37)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/flashinfer_python-0.6.6-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 38)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/frozenlist-1.8.0-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 39)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/fsspec-2026.4.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 40)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/gguf-0.18.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 41)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/googleapis_common_protos-1.74.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 42)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/grpcio-1.80.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 43)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/h11-0.16.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 44)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/hf_xet-1.4.3-cp37-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 45)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/httpcore-1.0.9-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 46)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/httptools-0.7.1-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 47)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/httpx_sse-0.4.3-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 48)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/httpx-0.28.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 49)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/huggingface_hub-0.36.2-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 50)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/idna-3.13-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 51)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/ijson-3.5.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 52)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/importlib_metadata-8.7.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 53)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/interegular-0.3.3-py37-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 54)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/jinja2-3.1.6-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 55)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/jiter-0.14.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 56)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/jmespath-1.1.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 57)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/jsonschema_specifications-2025.9.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 58)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/jsonschema-4.26.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 59)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/lark-1.2.2-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 60)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/llguidance-1.3.0-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 61)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/llvmlite-0.44.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 62)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/lm_format_enforcer-0.11.3-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 63)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/loguru-0.7.3-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 64)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/markdown_it_py-4.0.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 65)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/markupsafe-3.0.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 66)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/mcp-1.27.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 67)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/mdurl-0.1.2-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 68)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/mistral_common-1.11.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 69)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/model_hosting_container_standards-0.1.14-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 70)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/mpmath-1.3.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 71)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/msgspec-0.21.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 72)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/multidict-6.7.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 73)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/networkx-3.6.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 74)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/ninja-1.13.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 75)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/numba-0.61.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 76)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/numpy-2.2.6-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 77)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_cublas_cu12-12.8.4.1-py3-none-manylinux_2_27_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 78)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_cuda_cupti_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 79)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_cuda_nvrtc_cu12-12.8.93-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 80)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_cuda_runtime_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 81)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_cudnn_cu12-9.10.2.21-py3-none-manylinux_2_27_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 82)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_cudnn_frontend-1.18.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 83)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_cufft_cu12-11.3.3.83-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 84)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_cufile_cu12-1.13.1.3-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 85)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_curand_cu12-10.3.9.90-py3-none-manylinux_2_27_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 86)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_cusolver_cu12-11.7.3.90-py3-none-manylinux_2_27_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 87)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_cusparse_cu12-12.5.8.93-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 88)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_cusparselt_cu12-0.7.1-py3-none-manylinux2014_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 89)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_cutlass_dsl_libs_base-4.5.0.dev0-cp312-cp312-manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 90)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_cutlass_dsl-4.5.0.dev0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 91)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_ml_py-13.595.45-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 92)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_nccl_cu12-2.27.5-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 93)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_nvjitlink_cu12-12.8.93-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 94)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_nvshmem_cu12-3.4.5-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 95)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/nvidia_nvtx_cu12-12.8.90-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 96)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/openai_harmony-0.0.8-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 97)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/openai-2.33.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 98)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/opencv_python_headless-4.13.0.92-cp37-abi3-manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 99)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/opentelemetry_api-1.41.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 100)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/opentelemetry_exporter_otlp_proto_common-1.41.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 101)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/opentelemetry_exporter_otlp_proto_grpc-1.41.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 102)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/opentelemetry_exporter_otlp_proto_http-1.41.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 103)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/opentelemetry_exporter_otlp-1.41.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 104)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/opentelemetry_proto-1.41.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 105)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/opentelemetry_sdk-1.41.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 106)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/opentelemetry_semantic_conventions_ai-0.5.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 107)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/opentelemetry_semantic_conventions-0.62b1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 108)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/outlines_core-0.2.11-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 109)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/packaging-26.2-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 110)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/partial_json_parser-0.2.1.1.post7-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 111)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/pillow-12.2.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 112)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/prometheus_client-0.25.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 113)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/prometheus_fastapi_instrumentator-7.1.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 114)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/propcache-0.4.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 115)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/protobuf-6.33.6-cp39-abi3-manylinux2014_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 116)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/psutil-7.2.2-cp36-abi3-manylinux2010_x86_64.manylinux_2_12_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 117)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/py_cpuinfo-9.0.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 118)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/pybase64-1.4.3-cp312-cp312-manylinux1_x86_64.manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_5_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 119)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/pycountry-26.2.16-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 120)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/pycparser-3.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 121)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/pydantic_core-2.46.3-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 122)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/pydantic_extra_types-2.11.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 123)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/pydantic_settings-2.14.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 124)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/pydantic-2.13.3-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 125)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/pygments-2.20.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 126)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/pyjwt-2.12.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 127)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/python_dotenv-1.2.2-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 128)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/python_json_logger-4.1.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 129)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/python_multipart-0.0.27-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 130)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/pyyaml-6.0.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 131)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/pyzmq-27.1.0-cp312-abi3-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 132)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/quack_kernels-0.4.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 133)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/referencing-0.37.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 134)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/regex-2026.4.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 135)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requests-2.33.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 136)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/rich_toolkit-0.19.7-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 137)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/rich-15.0.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 138)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/rignore-0.7.6-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 139)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/rpds_py-0.30.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 140)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/safetensors-0.7.0-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 141)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/sentencepiece-0.2.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 142)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/sentry_sdk-2.58.0-py2.py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 143)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/setproctitle-1.3.7-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 144)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/setuptools-80.10.2-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 145)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/shellingham-1.5.4-py2.py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 146)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/six-1.17.0-py2.py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 147)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/sniffio-1.3.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 148)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/sse_starlette-3.4.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 149)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/starlette-0.52.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 150)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/supervisor-4.3.0-py2.py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 151)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/sympy-1.14.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 152)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/tabulate-0.10.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 153)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/tiktoken-0.12.0-cp312-cp312-manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 154)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/tokenizers-0.22.2-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 155)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/torch_c_dlpack_ext-0.1.5-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 156)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/torch-2.10.0-3-cp312-cp312-manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 157)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/torchaudio-2.10.0-cp312-cp312-manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 158)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/torchvision-0.25.0-cp312-cp312-manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 159)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/tqdm-4.67.3-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 160)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/transformers-4.57.6-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 161)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/triton-3.6.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 162)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/typer-0.25.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 163)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/typing_extensions-4.15.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 164)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/typing_inspection-0.4.2-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 165)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/urllib3-2.6.3-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 166)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/uvicorn-0.46.0-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 167)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/uvloop-0.22.1-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 168)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/vllm-0.19.0-cp38-abi3-manylinux_2_31_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 169)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/watchfiles-1.1.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 170)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/websockets-16.0-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 171)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/xgrammar-0.1.34-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 172)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/yarl-1.23.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 173)) Processing /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/zipp-3.23.1-py3-none-any.whl (from -r /kaggle/input/datasets/driessmit1/arc3-vllm-h100-wheelhouse-v3/requirements.lock (line 174)) Installing collected packages: supervisor, py-cpuinfo, nvidia-ml-py, nvidia-cusparselt-cu12, mpmath, zipp, websockets, uvloop, urllib3, typing-extensions, triton, tqdm, tabulate, sympy, sniffio, six, shellingham, setuptools, setproctitle, sentencepiece, safetensors, rpds-py, rignore, regex, pyzmq, pyyaml, python-multipart, python-json-logger, python-dotenv, pyjwt, pygments, pycparser, pycountry, pybase64, psutil, protobuf, propcache, prometheus-client, pillow, partial-json-parser, packaging, outlines-core, nvidia-nvtx-cu12, nvidia-nvshmem-cu12, nvidia-nvjitlink-cu12, nvidia-nccl-cu12, nvidia-curand-cu12, nvidia-cufile-cu12, nvidia-cudnn-frontend, nvidia-cuda-runtime-cu12, nvidia-cuda-nvrtc-cu12, nvidia-cuda-cupti-cu12, nvidia-cublas-cu12, numpy, ninja, networkx, multidict, msgspec, mdurl, markupsafe, loguru, llvmlite, llguidance, lark, jmespath, jiter, interegular, ijson, idna, httpx-sse, httptools, hf-xet, h11, fsspec, frozenlist, flashinfer-cubin, filelock, fastar, einops, docstring-parser, dnspython, distro, diskcache, dill, cuda-pathfinder, cloudpickle, click, charset-normalizer, certifi, cbor2, cachetools, blake3, attrs, astor, annotated-types, annotated-doc, aiohappyeyeballs, yarl, uvicorn, typing-inspection, sentry-sdk, requests, referencing, pydantic-core, opentelemetry-proto, opencv-python-headless, nvidia-cusparse-cu12, nvidia-cufft-cu12, nvidia-cudnn-cu12, numba, markdown-it-py, jinja2, importlib-metadata, httpcore, grpcio, googleapis-common-protos, email-validator, depyf, cuda-bindings, cffi, apache-tvm-ffi, anyio, aiosignal, watchfiles, tiktoken, starlette, rich, pydantic, opentelemetry-exporter-otlp-proto-common, opentelemetry-api, nvidia-cusolver-cu12, jsonschema-specifications, huggingface-hub, httpx, gguf, cuda-python, cryptography, aiohttp, typer, torch, tokenizers, sse-starlette, rich-toolkit, pydantic-settings, pydantic-extra-types, prometheus-fastapi-instrumentator, opentelemetry-semantic-conventions, openai-harmony, openai, nvidia-cutlass-dsl-libs-base, lm-format-enforcer, jsonschema, fastapi, anthropic, transformers, torchvision, torchaudio, torch-c-dlpack-ext, opentelemetry-sdk, nvidia-cutlass-dsl, model-hosting-container-standards, mcp, fastapi-cloud-cli, fastapi-cli, xgrammar, quack-kernels, opentelemetry-semantic-conventions-ai, opentelemetry-exporter-otlp-proto-http, opentelemetry-exporter-otlp-proto-grpc, mistral-common, flashinfer-python, compressed-tensors, opentelemetry-exporter-otlp, vllm Successfully installed aiohappyeyeballs-2.6.1 aiohttp-3.13.5 aiosignal-1.4.0 annotated-doc-0.0.4 annotated-types-0.7.0 anthropic-0.97.0 anyio-4.13.0 apache-tvm-ffi-0.1.10 astor-0.8.1 attrs-26.1.0 blake3-1.0.8 cachetools-7.0.6 cbor2-6.0.1 certifi-2026.4.22 cffi-2.0.0 charset-normalizer-3.4.7 click-8.3.3 cloudpickle-3.1.2 compressed-tensors-0.14.0.1 cryptography-47.0.0 cuda-bindings-12.9.4 cuda-pathfinder-1.5.4 cuda-python-12.9.4 depyf-0.20.0 dill-0.4.1 diskcache-5.6.3 distro-1.9.0 dnspython-2.8.0 docstring-parser-0.18.0 einops-0.8.2 email-validator-2.3.0 fastapi-0.136.1 fastapi-cli-0.0.24 fastapi-cloud-cli-0.17.1 fastar-0.11.0 filelock-3.29.0 flashinfer-cubin-0.6.6 flashinfer-python-0.6.6 frozenlist-1.8.0 fsspec-2026.4.0 gguf-0.18.0 googleapis-common-protos-1.74.0 grpcio-1.80.0 h11-0.16.0 hf-xet-1.4.3 httpcore-1.0.9 httptools-0.7.1 httpx-0.28.1 httpx-sse-0.4.3 huggingface-hub-0.36.2 idna-3.13 ijson-3.5.0 importlib-metadata-8.7.1 interegular-0.3.3 jinja2-3.1.6 jiter-0.14.0 jmespath-1.1.0 jsonschema-4.26.0 jsonschema-specifications-2025.9.1 lark-1.2.2 llguidance-1.3.0 llvmlite-0.44.0 lm-format-enforcer-0.11.3 loguru-0.7.3 markdown-it-py-4.0.0 markupsafe-3.0.3 mcp-1.27.0 mdurl-0.1.2 mistral-common-1.11.1 model-hosting-container-standards-0.1.14 mpmath-1.3.0 msgspec-0.21.1 multidict-6.7.1 networkx-3.6.1 ninja-1.13.0 numba-0.61.2 numpy-2.2.6 nvidia-cublas-cu12-12.8.4.1 nvidia-cuda-cupti-cu12-12.8.90 nvidia-cuda-nvrtc-cu12-12.8.93 nvidia-cuda-runtime-cu12-12.8.90 nvidia-cudnn-cu12-9.10.2.21 nvidia-cudnn-frontend-1.18.0 nvidia-cufft-cu12-11.3.3.83 nvidia-cufile-cu12-1.13.1.3 nvidia-curand-cu12-10.3.9.90 nvidia-cusolver-cu12-11.7.3.90 nvidia-cusparse-cu12-12.5.8.93 nvidia-cusparselt-cu12-0.7.1 nvidia-cutlass-dsl-4.5.0.dev0 nvidia-cutlass-dsl-libs-base-4.5.0.dev0 nvidia-ml-py-13.595.45 nvidia-nccl-cu12-2.27.5 nvidia-nvjitlink-cu12-12.8.93 nvidia-nvshmem-cu12-3.4.5 nvidia-nvtx-cu12-12.8.90 openai-2.33.0 openai-harmony-0.0.8 opencv-python-headless-4.13.0.92 opentelemetry-api-1.41.1 opentelemetry-exporter-otlp-1.41.1 opentelemetry-exporter-otlp-proto-common-1.41.1 opentelemetry-exporter-otlp-proto-grpc-1.41.1 opentelemetry-exporter-otlp-proto-http-1.41.1 opentelemetry-proto-1.41.1 opentelemetry-sdk-1.41.1 opentelemetry-semantic-conventions-0.62b1 opentelemetry-semantic-conventions-ai-0.5.1 outlines-core-0.2.11 packaging-26.2 partial-json-parser-0.2.1.1.post7 pillow-12.2.0 prometheus-client-0.25.0 prometheus-fastapi-instrumentator-7.1.0 propcache-0.4.1 protobuf-6.33.6 psutil-7.2.2 py-cpuinfo-9.0.0 pybase64-1.4.3 pycountry-26.2.16 pycparser-3.0 pydantic-2.13.3 pydantic-core-2.46.3 pydantic-extra-types-2.11.1 pydantic-settings-2.14.0 pygments-2.20.0 pyjwt-2.12.1 python-dotenv-1.2.2 python-json-logger-4.1.0 python-multipart-0.0.27 pyyaml-6.0.3 pyzmq-27.1.0 quack-kernels-0.4.1 referencing-0.37.0 regex-2026.4.4 requests-2.33.1 rich-15.0.0 rich-toolkit-0.19.7 rignore-0.7.6 rpds-py-0.30.0 safetensors-0.7.0 sentencepiece-0.2.1 sentry-sdk-2.58.0 setproctitle-1.3.7 setuptools-80.10.2 shellingham-1.5.4 six-1.17.0 sniffio-1.3.1 sse-starlette-3.4.1 starlette-0.52.1 supervisor-4.3.0 sympy-1.14.0 tabulate-0.10.0 tiktoken-0.12.0 tokenizers-0.22.2 torch-2.10.0 torch-c-dlpack-ext-0.1.5 torchaudio-2.10.0 torchvision-0.25.0 tqdm-4.67.3 transformers-4.57.6 triton-3.6.0 typer-0.25.1 typing-extensions-4.15.0 typing-inspection-0.4.2 urllib3-2.6.3 uvicorn-0.46.0 uvloop-0.22.1 vllm-0.19.0 watchfiles-1.1.1 websockets-16.0 xgrammar-0.1.34 yarl-1.23.0 zipp-3.23.1 Starting vLLM OpenAI server: /usr/bin/python3 -m vllm.entrypoints.openai.api_server --model /kaggle/input/datasets/jakobbrggen/qwen3-8-27b-fp8-hf-snapshot --served-model-name Qwen/Qwen3.8-27B-FP8 --host 127.0.0.1 --port 1234 --tensor-parallel-size 1 --enable-auto-tool-choice --tool-call-parser qwen3_coder --generation-config vllm --enable-prefix-caching --default-chat-template-kwargs {\"preserve_thinking\": true} --reasoning-parser qwen3 --max-model-len 65536 vLLM server ready: {'object': 'list', 'data': [{'id': 'Qwen/Qwen3.8-27B-FP8', 'object': 'model', 'created': 1788626214, 'owned_by': 'vllm', 'root': '/kaggle/input/datasets/jakobbrggen/qwen3-8-27b-fp8-hf-snapshot', 'parent': None, 'max_model_len': 65536, 'permission': [{'id': 'modelperm-9f7b622e90948c6c', 'object': 'model_permission', 'created': 1788626214, 'allow_create_engine': False, 'allow_sampling': True, 'allow_logprobs': True, 'allow_search_indices': False, 'allow_view': True, 'allow_fine_tuning': False, 'organization': '*', 'group': None, 'is_blocking': False}]}]} ======================================================================================== VLLM OPENAI SERVER QWEN SMOKE TEST REAL MODEL OUTPUT Generated: 2 + 2 equals 4. ========================================================================================"
+                - generic [ref=f5e108]:
+                  - heading "5. Load the benchmark" [level=2] [ref=f5e109]
+                  - paragraph [ref=f5e110]: Unpickle the deployment target and the benchmark, stamping the real submission state onto the target and pointing the benchmark's outputs at the Kaggle working directory.
+                - generic [ref=f5e113]:
+                  - generic [ref=f5e114]: "In [5]:"
+                  - generic [ref=f5e115]: "# Restore the deployment target and record the real submission state on it. with open(BUNDLE_DIR / \"deploy_target.pkl\", \"rb\") as file: target = pickle.load(file) target.actual_run_as_submission = TRUE_SUBMISSION target.is_competition_rerun = TRUE_SUBMISSION # Restore the benchmark and point its outputs at the Kaggle working dir. with open(BUNDLE_DIR / \"benchmark_initial.pkl\", \"rb\") as file: bm = pickle.load(file) bm.job_dir = WORKING_DIR"
+                - generic [ref=f5e123]:
+                  - heading "6. Customization hook" [level=2] [ref=f5e124]
+                  - paragraph [ref=f5e125]:
+                    - text: "Optional: tweak"
+                    - code [ref=f5e126]: bm
+                    - text: ","
+                    - code [ref=f5e127]: bm.games
+                    - text: ", or"
+                    - code [ref=f5e128]: bm.solver
+                    - text: here before the run starts — the safe place for one-off experiments once the deployed bundle has loaded.
+                - generic [ref=f5e130]:
+                  - generic [ref=f5e131]:
+                    - generic [ref=f5e132]: "In [6]:"
+                    - generic [ref=f5e133]: "# === per-request usage probe: completion_tokens + finish_reason + wall time === # Runs after `bm`/`bm.solver` are unpickled (cell 10) and before `bm.run(...)` (cell 14), # so every ToolAgent built during the run is already wrapped -- the analyzer is # constructed per game inside bm.run (solver.py:1339 _make_analyzer). # # NOT `bm.solver.save_request_logs = True`: that flag writes the full message list on # both the request and the response event (~150-215 MB for this run) and never writes # `usage`, which is the one field that can place an output-token cap. duckv9 capped at # 768 without that distribution and scored 0.22 (finish_reason `length` 704 against # `tool_calls` 68). See docs/audit/2026-08-23-request-usage-probe.md. from inference.agent import tool_agent \"\"\"Per-request usage probe for the duck harness — the cell-12 payload. WHY THIS EXISTS, and why it is not `save_request_logs=True`. The harness already has a per-request logger. `HarnessSolver.save_request_logs` (`solver.py:885`) flows to `ToolAgent` (`solver.py:1350`) and gates two `_append_request_snapshot` calls (`tool_agent.py:2195` and `:2208`). Setting `bm.solver.save_request_logs = True` in cell 14 works — the analyzer is built per game inside `bm.run()` (`solver.py:1339 _make_analyzer`), so the flag is read after cell 12 and after cell 14's assignments. It records the wrong thing for the question in front of us. `_append_request_snapshot` (`tool_agent.py:929-965`) writes `messages` + `tools` + `finish_reason` + `analysis_step` + `action` + `request_index_within_turn`. It does **not** write `usage`, even though the caller holds it — `result.usage` is passed to `_accumulate_usage_tokens` on the line between the two snapshot calls (`:2207`) and then dropped. And it writes the full message list on BOTH the request and the response event, so the response row costs ~60-90 KB to carry one string. At 1,201 requests × 2 events that is roughly 150-215 MB to obtain 1,201 values of `finish_reason`. The open question is where to place an output-token cap. `duckv9` capped at 768 and scored 0.22 (`finish_reason` `length` 704 against `tool_calls` 68 — the cap truncated the tool call carrying the action). `duckv10` runs uncapped at a mean 2,211 output tokens per request. So we know 91% of requests want more than 768 tokens and nothing about the shape above it. Placing a safe cap needs the **distribution**, which means `completion_tokens` per request. That is what this file records, at about 200 bytes per request instead of 150 KB. ⚠️ ANSWERED — and the 91% above is the PRIOR this probe was built to test, not a result. Measured, the share is **68.4%**. The whole paragraph is left standing on purpose: it is the reason the probe exists, and overwriting an assumption with its answer deletes the record of what was assumed. Read `notes/R35-usage-distribution.md` for what the run actually found — §\"Two corrections to what was assumed when the probe was written\" (`:50-51`) carries this correction in the author's own words, and the section above it kills the cap idea structurally: the distribution has **no fat tail**, so every cap that saves meaningfully cuts the body. A cap at 8,192 saves 0.98% of output; at 12,288 it saves nothing at all. WHAT IT RECORDS — one JSONL row per request, written next to the run's other artifacts using the harness's own path convention (`<game>_usage.jsonl`): game, action, req_in_turn, wall_s, prompt_tokens, completion_tokens, total_tokens, finish_reason `req_in_turn` is maintained here rather than read from the harness, because the counter the harness keeps (`turn_count`) is a local in `analyze()`. WHAT IT ANSWERS - the output-token distribution, hence a cap that trims the tail without truncating the median (`duckv9`'s failure mode); - requests per turn, and how that moves if `LOCAL_ANALYZER_YIELD_SECONDS` changes — the tie-breaker for whether raising the yield budget buys anything at all; - measured per-request wall time per game, against the 164 s the vLLM log implies. CONSTRAINTS - stdlib only, no project imports beyond `inference.agent.tool_agent`, no top-level side effects — `install()` must be called explicitly. The notebook build step embeds this file's source into cell 12 and appends the `install(...)` call, the way duckmod splices `duck_tools.py`. - **fail-open, always.** This is instrument code riding on a run that costs a GPU slot. Every hook swallows its own exceptions and the probe disables itself rather than letting a logging bug end a game. - bounded: `MAX_ROWS_PER_GAME` caps output so a pathological loop cannot fill the disk. \"\"\" import json import time MAX_ROWS_PER_GAME = 2000 _state = {\"installed\": False, \"orig_analyze\": None, \"orig_chat\": None, \"disabled\": False} def _usage_path(tool_agent, state_path): \"\"\"Per-game JSONL path, using the harness's own artifact-location convention. Falls back to a sibling of the state file if the private resolver is not where we expect it — a bundle refresh may move it, and a moved resolver must not end a run. \"\"\" try: return tool_agent._resolve_named_run_artifact( state_path, default_name=\"request_usage.jsonl\", per_game_suffix=\"_usage.jsonl\" ) except Exception: return state_path.parent / (state_path.stem + \"_usage.jsonl\") def _as_int(value): try: return max(0, int(value)) except (TypeError, ValueError): return None def install(tool_agent, *, max_rows=MAX_ROWS_PER_GAME): \"\"\"Wrap ToolAgent.analyze and ToolAgent._chat_completion. Idempotent. `tool_agent` is the module (or any object exposing `ToolAgent`), passed in rather than imported so this file is testable against a stub without the harness installed. \"\"\" if _state[\"installed\"]: return False agent_cls = tool_agent.ToolAgent orig_analyze = agent_cls.analyze orig_chat = agent_cls._chat_completion def analyze(self, state_path, action_num, *args, **kwargs): # Establishes the per-turn context the _chat_completion wrapper stamps onto rows. # A turn is one analyze() call; requests within it are numbered from 1. try: self._probe_path = _usage_path(tool_agent, state_path) self._probe_action = action_num self._probe_req = 0 except Exception: self._probe_path = None return orig_analyze(self, state_path, action_num, *args, **kwargs) def _chat_completion(self, messages, **kwargs): started = time.monotonic() try: result = orig_chat(self, messages, **kwargs) except Exception as exc: _record(self, started, None, type(exc).__name__, max_rows) raise _record(self, started, result, None, max_rows) return result agent_cls.analyze = analyze agent_cls._chat_completion = _chat_completion _state.update(installed=True, orig_analyze=orig_analyze, orig_chat=orig_chat) return True def _record(agent, started, result, exception_name, max_rows): \"\"\"Append one row. Never raises; on any failure the probe turns itself off.\"\"\" if _state[\"disabled\"]: return try: path = getattr(agent, \"_probe_path\", None) if path is None: return count = getattr(agent, \"_probe_rows\", 0) if count >= max_rows: return agent._probe_rows = count + 1 agent._probe_req = getattr(agent, \"_probe_req\", 0) + 1 usage = getattr(result, \"usage\", None) if result is not None else None usage = usage if isinstance(usage, dict) else {} row = { \"game\": path.stem[: -len(\"_usage\")] if path.stem.endswith(\"_usage\") else path.stem, \"action\": getattr(agent, \"_probe_action\", None), \"req_in_turn\": agent._probe_req, \"wall_s\": round(time.monotonic() - started, 3), \"prompt_tokens\": _as_int(usage.get(\"prompt_tokens\")), \"completion_tokens\": _as_int(usage.get(\"completion_tokens\")), \"total_tokens\": _as_int(usage.get(\"total_tokens\")), \"finish_reason\": ( \"__exception__:\" + exception_name if exception_name else str(getattr(result, \"finish_reason\", \"\") or \"\") ), } with open(path, \"a\", encoding=\"utf-8\") as handle: handle.write(json.dumps(row, ensure_ascii=True)) handle.write(\"\\n\") except Exception: # One broken write must not cost a game. Stop trying, keep playing. _state[\"disabled\"] = True def uninstall(tool_agent): \"\"\"Restore the original methods. Exists for the tests, not for the notebook.\"\"\" if not _state[\"installed\"]: return False tool_agent.ToolAgent.analyze = _state[\"orig_analyze\"] tool_agent.ToolAgent._chat_completion = _state[\"orig_chat\"] _state.update(installed=False, orig_analyze=None, orig_chat=None, disabled=False) return True _installed = install(tool_agent) print(f\"request-usage probe installed: {_installed}\")"
+                  - generic [ref=f5e137]: "request-usage probe installed: True"
+                - generic [ref=f5e147]:
+                  - heading "7. Run the benchmark" [level=2] [ref=f5e148]
+                  - paragraph [ref=f5e149]:
+                    - text: In a real competition rerun (
+                    - code [ref=f5e150]: KAGGLE_IS_COMPETITION_RERUN
+                    - text: ), wait for the Kaggle gateway and play the
+                    - strong [ref=f5e151]: live competition Arcade
+                    - text: . Otherwise — an interactive "Save & Run" — play the competition's
+                    - strong [ref=f5e152]: bundled environment files offline
+                    - text: ", with no gateway required, so the notebook runs end-to-end without a submission. Teardown commands run afterward even if the run raises."
+                - generic [ref=f5e154]:
+                  - generic [ref=f5e155]:
+                    - generic [ref=f5e156]: "In [7]:"
+                    - generic [ref=f5e157]: "# Build the live competition game list from the gateway's available environments. def _competition_games(): import arc_agi import taaf.game_api spec = taaf.game_api.ArcadeSpec( operation_mode=arc_agi.OperationMode.COMPETITION, arc_base_url=os.environ[\"ARC_BASE_URL\"], environments_dir=\"\", ) arcade = arc_agi.Arcade( operation_mode=arc_agi.OperationMode.COMPETITION, arc_base_url=spec.arc_base_url, environments_dir=\"\", ) game_ids = [env_info.game_id for env_info in arcade.available_environments] if not game_ids: raise RuntimeError(\"Competition Arcade exposed zero environments.\") return [taaf.game_api.GameAPI(env_name=game_id, arcade_spec=spec) for game_id in game_ids] # Build the offline game list from the competition's bundled environment files. def _offline_games(env_dir: str): import arc_agi import taaf.game_api spec = taaf.game_api.ArcadeSpec(operation_mode=arc_agi.OperationMode.OFFLINE, environments_dir=env_dir) arcade = arc_agi.Arcade(operation_mode=arc_agi.OperationMode.OFFLINE, environments_dir=env_dir) game_ids = [env_info.game_id for env_info in arcade.available_environments] if not game_ids: raise RuntimeError(f\"No offline environments found under {env_dir}.\") return [taaf.game_api.GameAPI(env_name=game_id, arcade_spec=spec) for game_id in game_ids] # The gateway can take a while to come up; poll until it answers. def _wait_for_gateway(base_url: str, timeout_s: float = 600.0) -> None: deadline = time.monotonic() + timeout_s last_error = \"\" while time.monotonic() < deadline: try: with urlopen(f\"{base_url}api/games\", timeout=10) as response: if response.status < 500: return except Exception as exc: last_error = repr(exc) time.sleep(5) raise RuntimeError(f\"Kaggle gateway did not become ready: {last_error}\") # Print the run preamble and persist the launcher's git status for diagnostics. print((BUNDLE_DIR / \"preamble.txt\").read_text()) (WORKING_DIR / \"git_status.txt\").write_text((BUNDLE_DIR / \"git_status.txt\").read_text()) # arc_agi reads RECORDINGS_DIR and ARC_API_KEY from env (ArcadeSpec carries neither); operation # mode, environments dir, and base url are all passed explicitly via the spec, so no env is needed. os.environ.setdefault(\"RECORDINGS_DIR\", str(WORKING_DIR / \"server_recording\")) if TRUE_SUBMISSION: # Real submission: play the live competition Arcade served by the Kaggle gateway. os.environ.setdefault(\"ARC_API_KEY\", \"test-key-123\") os.environ.setdefault(\"ARC_BASE_URL\", \"http://gateway:8001/\") # The gateway boots asynchronously; wait before swapping in its game list. _wait_for_gateway(os.environ[\"ARC_BASE_URL\"]) bm.games = _competition_games() else: # Interactive run: play the bundled competition environments offline (no gateway). # The competition's environment files ship alongside the wheelhouse in the competition dataset. competition_env_files = str(Path(\"/kaggle/input/competitions/arc-prize-2026-arc-agi-3/arc_agi_3_wheels\").parent / \"environment_files\") bm.games = _offline_games(competition_env_files) bm.n_passes = 1 bm.game_weights = None # Outside a real submission, stop ~10 min before the wall-clock budget for a graceful exit. soft_end = None if not TRUE_SUBMISSION: budget = float(getattr(target, \"max_runtime_s\", 0.0) or 0.0) if budget > 0: soft_end = datetime.fromtimestamp(NOTEBOOK_START_EPOCH) + timedelta(seconds=budget - min(600.0, budget / 2)) # Play the benchmark; teardown commands run even if the run raises. try: await bm.run(soft_end_time=soft_end, runtime_environment=target, minimal_diagnostics=TRUE_SUBMISSION) if not TRUE_SUBMISSION: # An offline run isn't scored, but Kaggle still expects a submission.parquet output. import pandas as pd pd.DataFrame( [[\"1_0\", \"1\", True, 1]], columns=[\"row_id\", \"game_id\", \"end_of_game\", \"score\"], ).to_parquet(WORKING_DIR / \"submission.parquet\", index=False) finally: for command in json.loads((BUNDLE_DIR / \"teardown_commands.json\").read_text()): print(f\"taaf.kaggle: teardown command: {command}\", flush=True) subprocess.run(command, shell=True, check=False, cwd=WORKING_DIR, env=_command_env())"
+                  - generic [ref=f5e162]:
+                    - generic [ref=f5e163]: "benchmark.label : avo-kaggle benchmark.solver: HarnessSolver(label='duck-harness', runtime_environment=None, job_dir=None, soft_end_time=None, minimal_diagnostics=False, model='local', analyzer_timeout=900.0, max_actions_per_game=None, max_runtime_s_per_game=7920.0, concurrency=28, save_request_logs=False, hard_noop_guard=True, animation_awareness=True, animation_retrieval=False, avo_agent=True, start_local_server=False, local_server_config='', local_server_api_key_file='', local_server_repo_dir='/Users/jakobbruggen/Desktop/duck-harness/.claude/worktrees/bridge-cse_017EBxTfDsDv8V91L8tG8f8Y/ARC3-Inference', local_server_port=None, local_server_tensor_parallel_size=None, local_server_count=1, cancel_drain_timeout_s=120.0) benchmark.passes: 1 benchmark.games : 25 git status: ARC3-Inference 74ff3df clean experiment/avo-v2 exp: pin the kaggle-avo arm to the control run's model and … tufa-arc-agi-framework 74ff3df clean experiment/avo-v2 exp: pin the kaggle-avo arm to the control run's model and … HarnessSolver effective flags: ARC3_HARD_NOOP_GUARD=True ARC3_ANIMATION_AWARENESS=True ARC3_ANIMATION_RETRIEVAL=False ARC3_AVO_AGENT=True MULTIMODAL_CONTEXT=current_grid MULTIMODAL_UPSCALE=8 MULTIMODAL_GRID_LINES=True ARC3_MODEL_DATASET_SOURCE=jakobbrggen/qwen3-8-27b-fp8-hf-snapshot ARC3_SERVED_MODEL_NAME=Qwen/Qwen3.8-27B-FP8 ARC3_TOOL_CALL_PARSER=qwen3_coder ARC3_REASONING_PARSER=qwen3 ARC3_AVO_SETTINGS={'stagnation_turns': 3, 'unrewarded_turns': 12, 'escalation_interventions': 3, 'max_facts': 24, 'max_rules': 16, 'max_failures': 16, 'exploit_deadline': 0.6, 'phased_loop': True} benchmark: regenerated diagnostics in /kaggle/working in 2.47s benchmark: avo-kaggle solver: duck-harness games: 25 passes: 1 runs: 25 (won: 0) started: 2026-09-05 16:37:18 ended: in progress mean score: 0.30 median score: 0.00 total actions: 89 total tokens: 194329 generated tokens/sec: 322.09 (job wallclock) total wallclock: 10081.4s per-game (mean across passes): ar25-0c556536: score=2.78, levels=1.0/8, actions=17, tokens=7621 bp35-0a0ad940: score=0.00, levels=0.0/9, actions=1, tokens=10424 cd82-fb555c5d: score=0.00, levels=0.0/6, actions=3, tokens=9272 cn04-2fe56bfb: score=0.00, levels=0.0/6, actions=2, tokens=8330 dc22-fdcac232: score=0.00, levels=0.0/6, actions=8, tokens=9596 ft09-0d8bbf25: score=4.76, levels=1.0/6, actions=4, tokens=10114 g50t-5849a774: score=0.00, levels=0.0/7, actions=0, tokens=0 ka59-38d34dbb: score=0.00, levels=0.0/7, actions=2, tokens=7728 lf52-271a04aa: score=0.00, levels=0.0/10, actions=3, tokens=10695 lp85-305b61c3: score=0.00, levels=0.0/8, actions=3, tokens=8271 ls20-9607627b: score=0.00, levels=0.0/7, actions=2, tokens=7601 m0r0-492f87ba: score=0.00, levels=0.0/6, actions=0, tokens=0 r11l-495a7899: score=0.00, levels=0.0/6, actions=5, tokens=10887 re86-8af5384d: score=0.00, levels=0.0/8, actions=11, tokens=10031 s5i5-18d95033: score=0.00, levels=0.0/8, actions=1, tokens=7005 sb26-7fbdac44: score=0.00, levels=0.0/8, actions=3, tokens=5194 sc25-635fd71a: score=0.00, levels=0.0/6, actions=4, tokens=6119 sk48-d8078629: score=0.00, levels=0.0/8, actions=3, tokens=10427 sp80-589a99af: score=0.00, levels=0.0/6, actions=3, tokens=7808 su15-1944f8ab: score=0.00, levels=0.0/9, actions=1, tokens=2701 tn36-ef4dde99: score=0.00, levels=0.0/7, actions=4, tokens=9831 tr87-cd924810: score=0.00, levels=0.0/6, actions=2, tokens=9978 tu93-0768757b: score=0.00, levels=0.0/9, actions=1, tokens=7989 vc33-5430563c: score=0.00, levels=0.0/7, actions=2, tokens=8116 wa30-ee6fef47: score=0.00, levels=0.0/9, actions=4, tokens=8591 benchmark: regenerated diagnostics in /kaggle/working in 2.14s benchmark: avo-kaggle solver: duck-harness games: 25 passes: 1 runs: 25 (won: 0) started: 2026-09-05 16:37:18 ended: in progress mean score: 0.44 median score: 0.00 total actions: 199 total tokens: 367603 generated tokens/sec: 304.94 (job wallclock) total wallclock: 21946.3s per-game (mean across passes): ar25-0c556536: score=2.78, levels=1.0/8, actions=19, tokens=17501 bp35-0a0ad940: score=0.00, levels=0.0/9, actions=1, tokens=10424 cd82-fb555c5d: score=0.00, levels=0.0/6, actions=6, tokens=17136 cn04-2fe56bfb: score=0.00, levels=0.0/6, actions=2, tokens=8330 dc22-fdcac232: score=0.00, levels=0.0/6, actions=10, tokens=15916 ft09-0d8bbf25: score=4.76, levels=1.0/6, actions=12, tokens=14277 g50t-5849a774: score=0.00, levels=0.0/7, actions=10, tokens=17642 ka59-38d34dbb: score=0.00, levels=0.0/7, actions=6, tokens=11291 lf52-271a04aa: score=0.00, levels=0.0/10, actions=4, tokens=13679 lp85-305b61c3: score=0.00, levels=0.0/8, actions=4, tokens=13655 ls20-9607627b: score=3.57, levels=1.0/7, actions=18, tokens=16521 m0r0-492f87ba: score=0.00, levels=0.0/6, actions=0, tokens=0 r11l-495a7899: score=0.00, levels=0.0/6, actions=7, tokens=17961 re86-8af5384d: score=0.00, levels=0.0/8, actions=35, tokens=17602 s5i5-18d95033: score=0.00, levels=0.0/8, actions=3, tokens=15164 sb26-7fbdac44: score=0.00, levels=0.0/8, actions=8, tokens=18691 sc25-635fd71a: score=0.00, levels=0.0/6, actions=10, tokens=17184 sk48-d8078629: score=0.00, levels=0.0/8, actions=7, tokens=19079 sp80-589a99af: score=0.00, levels=0.0/6, actions=14, tokens=19011 su15-1944f8ab: score=0.00, levels=0.0/9, actions=3, tokens=17910 tn36-ef4dde99: score=0.00, levels=0.0/7, actions=6, tokens=13411 tr87-cd924810: score=0.00, levels=0.0/6, actions=3, tokens=19399 tu93-0768757b: score=0.00, levels=0.0/9, actions=1, tokens=7989 vc33-5430563c: score=0.00, levels=0.0/7, actions=4, tokens=13054 wa30-ee6fef47: score=0.00, levels=0.0/9, actions=6, tokens=14776 benchmark: regenerated diagnostics in /kaggle/working in 2.30s benchmark: avo-kaggle solver: duck-harness games: 25 passes: 1 runs: 25 (won: 0) started: 2026-09-05 16:37:18 ended: in progress mean score: 1.52 median score: 0.00 total actions: 411 total tokens: 586858 generated tokens/sec: 324.62 (job wallclock) total wallclock: 37349.4s per-game (mean across passes): ar25-0c556536: score=2.78, levels=1.0/8, actions=24, tokens=27290 bp35-0a0ad940: score=0.00, levels=0.0/9, actions=5, tokens=24208 cd82-fb555c5d: score=0.00, levels=0.0/6, actions=10, tokens=27795 cn04-2fe56bfb: score=4.76, levels=1.0/6, actions=14, tokens=26895 dc22-fdcac232: score=0.00, levels=0.0/6, actions=17, tokens=26520 ft09-0d8bbf25: score=14.29, levels=2.0/6, actions=13, tokens=23792 g50t-5849a774: score=0.00, levels=0.0/7, actions=11, tokens=22154 ka59-38d34dbb: score=0.00, levels=0.0/7, actions=9, tokens=26902 lf52-271a04aa: score=0.00, levels=0.0/10, actions=5, tokens=23667 lp85-305b61c3: score=2.78, levels=1.0/8, actions=9, tokens=19946 ls20-9607627b: score=3.57, levels=1.0/7, actions=104, tokens=27168 m0r0-492f87ba: score=0.00, levels=0.0/6, actions=0, tokens=0 r11l-495a7899: score=4.76, levels=1.0/6, actions=13, tokens=25450 re86-8af5384d: score=0.00, levels=0.0/8, actions=60, tokens=25693 s5i5-18d95033: score=0.00, levels=0.0/8, actions=10, tokens=27489 sb26-7fbdac44: score=2.78, levels=1.0/8, actions=16, tokens=24539 sc25-635fd71a: score=0.00, levels=0.0/6, actions=11, tokens=23444 sk48-d8078629: score=0.00, levels=0.0/8, actions=11, tokens=22129 sp80-589a99af: score=0.00, levels=0.0/6, actions=17, tokens=25919 su15-1944f8ab: score=0.00, levels=0.0/9, actions=5, tokens=23857 tn36-ef4dde99: score=0.00, levels=0.0/7, actions=8, tokens=26247 tr87-cd924810: score=0.00, levels=0.0/6, actions=3, tokens=19399 tu93-0768757b: score=2.22, levels=1.0/9, actions=24, tokens=26316 vc33-5430563c: score=0.00, levels=0.0/7, actions=6, tokens=25263 wa30-ee6fef47: score=0.00, levels=0.0/9, actions=6, tokens=14776 benchmark: regenerated diagnostics in /kaggle/working in 1.85s benchmark: avo-kaggle solver: duck-harness games: 25 passes: 1 runs: 25 (won: 0) started: 2026-09-05 16:37:18 ended: in progress mean score: 1.74 median score: 0.00 total actions: 608 total tokens: 756385 generated tokens/sec: 313.90 (job wallclock) total wallclock: 49051.9s per-game (mean across passes): ar25-0c556536: score=2.78, levels=1.0/8, actions=27, tokens=35737 bp35-0a0ad940: score=0.00, levels=0.0/9, actions=5, tokens=24208 cd82-fb555c5d: score=0.00, levels=0.0/6, actions=12, tokens=36269 cn04-2fe56bfb: score=4.76, levels=1.0/6, actions=14, tokens=26895 dc22-fdcac232: score=0.00, levels=0.0/6, actions=32, tokens=34073 ft09-0d8bbf25: score=14.29, levels=2.0/6, actions=23, tokens=34456 g50t-5849a774: score=0.00, levels=0.0/7, actions=12, tokens=34081 ka59-38d34dbb: score=0.00, levels=0.0/7, actions=19, tokens=35757 lf52-271a04aa: score=0.00, levels=0.0/10, actions=8, tokens=35667 lp85-305b61c3: score=2.78, levels=1.0/8, actions=9, tokens=19946 ls20-9607627b: score=3.57, levels=1.0/7, actions=209, tokens=34251 m0r0-492f87ba: score=0.00, levels=0.0/6, actions=0, tokens=0 r11l-495a7899: score=4.76, levels=1.0/6, actions=16, tokens=33652 re86-8af5384d: score=0.00, levels=0.0/8, actions=61, tokens=36029 s5i5-18d95033: score=2.78, levels=1.0/8, actions=17, tokens=36252 sb26-7fbdac44: score=2.78, levels=1.0/8, actions=31, tokens=33001 sc25-635fd71a: score=0.00, levels=0.0/6, actions=12, tokens=31558 sk48-d8078629: score=0.00, levels=0.0/8, actions=11, tokens=22129 sp80-589a99af: score=0.00, levels=0.0/6, actions=27, tokens=35669 su15-1944f8ab: score=0.00, levels=0.0/9, actions=6, tokens=34618 tn36-ef4dde99: score=0.00, levels=0.0/7, actions=9, tokens=31690 tr87-cd924810: score=0.00, levels=0.0/6, actions=3, tokens=19399 tu93-0768757b: score=2.22, levels=1.0/9, actions=24, tokens=26316 vc33-5430563c: score=2.73, levels=1.0/7, actions=9, tokens=35613 wa30-ee6fef47: score=0.00, levels=0.0/9, actions=12, tokens=29119"
+                    - generic [ref=f5e167]: "analyzer request failed at action 10: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=900.0)"
+                    - generic [ref=f5e171]: "benchmark: regenerated diagnostics in /kaggle/working in 1.66s benchmark: avo-kaggle solver: duck-harness games: 25 passes: 1 runs: 25 (won: 0) started: 2026-09-05 16:37:18 ended: in progress mean score: 2.67 median score: 0.00 total actions: 866 total tokens: 913669 generated tokens/sec: 303.41 (job wallclock) total wallclock: 59759.1s per-game (mean across passes): ar25-0c556536: score=2.78, levels=1.0/8, actions=27, tokens=35737 bp35-0a0ad940: score=0.00, levels=0.0/9, actions=8, tokens=39545 cd82-fb555c5d: score=0.00, levels=0.0/6, actions=18, tokens=44246 cn04-2fe56bfb: score=4.76, levels=1.0/6, actions=15, tokens=42716 dc22-fdcac232: score=0.00, levels=0.0/6, actions=32, tokens=34073 ft09-0d8bbf25: score=26.07, levels=3.0/6, actions=41, tokens=42283 g50t-5849a774: score=0.00, levels=0.0/7, actions=32, tokens=43936 ka59-38d34dbb: score=0.00, levels=0.0/7, actions=20, tokens=42069 lf52-271a04aa: score=0.00, levels=0.0/10, actions=8, tokens=35667 lp85-305b61c3: score=2.78, levels=1.0/8, actions=9, tokens=19946 ls20-9607627b: score=3.57, levels=1.0/7, actions=357, tokens=43695 m0r0-492f87ba: score=0.00, levels=0.0/6, actions=0, tokens=0 r11l-495a7899: score=4.76, levels=1.0/6, actions=17, tokens=45025 re86-8af5384d: score=0.00, levels=0.0/8, actions=72, tokens=44554 s5i5-18d95033: score=2.78, levels=1.0/8, actions=18, tokens=43111 sb26-7fbdac44: score=2.78, levels=1.0/8, actions=39, tokens=42295 sc25-635fd71a: score=0.00, levels=0.0/6, actions=12, tokens=31558 sk48-d8078629: score=0.00, levels=0.0/8, actions=11, tokens=22129 sp80-589a99af: score=4.76, levels=1.0/6, actions=41, tokens=43348 su15-1944f8ab: score=2.22, levels=1.0/9, actions=16, tokens=45094 tn36-ef4dde99: score=0.00, levels=0.0/7, actions=10, tokens=38844 tr87-cd924810: score=0.00, levels=0.0/6, actions=3, tokens=19399 tu93-0768757b: score=6.67, levels=2.0/9, actions=34, tokens=40587 vc33-5430563c: score=2.73, levels=1.0/7, actions=14, tokens=44693 wa30-ee6fef47: score=0.00, levels=0.0/9, actions=12, tokens=29119 benchmark: regenerated diagnostics in /kaggle/working in 1.92s benchmark: avo-kaggle solver: duck-harness games: 25 passes: 1 runs: 25 (won: 0) started: 2026-09-05 16:37:18 ended: in progress mean score: 4.07 median score: 0.00 total actions: 1075 total tokens: 1132257 generated tokens/sec: 313.36 (job wallclock) total wallclock: 75661.9s per-game (mean across passes): ar25-0c556536: score=8.33, levels=2.0/8, actions=38, tokens=52033 bp35-0a0ad940: score=0.00, levels=0.0/9, actions=11, tokens=51719 cd82-fb555c5d: score=0.00, levels=0.0/6, actions=21, tokens=52992 cn04-2fe56bfb: score=4.76, levels=1.0/6, actions=15, tokens=42716 dc22-fdcac232: score=0.00, levels=0.0/6, actions=34, tokens=54230 ft09-0d8bbf25: score=47.62, levels=4.0/6, actions=62, tokens=50246 g50t-5849a774: score=0.00, levels=0.0/7, actions=34, tokens=48384 ka59-38d34dbb: score=0.00, levels=0.0/7, actions=22, tokens=53609 lf52-271a04aa: score=0.00, levels=0.0/10, actions=8, tokens=35667 lp85-305b61c3: score=2.78, levels=1.0/8, actions=10, tokens=37476 ls20-9607627b: score=3.57, levels=1.0/7, actions=462, tokens=50778 m0r0-492f87ba: score=0.00, levels=0.0/6, actions=0, tokens=0 r11l-495a7899: score=4.76, levels=1.0/6, actions=20, tokens=52920 re86-8af5384d: score=0.00, levels=0.0/8, actions=73, tokens=48472 s5i5-18d95033: score=2.78, levels=1.0/8, actions=18, tokens=43111 sb26-7fbdac44: score=2.78, levels=1.0/8, actions=40, tokens=50777 sc25-635fd71a: score=0.00, levels=0.0/6, actions=12, tokens=31558 sk48-d8078629: score=0.00, levels=0.0/8, actions=37, tokens=53684 sp80-589a99af: score=4.76, levels=1.0/6, actions=41, tokens=43348 su15-1944f8ab: score=2.22, levels=1.0/9, actions=23, tokens=53871 tn36-ef4dde99: score=0.00, levels=0.0/7, actions=13, tokens=51885 tr87-cd924810: score=0.00, levels=0.0/6, actions=18, tokens=54076 tu93-0768757b: score=6.67, levels=2.0/9, actions=34, tokens=40587 vc33-5430563c: score=10.71, levels=2.0/7, actions=17, tokens=48999 wa30-ee6fef47: score=0.00, levels=0.0/9, actions=12, tokens=29119"
+                    - generic [ref=f5e175]: "analyzer request failed at action 16: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=900.0)"
+                    - generic [ref=f5e179]: "benchmark: regenerated diagnostics in /kaggle/working in 1.27s benchmark: avo-kaggle solver: duck-harness games: 25 passes: 1 runs: 25 (won: 0) started: 2026-09-05 16:37:18 ended: in progress mean score: 4.21 median score: 2.22 total actions: 1234 total tokens: 1233015 generated tokens/sec: 292.55 (job wallclock) total wallclock: 82525.0s per-game (mean across passes): ar25-0c556536: score=8.33, levels=2.0/8, actions=41, tokens=62104 bp35-0a0ad940: score=0.00, levels=0.0/9, actions=11, tokens=51719 cd82-fb555c5d: score=0.00, levels=0.0/6, actions=21, tokens=52992 cn04-2fe56bfb: score=4.76, levels=1.0/6, actions=15, tokens=42716 dc22-fdcac232: score=0.00, levels=0.0/6, actions=34, tokens=54230 ft09-0d8bbf25: score=47.62, levels=4.0/6, actions=62, tokens=50246 g50t-5849a774: score=0.00, levels=0.0/7, actions=39, tokens=60283 ka59-38d34dbb: score=3.57, levels=1.0/7, actions=23, tokens=55476 lf52-271a04aa: score=0.00, levels=0.0/10, actions=8, tokens=35667 lp85-305b61c3: score=2.78, levels=1.0/8, actions=10, tokens=37476 ls20-9607627b: score=3.57, levels=1.0/7, actions=591, tokens=57861 m0r0-492f87ba: score=0.00, levels=0.0/6, actions=0, tokens=0 r11l-495a7899: score=4.76, levels=1.0/6, actions=22, tokens=60504 re86-8af5384d: score=0.00, levels=0.0/8, actions=73, tokens=48472 s5i5-18d95033: score=2.78, levels=1.0/8, actions=19, tokens=57413 sb26-7fbdac44: score=2.78, levels=1.0/8, actions=42, tokens=56092 sc25-635fd71a: score=0.00, levels=0.0/6, actions=12, tokens=31558 sk48-d8078629: score=0.00, levels=0.0/8, actions=43, tokens=56643 sp80-589a99af: score=4.76, levels=1.0/6, actions=41, tokens=43348 su15-1944f8ab: score=2.22, levels=1.0/9, actions=23, tokens=53871 tn36-ef4dde99: score=0.00, levels=0.0/7, actions=14, tokens=60910 tr87-cd924810: score=0.00, levels=0.0/6, actions=18, tokens=54076 tu93-0768757b: score=6.67, levels=2.0/9, actions=39, tokens=57823 vc33-5430563c: score=10.71, levels=2.0/7, actions=21, tokens=62416 wa30-ee6fef47: score=0.00, levels=0.0/9, actions=12, tokens=29119"
+                    - generic [ref=f5e183]: "analyzer request failed at action 22: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=900.0) analyzer request failed at action 42: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=900.0) analyzer request failed at action 16: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=900.0)"
+                    - generic [ref=f5e187]: "benchmark: regenerated diagnostics in /kaggle/working in 35.11s benchmark: avo-kaggle solver: duck-harness games: 25 passes: 1 runs: 25 (won: 0) started: 2026-09-05 16:37:18 ended: in progress mean score: 4.21 median score: 2.22 total actions: 1484 total tokens: 1473193 generated tokens/sec: 303.76 (job wallclock) total wallclock: 99607.8s per-game (mean across passes): ar25-0c556536: score=8.33, levels=2.0/8, actions=64, tokens=72067 bp35-0a0ad940: score=0.00, levels=0.0/9, actions=11, tokens=51719 cd82-fb555c5d: score=0.00, levels=0.0/6, actions=22, tokens=57119 cn04-2fe56bfb: score=4.76, levels=1.0/6, actions=15, tokens=42716 dc22-fdcac232: score=0.00, levels=0.0/6, actions=35, tokens=67410 ft09-0d8bbf25: score=47.62, levels=4.0/6, actions=88, tokens=70453 g50t-5849a774: score=0.00, levels=0.0/7, actions=43, tokens=65987 ka59-38d34dbb: score=3.57, levels=1.0/7, actions=39, tokens=65326 lf52-271a04aa: score=0.00, levels=0.0/10, actions=10, tokens=65397 lp85-305b61c3: score=2.78, levels=1.0/8, actions=11, tokens=58253 ls20-9607627b: score=3.57, levels=1.0/7, actions=739, tokens=67305 m0r0-492f87ba: score=0.00, levels=0.0/6, actions=0, tokens=0 r11l-495a7899: score=4.76, levels=1.0/6, actions=23, tokens=63853 re86-8af5384d: score=0.00, levels=0.0/8, actions=73, tokens=48472 s5i5-18d95033: score=2.78, levels=1.0/8, actions=20, tokens=65176 sb26-7fbdac44: score=2.78, levels=1.0/8, actions=48, tokens=72051 sc25-635fd71a: score=0.00, levels=0.0/6, actions=14, tokens=67665 sk48-d8078629: score=0.00, levels=0.0/8, actions=43, tokens=56643 sp80-589a99af: score=4.76, levels=1.0/6, actions=41, tokens=43348 su15-1944f8ab: score=2.22, levels=1.0/9, actions=23, tokens=53871 tn36-ef4dde99: score=0.00, levels=0.0/7, actions=24, tokens=68949 tr87-cd924810: score=0.00, levels=0.0/6, actions=18, tokens=54076 tu93-0768757b: score=6.67, levels=2.0/9, actions=39, tokens=57823 vc33-5430563c: score=10.71, levels=2.0/7, actions=23, tokens=66411 wa30-ee6fef47: score=0.00, levels=0.0/9, actions=18, tokens=71103"
+                    - generic [ref=f5e191]: "analyzer request failed at action 24: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=900.0) analyzer request failed at action 44: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=900.0) analyzer request failed at action 24: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=900.0)"
+                    - generic [ref=f5e195]: "benchmark: regenerated diagnostics in /kaggle/working in 1.52s benchmark: avo-kaggle solver: duck-harness games: 25 passes: 1 runs: 25 (won: 0) started: 2026-09-05 16:37:18 ended: in progress mean score: 4.21 median score: 2.22 total actions: 1720 total tokens: 1638186 generated tokens/sec: 300.51 (job wallclock) total wallclock: 111543.1s per-game (mean across passes): ar25-0c556536: score=8.33, levels=2.0/8, actions=81, tokens=79049 bp35-0a0ad940: score=0.00, levels=0.0/9, actions=26, tokens=77138 cd82-fb555c5d: score=0.00, levels=0.0/6, actions=25, tokens=63265 cn04-2fe56bfb: score=4.76, levels=1.0/6, actions=15, tokens=42716 dc22-fdcac232: score=0.00, levels=0.0/6, actions=40, tokens=80905 ft09-0d8bbf25: score=47.62, levels=4.0/6, actions=88, tokens=70453 g50t-5849a774: score=0.00, levels=0.0/7, actions=43, tokens=65987 ka59-38d34dbb: score=3.57, levels=1.0/7, actions=39, tokens=65326 lf52-271a04aa: score=0.00, levels=0.0/10, actions=11, tokens=82049 lp85-305b61c3: score=2.78, levels=1.0/8, actions=11, tokens=58253 ls20-9607627b: score=3.57, levels=1.0/7, actions=844, tokens=74388 m0r0-492f87ba: score=0.00, levels=0.0/6, actions=0, tokens=0 r11l-495a7899: score=4.76, levels=1.0/6, actions=23, tokens=63853 re86-8af5384d: score=0.00, levels=0.0/8, actions=101, tokens=77270 s5i5-18d95033: score=2.78, levels=1.0/8, actions=23, tokens=78212 sb26-7fbdac44: score=2.78, levels=1.0/8, actions=53, tokens=76245 sc25-635fd71a: score=0.00, levels=0.0/6, actions=53, tokens=80980 sk48-d8078629: score=0.00, levels=0.0/8, actions=43, tokens=56643 sp80-589a99af: score=4.76, levels=1.0/6, actions=47, tokens=67373 su15-1944f8ab: score=2.22, levels=1.0/9, actions=23, tokens=53871 tn36-ef4dde99: score=0.00, levels=0.0/7, actions=24, tokens=68949 tr87-cd924810: score=0.00, levels=0.0/6, actions=18, tokens=54076 tu93-0768757b: score=6.67, levels=2.0/9, actions=39, tokens=57823 vc33-5430563c: score=10.71, levels=2.0/7, actions=23, tokens=66411 wa30-ee6fef47: score=0.00, levels=0.0/9, actions=27, tokens=76951"
+                    - generic [ref=f5e199]: "analyzer request failed at action 16: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=900.0) analyzer request failed at action 40: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=900.0)"
+                    - generic [ref=f5e203]: "benchmark: regenerated diagnostics in /kaggle/working in 1.59s benchmark: avo-kaggle solver: duck-harness games: 25 passes: 1 runs: 25 (won: 0) started: 2026-09-05 16:37:18 ended: in progress mean score: 4.21 median score: 2.22 total actions: 1936 total tokens: 1810658 generated tokens/sec: 299.13 (job wallclock) total wallclock: 124812.3s per-game (mean across passes): ar25-0c556536: score=8.33, levels=2.0/8, actions=84, tokens=91338 bp35-0a0ad940: score=0.00, levels=0.0/9, actions=27, tokens=86710 cd82-fb555c5d: score=0.00, levels=0.0/6, actions=43, tokens=78097 cn04-2fe56bfb: score=4.76, levels=1.0/6, actions=15, tokens=42716 dc22-fdcac232: score=0.00, levels=0.0/6, actions=60, tokens=86691 ft09-0d8bbf25: score=47.62, levels=4.0/6, actions=88, tokens=70453 g50t-5849a774: score=0.00, levels=0.0/7, actions=55, tokens=83150 ka59-38d34dbb: score=3.57, levels=1.0/7, actions=42, tokens=85327 lf52-271a04aa: score=0.00, levels=0.0/10, actions=12, tokens=85186 lp85-305b61c3: score=2.78, levels=1.0/8, actions=14, tokens=70601 ls20-9607627b: score=3.57, levels=1.0/7, actions=949, tokens=81471 m0r0-492f87ba: score=0.00, levels=0.0/6, actions=0, tokens=0 r11l-495a7899: score=4.76, levels=1.0/6, actions=23, tokens=63853 re86-8af5384d: score=0.00, levels=0.0/8, actions=101, tokens=77270 s5i5-18d95033: score=2.78, levels=1.0/8, actions=29, tokens=87831 sb26-7fbdac44: score=2.78, levels=1.0/8, actions=61, tokens=90762 sc25-635fd71a: score=0.00, levels=0.0/6, actions=54, tokens=89849 sk48-d8078629: score=0.00, levels=0.0/8, actions=48, tokens=71148 sp80-589a99af: score=4.76, levels=1.0/6, actions=47, tokens=67373 su15-1944f8ab: score=2.22, levels=1.0/9, actions=23, tokens=53871 tn36-ef4dde99: score=0.00, levels=0.0/7, actions=24, tokens=68949 tr87-cd924810: score=0.00, levels=0.0/6, actions=18, tokens=54076 tu93-0768757b: score=6.67, levels=2.0/9, actions=39, tokens=57823 vc33-5430563c: score=10.71, levels=2.0/7, actions=25, tokens=75829 wa30-ee6fef47: score=0.00, levels=0.0/9, actions=55, tokens=90284"
+                    - generic [ref=f5e207]: "analyzer request failed at action 16: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=900.0)"
+                    - generic [ref=f5e211]: "benchmark: regenerated diagnostics in /kaggle/working in 15.99s benchmark: avo-kaggle solver: duck-harness games: 25 passes: 1 runs: 25 (won: 0) started: 2026-09-05 16:37:18 ended: in progress mean score: 4.21 median score: 2.22 total actions: 2117 total tokens: 1993156 generated tokens/sec: 298.86 (job wallclock) total wallclock: 136954.7s per-game (mean across passes): ar25-0c556536: score=8.33, levels=2.0/8, actions=99, tokens=96093 bp35-0a0ad940: score=0.00, levels=0.0/9, actions=39, tokens=97742 cd82-fb555c5d: score=0.00, levels=0.0/6, actions=43, tokens=78097 cn04-2fe56bfb: score=4.76, levels=1.0/6, actions=15, tokens=42716 dc22-fdcac232: score=0.00, levels=0.0/6, actions=68, tokens=96059 ft09-0d8bbf25: score=47.62, levels=4.0/6, actions=89, tokens=92182 g50t-5849a774: score=0.00, levels=0.0/7, actions=56, tokens=96737 ka59-38d34dbb: score=3.57, levels=1.0/7, actions=42, tokens=85327 lf52-271a04aa: score=0.00, levels=0.0/10, actions=13, tokens=98892 lp85-305b61c3: score=2.78, levels=1.0/8, actions=15, tokens=86548 ls20-9607627b: score=3.57, levels=1.0/7, actions=1054, tokens=88555 m0r0-492f87ba: score=0.00, levels=0.0/6, actions=0, tokens=0 r11l-495a7899: score=4.76, levels=1.0/6, actions=23, tokens=63853 re86-8af5384d: score=0.00, levels=0.0/8, actions=101, tokens=77270 s5i5-18d95033: score=2.78, levels=1.0/8, actions=37, tokens=98106 sb26-7fbdac44: score=2.78, levels=1.0/8, actions=71, tokens=99845 sc25-635fd71a: score=0.00, levels=0.0/6, actions=57, tokens=100645 sk48-d8078629: score=0.00, levels=0.0/8, actions=48, tokens=71148 sp80-589a99af: score=4.76, levels=1.0/6, actions=54, tokens=84242 su15-1944f8ab: score=2.22, levels=1.0/9, actions=23, tokens=53871 tn36-ef4dde99: score=0.00, levels=0.0/7, actions=25, tokens=96997 tr87-cd924810: score=0.00, levels=0.0/6, actions=18, tokens=54076 tu93-0768757b: score=6.67, levels=2.0/9, actions=39, tokens=57823 vc33-5430563c: score=10.71, levels=2.0/7, actions=25, tokens=75829 wa30-ee6fef47: score=0.00, levels=0.0/9, actions=63, tokens=100503"
+                    - generic [ref=f5e215]: "analyzer request failed at action 26: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=900.0) analyzer request failed at action 102: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=900.0)"
+                    - generic [ref=f5e219]: "benchmark: regenerated diagnostics in /kaggle/working in 1.50s benchmark: avo-kaggle solver: duck-harness games: 25 passes: 1 runs: 25 (won: 0) started: 2026-09-05 16:37:18 ended: in progress mean score: 4.32 median score: 2.22 total actions: 2364 total tokens: 2133426 generated tokens/sec: 293.43 (job wallclock) total wallclock: 146450.8s per-game (mean across passes): ar25-0c556536: score=8.33, levels=2.0/8, actions=106, tokens=108305 bp35-0a0ad940: score=0.58, levels=1.0/9, actions=51, tokens=104018 cd82-fb555c5d: score=0.00, levels=0.0/6, actions=43, tokens=78097 cn04-2fe56bfb: score=4.76, levels=1.0/6, actions=15, tokens=42716 dc22-fdcac232: score=0.00, levels=0.0/6, actions=68, tokens=96059 ft09-0d8bbf25: score=47.62, levels=4.0/6, actions=89, tokens=92182 g50t-5849a774: score=0.00, levels=0.0/7, actions=56, tokens=96737 ka59-38d34dbb: score=3.57, levels=1.0/7, actions=43, tokens=105966 lf52-271a04aa: score=0.00, levels=0.0/10, actions=15, tokens=101555 lp85-305b61c3: score=2.78, levels=1.0/8, actions=16, tokens=91191 ls20-9607627b: score=3.57, levels=1.0/7, actions=1140, tokens=93277 m0r0-492f87ba: score=0.00, levels=0.0/6, actions=0, tokens=0 r11l-495a7899: score=4.76, levels=1.0/6, actions=23, tokens=63853 re86-8af5384d: score=0.00, levels=0.0/8, actions=101, tokens=77270 s5i5-18d95033: score=2.78, levels=1.0/8, actions=37, tokens=98106 sb26-7fbdac44: score=2.78, levels=1.0/8, actions=75, tokens=109227 sc25-635fd71a: score=0.00, levels=0.0/6, actions=62, tokens=108549 sk48-d8078629: score=0.00, levels=0.0/8, actions=48, tokens=71148 sp80-589a99af: score=4.76, levels=1.0/6, actions=64, tokens=96278 su15-1944f8ab: score=2.22, levels=1.0/9, actions=23, tokens=53871 tn36-ef4dde99: score=0.00, levels=0.0/7, actions=25, tokens=96997 tr87-cd924810: score=0.00, levels=0.0/6, actions=130, tokens=108937 tu93-0768757b: score=6.67, levels=2.0/9, actions=39, tokens=57823 vc33-5430563c: score=10.71, levels=2.0/7, actions=25, tokens=75829 wa30-ee6fef47: score=2.22, levels=1.0/9, actions=70, tokens=105435"
+                    - generic [ref=f5e223]: "analyzer request failed at action 16: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=900.0) analyzer request failed at action 26: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=900.0) analyzer request failed at action 44: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=900.0)"
+                    - generic [ref=f5e227]: "benchmark: regenerated diagnostics in /kaggle/working in 2.35s benchmark: avo-kaggle solver: duck-harness games: 25 passes: 1 runs: 25 (won: 0) started: 2026-09-05 16:37:18 ended: in progress mean score: 4.32 median score: 2.22 total actions: 2572 total tokens: 2304188 generated tokens/sec: 292.66 (job wallclock) total wallclock: 159867.8s per-game (mean across passes): ar25-0c556536: score=8.33, levels=2.0/8, actions=107, tokens=115543 bp35-0a0ad940: score=0.58, levels=1.0/9, actions=53, tokens=118100 cd82-fb555c5d: score=0.00, levels=0.0/6, actions=43, tokens=78097 cn04-2fe56bfb: score=4.76, levels=1.0/6, actions=15, tokens=42716 dc22-fdcac232: score=0.00, levels=0.0/6, actions=68, tokens=96059 ft09-0d8bbf25: score=47.62, levels=4.0/6, actions=93, tokens=114614 g50t-5849a774: score=0.00, levels=0.0/7, actions=57, tokens=112605 ka59-38d34dbb: score=3.57, levels=1.0/7, actions=43, tokens=105966 lf52-271a04aa: score=0.00, levels=0.0/10, actions=15, tokens=101555 lp85-305b61c3: score=2.78, levels=1.0/8, actions=16, tokens=91191 ls20-9607627b: score=3.57, levels=1.0/7, actions=1245, tokens=100360 m0r0-492f87ba: score=0.00, levels=0.0/6, actions=0, tokens=0 r11l-495a7899: score=4.76, levels=1.0/6, actions=23, tokens=63853 re86-8af5384d: score=0.00, levels=0.0/8, actions=101, tokens=77270 s5i5-18d95033: score=2.78, levels=1.0/8, actions=38, tokens=117236 sb26-7fbdac44: score=2.78, levels=1.0/8, actions=84, tokens=115738 sc25-635fd71a: score=0.00, levels=0.0/6, actions=73, tokens=118840 sk48-d8078629: score=0.00, levels=0.0/8, actions=48, tokens=71148 sp80-589a99af: score=4.76, levels=1.0/6, actions=64, tokens=96278 su15-1944f8ab: score=2.22, levels=1.0/9, actions=24, tokens=98231 tn36-ef4dde99: score=0.00, levels=0.0/7, actions=25, tokens=96997 tr87-cd924810: score=0.00, levels=0.0/6, actions=130, tokens=108937 tu93-0768757b: score=6.67, levels=2.0/9, actions=39, tokens=57823 vc33-5430563c: score=10.71, levels=2.0/7, actions=27, tokens=86297 wa30-ee6fef47: score=2.22, levels=1.0/9, actions=141, tokens=118734"
+                    - generic [ref=f5e231]: "analyzer request failed at action 49: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=423.6756615840004) analyzer request failed at action 28: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=39.29176266500053) analyzer request failed at action 26: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=199.88617760500074) analyzer request failed at action 16: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=292.796806544) analyzer request failed at action 16: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=520.9343930329997) analyzer request failed at action 39: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=24.00339844499922) analyzer request failed at action 65: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=112.74910750899926) analyzer request failed at action 74: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=48.88028914200004) analyzer request failed at action 131: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=35.45073282299927) analyzer request failed at action 85: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=24.05377211400082) analyzer request failed at action 44: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=351.20864777599945) analyzer request failed at action 102: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=732.2108697249996) analyzer request failed at action 58: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=204.966584496) analyzer request failed at action 108: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=243.68189948599957)"
+                    - generic [ref=f5e235]: "[finished] sk48-d8078629 state=gave_up level=0/8 score=0.00 actions=48 tokens=71148 per-level=48/61,0/177,0/101,0/103,0/230,0/181,0/125,0/92 note=\"tokens=99996\" [finished] vc33-5430563c state=gave_up level=2/7 score=10.71 actions=27 tokens=86297 per-level=8/7,9/18,10/44,0/61,0/131,0/34,0/152 note=\"tokens=91773\" [finished] tn36-ef4dde99 state=gave_up level=0/7 score=0.00 actions=25 tokens=96997 per-level=25/32,0/72,0/26,0/40,0/30,0/55,0/62 note=\"tokens=103169\" [finished] cn04-2fe56bfb state=gave_up level=1/6 score=4.76 actions=15 tokens=42716 per-level=14/29,1/54,0/85,0/300,0/208,0/113 note=\"tokens=47428\" [finished] lf52-271a04aa state=gave_up level=0/10 score=0.00 actions=15 tokens=101555 per-level=15/32,0/81,0/60,0/71,0/205,0/148,0/244,0/109,0/164,0/225 note=\"tokens=112008\" [finished] s5i5-18d95033 state=gave_up level=1/8 score=2.78 actions=38 tokens=117236 per-level=15/20,23/89,0/106,0/54,0/162,0/38,0/86,0/83 note=\"tokens=119249\" [finished] sp80-589a99af state=gave_up level=1/6 score=4.76 actions=64 tokens=96278 per-level=28/39,36/58,0/25,0/148,0/96,0/152 note=\"tokens=104311\" [finished] sc25-635fd71a state=gave_up level=0/6 score=0.00 actions=73 tokens=118840 per-level=73/36,0/6,0/32,0/83,0/143,0/50 note=\"tokens=118840\" [finished] tr87-cd924810 state=gave_up level=0/6 score=0.00 actions=130 tokens=108937 per-level=130/54,0/58,0/40,0/45,0/71,0/146 note=\"tokens=118988\" [finished] sb26-7fbdac44 state=gave_up level=1/8 score=2.78 actions=84 tokens=115738 per-level=16/18,68/28,0/18,0/19,0/31,0/23,0/58,0/18 note=\"tokens=118889\" [finished] cd82-fb555c5d state=gave_up level=0/6 score=0.00 actions=43 tokens=78097 per-level=43/55,0/8,0/41,0/21,0/23,0/23 note=\"tokens=87595\" [finished] re86-8af5384d state=gave_up level=0/8 score=0.00 actions=101 tokens=77270 per-level=101/26,0/42,0/86,0/108,0/189,0/139,0/424,0/241 note=\"tokens=94957\" [finished] g50t-5849a774 state=gave_up level=0/7 score=0.00 actions=57 tokens=112605 per-level=57/78,0/175,0/179,0/230,0/96,0/54,0/67 note=\"tokens=116533\""
+                    - generic [ref=f5e239]: "analyzer request failed at action 69: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=132.7732102559994) analyzer request failed at action 40: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=125.34269550700083)"
+                    - generic [ref=f5e243]: "[finished] ar25-0c556536 state=gave_up level=2/8 score=8.33 actions=107 tokens=115543 per-level=17/32,21/50,69/75,0/37,0/89,0/159,0/233,0/73 note=\"tokens=115543\" [finished] dc22-fdcac232 state=gave_up level=0/6 score=0.00 actions=68 tokens=96059 per-level=68/59,0/102,0/67,0/98,0/324,0/578 note=\"tokens=117469\" [finished] tu93-0768757b state=gave_up level=2/9 score=6.67 actions=39 tokens=57823 per-level=19/19,15/16,5/34,0/42,0/123,0/80,0/14,0/23,0/111 note=\"tokens=104057\""
+                    - generic [ref=f5e247]: "analyzer request failed at action 44: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=564.7659802239996) analyzer request failed at action 24: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=137.00779698500082)"
+                    - generic [ref=f5e251]: "[finished] ka59-38d34dbb state=gave_up level=1/7 score=3.57 actions=43 tokens=105966 per-level=23/28,20/109,0/51,0/51,0/33,0/132,0/326 note=\"tokens=111391\" [finished] r11l-495a7899 state=gave_up level=1/6 score=4.76 actions=23 tokens=63853 per-level=13/22,10/33,0/51,0/26,0/52,0/49 note=\"tokens=117607\""
+                    - generic [ref=f5e255]: "analyzer request failed at action 1246: HTTPConnectionPool(host='127.0.0.1', port=1234): Read timed out. (read timeout=117.82341412999995)"
+                    - generic [ref=f5e259]: "[finished] ls20-9607627b state=gave_up level=1/7 score=3.57 actions=1245 tokens=100360 per-level=18/22,1227/123,0/73,0/84,0/96,0/192,0/186 note=\"tokens=100360\" [finished] m0r0-492f87ba state=gave_up level=0/6 score=0.00 actions=0 tokens=0 per-level=0/30,0/111,0/203,0/26,0/500,0/237 note=\"tokens=119000\" [finished] su15-1944f8ab state=gave_up level=1/9 score=2.22 actions=24 tokens=98231 per-level=14/22,10/42,0/26,0/115,0/36,0/31,0/8,0/40,0/41 note=\"tokens=106340\" [finished] wa30-ee6fef47 state=gave_up level=1/9 score=2.22 actions=141 tokens=118734 per-level=70/71,71/119,0/183,0/98,0/368,0/68,0/79,0/442,0/415 note=\"tokens=119754\" [finished] bp35-0a0ad940 state=gave_up level=1/9 score=0.58 actions=53 tokens=118100 per-level=41/21,12/48,0/44,0/38,0/33,0/87,0/86,0/131,0/163 note=\"tokens=119511\" [finished] ft09-0d8bbf25 state=gave_up level=4/6 score=47.62 actions=93 tokens=114614 per-level=4/43,9/12,28/23,21/28,31/65,0/37 note=\"tokens=119948\" [finished] lp85-305b61c3 state=gave_up level=1/8 score=2.78 actions=16 tokens=91191 per-level=9/17,7/38,0/31,0/16,0/41,0/60,0/26,0/159 note=\"tokens=107455\" benchmark: regenerated diagnostics in /kaggle/working in 4.58s benchmark: avo-kaggle solver: duck-harness games: 25 passes: 1 runs: 25 (won: 0) started: 2026-09-05 16:37:18 ended: 2026-09-05 18:49:46 duration: 2h 12m 28s mean score: 4.32 median score: 2.22 total actions: 2572 total tokens: 2304188 generated tokens/sec: 289.89 (job wallclock) total wallclock: 198097.7s per-game (mean across passes): ar25-0c556536: score=8.33, levels=2.0/8, actions=107, tokens=115543 bp35-0a0ad940: score=0.58, levels=1.0/9, actions=53, tokens=118100 cd82-fb555c5d: score=0.00, levels=0.0/6, actions=43, tokens=78097 cn04-2fe56bfb: score=4.76, levels=1.0/6, actions=15, tokens=42716 dc22-fdcac232: score=0.00, levels=0.0/6, actions=68, tokens=96059 ft09-0d8bbf25: score=47.62, levels=4.0/6, actions=93, tokens=114614 g50t-5849a774: score=0.00, levels=0.0/7, actions=57, tokens=112605 ka59-38d34dbb: score=3.57, levels=1.0/7, actions=43, tokens=105966 lf52-271a04aa: score=0.00, levels=0.0/10, actions=15, tokens=101555 lp85-305b61c3: score=2.78, levels=1.0/8, actions=16, tokens=91191 ls20-9607627b: score=3.57, levels=1.0/7, actions=1245, tokens=100360 m0r0-492f87ba: score=0.00, levels=0.0/6, actions=0, tokens=0 r11l-495a7899: score=4.76, levels=1.0/6, actions=23, tokens=63853 re86-8af5384d: score=0.00, levels=0.0/8, actions=101, tokens=77270 s5i5-18d95033: score=2.78, levels=1.0/8, actions=38, tokens=117236 sb26-7fbdac44: score=2.78, levels=1.0/8, actions=84, tokens=115738 sc25-635fd71a: score=0.00, levels=0.0/6, actions=73, tokens=118840 sk48-d8078629: score=0.00, levels=0.0/8, actions=48, tokens=71148 sp80-589a99af: score=4.76, levels=1.0/6, actions=64, tokens=96278 su15-1944f8ab: score=2.22, levels=1.0/9, actions=24, tokens=98231 tn36-ef4dde99: score=0.00, levels=0.0/7, actions=25, tokens=96997 tr87-cd924810: score=0.00, levels=0.0/6, actions=130, tokens=108937 tu93-0768757b: score=6.67, levels=2.0/9, actions=39, tokens=57823 vc33-5430563c: score=10.71, levels=2.0/7, actions=27, tokens=86297 wa30-ee6fef47: score=2.22, levels=1.0/9, actions=141, tokens=118734 diagnostics: /kaggle/working/diagnostics.html taaf.kaggle: teardown command: \"$PYTHON\" - <<'PYTEARDOWN' import os import shutil import signal import time from pathlib import Path WORKING_DIR = Path(os.environ['TAAF_KAGGLE_WORKING_DIR']) pid_path = WORKING_DIR / 'vllm-openai-server.pid' site_packages = WORKING_DIR / 'vllm-site-packages' if pid_path.exists(): try: pid = int(pid_path.read_text(encoding='utf-8').strip()) print('Stopping vLLM server', flush=True) os.kill(pid, signal.SIGTERM) deadline = time.monotonic() + 30 while time.monotonic() < deadline: try: os.kill(pid, 0) except OSError: break time.sleep(1) else: os.kill(pid, signal.SIGKILL) except Exception as exc: print(f'Could not stop vLLM server cleanly: {exc!r}', flush=True) pid_path.unlink(missing_ok=True) shutil.rmtree(site_packages, ignore_errors=True) print(f'Removed temporary vLLM install at {site_packages}', flush=True) PYTEARDOWN Stopping vLLM server Removed temporary vLLM install at /kaggle/working/vllm-site-packages"
+                - generic [ref=f5e267]:
+                  - heading "8. Show the diagnostics" [level=2] [ref=f5e268]
+                  - paragraph [ref=f5e269]:
+                    - text: A non-submission run writes
+                    - code [ref=f5e270]: diagnostics.html
+                    - text: to
+                    - code [ref=f5e271]: /kaggle/working
+                    - text: ; it is rendered inline below (and downloadable from the working directory). You should be able to click around through the links.
+                - generic [ref=f5e273]:
+                  - generic [ref=f5e274]:
+                    - generic [ref=f5e275]: "In [8]:"
+                    - generic [ref=f5e276]: "from html import escape from IPython.display import HTML, display diagnostics_html = WORKING_DIR / \"diagnostics.html\" if diagnostics_html.is_file(): # Isolate the full document in an iframe so its styles don't leak into the notebook. display( HTML( f'<iframe srcdoc=\"{escape(diagnostics_html.read_text(), quote=True)}\" ' 'width=\"100%\" height=\"900\" style=\"border:0\"></iframe>' ) ) else: print(\"No diagnostics.html — minimal diagnostics (real submission) suppresses it.\")"
+                  - generic [ref=f5e281]:
+                    - generic [ref=f5e282]: "/usr/local/lib/python3.12/dist-packages/IPython/core/display.py:724: UserWarning: Consider using IPython.display.IFrame instead warnings.warn(\"Consider using IPython.display.IFrame instead\")"
+                    - iframe [ref=f5e289]:
+                      - generic [ref=f6e1]:
+                        - heading "avo-kaggle" [level=1] [ref=f6e2]
+                        - paragraph [ref=f6e3]: Diagnostics for one TAAF benchmark run — a single solver played each game over a fixed number of passes. Plots track score-vs-cost across the run; the table lists every (game, pass) cell, with the movie cell linking to a video of that play-through.
+                        - generic [ref=f6e4]:
+                          - paragraph [ref=f6e5]:
+                            - text: "Solver:"
+                            - code [ref=f6e6]: duck-harness
+                          - paragraph [ref=f6e7]: 25 games × 1 pass = 25 runs
+                          - paragraph [ref=f6e8]:
+                            - text: "Started:"
+                            - code [ref=f6e9]: 2026-09-05 16:37:18
+                          - paragraph [ref=f6e10]:
+                            - text: "Ended:"
+                            - code [ref=f6e11]: 2026-09-05 18:49:46
+                          - paragraph [ref=f6e12]:
+                            - text: "Duration:"
+                            - code [ref=f6e13]: 2h 12m 28s
+                          - paragraph [ref=f6e14]: ⚠ Some movies exceeded the 1000-frame cap and were subsampled at equal index spacing (first and last frames preserved). Affected rows are flagged in the table below; the action history in the JSON / table reflects the full run.
+                          - group [ref=f6e15]:
+                            - generic "git status" [ref=f6e16]
+                        - generic [ref=f6e17]:
+                          - generic [ref=f6e18]:
+                            - generic [ref=f6e19] [cursor=pointer]: Official ARC
+                            - generic [ref=f6e20] [cursor=pointer]: Weighted (1, 2, 2, …)
+                            - generic [ref=f6e21] [cursor=pointer]: Levels beaten
+                          - generic [ref=f6e22]:
+                            - paragraph [ref=f6e23]:
+                              - text: Standard ARC-AGI3 score. Each completed level contributes
+                              - code [ref=f6e24]: min(115, (baseline / actions)² × 100)
+                              - text: ", weighted by level index (level 1 → weight 1, level 2 → 2, …) and normalised by the total weight. Mirrors the engine scorecard."
+                            - generic [ref=f6e25]:
+                              - heading "Per-run stats" [level=3] [ref=f6e26]
+                              - table [ref=f6e27]:
+                                - rowgroup [ref=f6e28]:
+                                  - row [ref=f6e29]:
+                                    - columnheader "run" [ref=f6e30]
+                                    - columnheader "passes" [ref=f6e31]
+                                    - columnheader "mean" [ref=f6e32]
+                                    - columnheader "σ across passes" [ref=f6e33]
+                                    - columnheader "SEM" [ref=f6e34]
+                                  - row [ref=f6e35]:
+                                    - cell [ref=f6e36]:
+                                      - code [ref=f6e37]: avo-kaggle
+                                    - cell "1" [ref=f6e38]
+                                    - cell "4.32" [ref=f6e39]
+                                    - cell "—" [ref=f6e40]
+                                    - cell "—" [ref=f6e41]
+                            - heading "Score vs cumulative tokens" [level=2] [ref=f6e42]
+                            - paragraph [ref=f6e44]:
+                              - strong [ref=f6e45]: What this curve shows.
+                              - text: Reading the curve at
+                              - emphasis [ref=f6e46]: x = X
+                              - text: tells you the expected score per game when the method is run at an average per-game budget of
+                              - emphasis [ref=f6e47]: X
+                              - text: tokens. Slow games may use more, fast games less; the average works out to
+                              - emphasis [ref=f6e48]: X
+                              - text: .
+                            - img "score vs tokens" [ref=f6e49]
+                            - 'heading "What-if: per-level token caps" [level=2] [ref=f6e50]'
+                            - paragraph [ref=f6e51]:
+                              - text: Each curve shows what the score-vs-tokens curve would have been if every level had been stopped at the listed per-level token cap. The cap is on cumulative tokens spent
+                              - emphasis [ref=f6e52]: since the most recent level win
+                              - text: ": cross the cap without winning the level and the lane truncates there with no further credit (full credit is kept for previously-won levels)."
+                              - strong [ref=f6e53]: 100%
+                              - text: is the largest token total any single level actually consumed in this run (won or not); the other curves are fractional cuts of that.
+                            - img "score vs tokens, per-level caps" [ref=f6e54]
+                            - heading "Score vs wallclock" [level=2] [ref=f6e55]
+                            - generic [ref=f6e56]:
+                              - strong [ref=f6e57]: "Design note:"
+                              - text: we still have to think about how to plot this exactly when we have some real benchmark data — games run in parallel during the benchmark, so wallclock per game is not just total wallclock / n_games.
+                            - img "score vs wallclock" [ref=f6e58]
+                        - paragraph [ref=f6e59]: Sections below this point — per-game cards, per-game drill-downs, and the per-pass-per-game table — always render under the official ARC-AGI score, independent of the variant chosen above.
+                        - heading "Total generated tokens vs job wallclock" [level=2] [ref=f6e60]
+                        - img "total tokens vs job wallclock" [ref=f6e61]
+                        - heading "Per-game score vs tokens" [level=2] [ref=f6e62]
+                        - img "per-game score vs tokens scatter" [ref=f6e63]
+                        - heading "Per-game" [level=2] [ref=f6e64]
+                        - generic [ref=f6e65]:
+                          - generic [ref=f6e66]:
+                            - generic [ref=f6e68]:
+                              - img "initial" [ref=f6e69]
+                              - code [ref=f6e70]: ar25-0c556536
+                            - img "ar25-0c556536 tokens" [ref=f6e71]
+                            - img "ar25-0c556536 wallclock" [ref=f6e72]
+                          - generic [ref=f6e73]:
+                            - generic [ref=f6e75]:
+                              - img "initial" [ref=f6e76]
+                              - code [ref=f6e77]: bp35-0a0ad940
+                            - img "bp35-0a0ad940 tokens" [ref=f6e78]
+                            - img "bp35-0a0ad940 wallclock" [ref=f6e79]
+                          - generic [ref=f6e80]:
+                            - generic [ref=f6e82]:
+                              - img "initial" [ref=f6e83]
+                              - code [ref=f6e84]: cd82-fb555c5d
+                            - img "cd82-fb555c5d tokens" [ref=f6e85]
+                            - img "cd82-fb555c5d wallclock" [ref=f6e86]
+                          - generic [ref=f6e87]:
+                            - generic [ref=f6e89]:
+                              - img "initial" [ref=f6e90]
+                              - code [ref=f6e91]: cn04-2fe56bfb
+                            - img "cn04-2fe56bfb tokens" [ref=f6e92]
+                            - img "cn04-2fe56bfb wallclock" [ref=f6e93]
+                          - generic [ref=f6e94]:
+                            - generic [ref=f6e96]:
+                              - img "initial" [ref=f6e97]
+                              - code [ref=f6e98]: dc22-fdcac232
+                            - img "dc22-fdcac232 tokens" [ref=f6e99]
+                            - img "dc22-fdcac232 wallclock" [ref=f6e100]
+                          - generic [ref=f6e101]:
+                            - generic [ref=f6e103]:
+                              - img "initial" [ref=f6e104]
+                              - code [ref=f6e105]: ft09-0d8bbf25
+                            - img "ft09-0d8bbf25 tokens" [ref=f6e106]
+                            - img "ft09-0d8bbf25 wallclock" [ref=f6e107]
+                          - generic [ref=f6e108]:
+                            - generic [ref=f6e110]:
+                              - img "initial" [ref=f6e111]
+                              - code [ref=f6e112]: g50t-5849a774
+                            - img "g50t-5849a774 tokens" [ref=f6e113]
+                            - img "g50t-5849a774 wallclock" [ref=f6e114]
+                          - generic [ref=f6e115]:
+                            - generic [ref=f6e117]:
+                              - img "initial" [ref=f6e118]
+                              - code [ref=f6e119]: ka59-38d34dbb
+                            - img "ka59-38d34dbb tokens" [ref=f6e120]
+                            - img "ka59-38d34dbb wallclock" [ref=f6e121]
+                          - generic [ref=f6e122]:
+                            - generic [ref=f6e124]:
+                              - img "initial" [ref=f6e125]
+                              - code [ref=f6e126]: lf52-271a04aa
+                            - img "lf52-271a04aa tokens" [ref=f6e127]
+                            - img "lf52-271a04aa wallclock" [ref=f6e128]
+                          - generic [ref=f6e129]:
+                            - generic [ref=f6e131]:
+                              - img "initial" [ref=f6e132]
+                              - code [ref=f6e133]: lp85-305b61c3
+                            - img "lp85-305b61c3 tokens" [ref=f6e134]
+                            - img "lp85-305b61c3 wallclock" [ref=f6e135]
+                          - generic [ref=f6e136]:
+                            - generic [ref=f6e138]:
+                              - img "initial" [ref=f6e139]
+                              - code [ref=f6e140]: ls20-9607627b
+                            - img "ls20-9607627b tokens" [ref=f6e141]
+                            - img "ls20-9607627b wallclock" [ref=f6e142]
+                          - generic [ref=f6e143]:
+                            - generic [ref=f6e145]:
+                              - img "initial" [ref=f6e146]
+                              - code [ref=f6e147]: m0r0-492f87ba
+                            - img "m0r0-492f87ba tokens" [ref=f6e148]
+                            - img "m0r0-492f87ba wallclock" [ref=f6e149]
+                          - generic [ref=f6e150]:
+                            - generic [ref=f6e152]:
+                              - img "initial" [ref=f6e153]
+                              - code [ref=f6e154]: r11l-495a7899
+                            - img "r11l-495a7899 tokens" [ref=f6e155]
+                            - img "r11l-495a7899 wallclock" [ref=f6e156]
+                          - generic [ref=f6e157]:
+                            - generic [ref=f6e159]:
+                              - img "initial" [ref=f6e160]
+                              - code [ref=f6e161]: re86-8af5384d
+                            - img "re86-8af5384d tokens" [ref=f6e162]
+                            - img "re86-8af5384d wallclock" [ref=f6e163]
+                          - generic [ref=f6e164]:
+                            - generic [ref=f6e166]:
+                              - img "initial" [ref=f6e167]
+                              - code [ref=f6e168]: s5i5-18d95033
+                            - img "s5i5-18d95033 tokens" [ref=f6e169]
+                            - img "s5i5-18d95033 wallclock" [ref=f6e170]
+                          - generic [ref=f6e171]:
+                            - generic [ref=f6e173]:
+                              - img "initial" [ref=f6e174]
+                              - code [ref=f6e175]: sb26-7fbdac44
+                            - img "sb26-7fbdac44 tokens" [ref=f6e176]
+                            - img "sb26-7fbdac44 wallclock" [ref=f6e177]
+                          - generic [ref=f6e178]:
+                            - generic [ref=f6e180]:
+                              - img "initial" [ref=f6e181]
+                              - code [ref=f6e182]: sc25-635fd71a
+                            - img "sc25-635fd71a tokens" [ref=f6e183]
+                            - img "sc25-635fd71a wallclock" [ref=f6e184]
+                          - generic [ref=f6e185]:
+                            - generic [ref=f6e187]:
+                              - img "initial" [ref=f6e188]
+                              - code [ref=f6e189]: sk48-d8078629
+                            - img "sk48-d8078629 tokens" [ref=f6e190]
+                            - img "sk48-d8078629 wallclock" [ref=f6e191]
+                          - generic [ref=f6e192]:
+                            - generic [ref=f6e194]:
+                              - img "initial" [ref=f6e195]
+                              - code [ref=f6e196]: sp80-589a99af
+                            - img "sp80-589a99af tokens" [ref=f6e197]
+                            - img "sp80-589a99af wallclock" [ref=f6e198]
+                          - generic [ref=f6e199]:
+                            - generic [ref=f6e201]:
+                              - img "initial" [ref=f6e202]
+                              - code [ref=f6e203]: su15-1944f8ab
+                            - img "su15-1944f8ab tokens" [ref=f6e204]
+                            - img "su15-1944f8ab wallclock" [ref=f6e205]
+                          - generic [ref=f6e206]:
+                            - generic [ref=f6e208]:
+                              - img "initial" [ref=f6e209]
+                              - code [ref=f6e210]: tn36-ef4dde99
+                            - img "tn36-ef4dde99 tokens" [ref=f6e211]
+                            - img "tn36-ef4dde99 wallclock" [ref=f6e212]
+                          - generic [ref=f6e213]:
+                            - generic [ref=f6e215]:
+                              - img "initial" [ref=f6e216]
+                              - code [ref=f6e217]: tr87-cd924810
+                            - img "tr87-cd924810 tokens" [ref=f6e218]
+                            - img "tr87-cd924810 wallclock" [ref=f6e219]
+                          - generic [ref=f6e220]:
+                            - generic [ref=f6e222]:
+                              - img "initial" [ref=f6e223]
+                              - code [ref=f6e224]: tu93-0768757b
+                            - img "tu93-0768757b tokens" [ref=f6e225]
+                            - img "tu93-0768757b wallclock" [ref=f6e226]
+                          - generic [ref=f6e227]:
+                            - generic [ref=f6e229]:
+                              - img "initial" [ref=f6e230]
+                              - code [ref=f6e231]: vc33-5430563c
+                            - img "vc33-5430563c tokens" [ref=f6e232]
+                            - img "vc33-5430563c wallclock" [ref=f6e233]
+                          - generic [ref=f6e234]:
+                            - generic [ref=f6e236]:
+                              - img "initial" [ref=f6e237]
+                              - code [ref=f6e238]: wa30-ee6fef47
+                            - img "wa30-ee6fef47 tokens" [ref=f6e239]
+                            - img "wa30-ee6fef47 wallclock" [ref=f6e240]
+                        - heading "Per-pass per-game results" [level=2] [ref=f6e241]
+                        - table [ref=f6e242]:
+                          - rowgroup [ref=f6e243]:
+                            - row [ref=f6e244]:
+                              - columnheader "game" [ref=f6e245]
+                              - columnheader "pass" [ref=f6e246]
+                              - columnheader "state" [ref=f6e247]
+                              - columnheader "score" [ref=f6e248]
+                              - columnheader "level" [ref=f6e249]
+                              - columnheader "actions" [ref=f6e250]
+                              - columnheader "tokens" [ref=f6e251]
+                              - columnheader "movie" [ref=f6e252]
+                              - columnheader "note" [ref=f6e253]
+                            - row [ref=f6e254]:
+                              - cell [ref=f6e255]:
+                                - generic [ref=f6e256]:
+                                  - img "initial" [ref=f6e257]
+                                  - code [ref=f6e258]: ar25-0c556536
+                              - cell "0" [ref=f6e259]
+                              - cell "gave_up" [ref=f6e260]
+                              - cell "8.33" [ref=f6e261]
+                              - cell "2/8" [ref=f6e262]
+                              - cell "107" [ref=f6e263]
+                              - cell "115543" [ref=f6e264]
+                              - cell [ref=f6e265]:
+                                - link [ref=f6e266] [cursor=pointer]:
+                                  - /url: movies/gar25-0c556536_p0.html
+                                  - img "final" [ref=f6e267]
+                              - cell "tokens=115543" [ref=f6e268]
+                            - row [ref=f6e269]:
+                              - cell [ref=f6e270]:
+                                - generic [ref=f6e271]:
+                                  - img "initial" [ref=f6e272]
+                                  - code [ref=f6e273]: bp35-0a0ad940
+                              - cell "0" [ref=f6e274]
+                              - cell "gave_up" [ref=f6e275]
+                              - cell "0.58" [ref=f6e276]
+                              - cell "1/9" [ref=f6e277]
+                              - cell "53" [ref=f6e278]
+                              - cell "118100" [ref=f6e279]
+                              - cell [ref=f6e280]:
+                                - link [ref=f6e281] [cursor=pointer]:
+                                  - /url: movies/gbp35-0a0ad940_p0.html
+                                  - img "final" [ref=f6e282]
+                              - cell "tokens=119511" [ref=f6e283]
+                            - row [ref=f6e284]:
+                              - cell [ref=f6e285]:
+                                - generic [ref=f6e286]:
+                                  - img "initial" [ref=f6e287]
+                                  - code [ref=f6e288]: cd82-fb555c5d
+                              - cell "0" [ref=f6e289]
+                              - cell "gave_up" [ref=f6e290]
+                              - cell "0.00" [ref=f6e291]
+                              - cell "0/6" [ref=f6e292]
+                              - cell "43" [ref=f6e293]
+                              - cell "78097" [ref=f6e294]
+                              - cell [ref=f6e295]:
+                                - link [ref=f6e296] [cursor=pointer]:
+                                  - /url: movies/gcd82-fb555c5d_p0.html
+                                  - img "final" [ref=f6e297]
+                              - cell "tokens=87595" [ref=f6e298]
+                            - row [ref=f6e299]:
+                              - cell [ref=f6e300]:
+                                - generic [ref=f6e301]:
+                                  - img "initial" [ref=f6e302]
+                                  - code [ref=f6e303]: cn04-2fe56bfb
+                              - cell "0" [ref=f6e304]
+                              - cell "gave_up" [ref=f6e305]
+                              - cell "4.76" [ref=f6e306]
+                              - cell "1/6" [ref=f6e307]
+                              - cell "15" [ref=f6e308]
+                              - cell "42716" [ref=f6e309]
+                              - cell [ref=f6e310]:
+                                - link [ref=f6e311] [cursor=pointer]:
+                                  - /url: movies/gcn04-2fe56bfb_p0.html
+                                  - img "final" [ref=f6e312]
+                              - cell "tokens=47428" [ref=f6e313]
+                            - row [ref=f6e314]:
+                              - cell [ref=f6e315]:
+                                - generic [ref=f6e316]:
+                                  - img "initial" [ref=f6e317]
+                                  - code [ref=f6e318]: dc22-fdcac232
+                              - cell "0" [ref=f6e319]
+                              - cell "gave_up" [ref=f6e320]
+                              - cell "0.00" [ref=f6e321]
+                              - cell "0/6" [ref=f6e322]
+                              - cell "68" [ref=f6e323]
+                              - cell "96059" [ref=f6e324]
+                              - cell [ref=f6e325]:
+                                - link [ref=f6e326] [cursor=pointer]:
+                                  - /url: movies/gdc22-fdcac232_p0.html
+                                  - img "final" [ref=f6e327]
+                              - cell "tokens=117469" [ref=f6e328]
+                            - row [ref=f6e329]:
+                              - cell [ref=f6e330]:
+                                - generic [ref=f6e331]:
+                                  - img "initial" [ref=f6e332]
+                                  - code [ref=f6e333]: ft09-0d8bbf25
+                              - cell "0" [ref=f6e334]
+                              - cell "gave_up" [ref=f6e335]
+                              - cell "47.62" [ref=f6e336]
+                              - cell "4/6" [ref=f6e337]
+                              - cell "93" [ref=f6e338]
+                              - cell "114614" [ref=f6e339]
+                              - cell [ref=f6e340]:
+                                - link [ref=f6e341] [cursor=pointer]:
+                                  - /url: movies/gft09-0d8bbf25_p0.html
+                                  - img "final" [ref=f6e342]
+                              - cell "tokens=119948" [ref=f6e343]
+                            - row [ref=f6e344]:
+                              - cell [ref=f6e345]:
+                                - generic [ref=f6e346]:
+                                  - img "initial" [ref=f6e347]
+                                  - code [ref=f6e348]: g50t-5849a774
+                              - cell "0" [ref=f6e349]
+                              - cell "gave_up" [ref=f6e350]
+                              - cell "0.00" [ref=f6e351]
+                              - cell "0/7" [ref=f6e352]
+                              - cell "57" [ref=f6e353]
+                              - cell "112605" [ref=f6e354]
+                              - cell [ref=f6e355]:
+                                - link [ref=f6e356] [cursor=pointer]:
+                                  - /url: movies/gg50t-5849a774_p0.html
+                                  - img "final" [ref=f6e357]
+                              - cell "tokens=116533" [ref=f6e358]
+                            - row [ref=f6e359]:
+                              - cell [ref=f6e360]:
+                                - generic [ref=f6e361]:
+                                  - img "initial" [ref=f6e362]
+                                  - code [ref=f6e363]: ka59-38d34dbb
+                              - cell "0" [ref=f6e364]
+                              - cell "gave_up" [ref=f6e365]
+                              - cell "3.57" [ref=f6e366]
+                              - cell "1/7" [ref=f6e367]
+                              - cell "43" [ref=f6e368]
+                              - cell "105966" [ref=f6e369]
+                              - cell [ref=f6e370]:
+                                - link [ref=f6e371] [cursor=pointer]:
+                                  - /url: movies/gka59-38d34dbb_p0.html
+                                  - img "final" [ref=f6e372]
+                              - cell "tokens=111391" [ref=f6e373]
+                            - row [ref=f6e374]:
+                              - cell [ref=f6e375]:
+                                - generic [ref=f6e376]:
+                                  - img "initial" [ref=f6e377]
+                                  - code [ref=f6e378]: lf52-271a04aa
+                              - cell "0" [ref=f6e379]
+                              - cell "gave_up" [ref=f6e380]
+                              - cell "0.00" [ref=f6e381]
+                              - cell "0/10" [ref=f6e382]
+                              - cell "15" [ref=f6e383]
+                              - cell "101555" [ref=f6e384]
+                              - cell [ref=f6e385]:
+                                - link [ref=f6e386] [cursor=pointer]:
+                                  - /url: movies/glf52-271a04aa_p0.html
+                                  - img "final" [ref=f6e387]
+                              - cell "tokens=112008" [ref=f6e388]
+                            - row [ref=f6e389]:
+                              - cell [ref=f6e390]:
+                                - generic [ref=f6e391]:
+                                  - img "initial" [ref=f6e392]
+                                  - code [ref=f6e393]: lp85-305b61c3
+                              - cell "0" [ref=f6e394]
+                              - cell "gave_up" [ref=f6e395]
+                              - cell "2.78" [ref=f6e396]
+                              - cell "1/8" [ref=f6e397]
+                              - cell "16" [ref=f6e398]
+                              - cell "91191" [ref=f6e399]
+                              - cell [ref=f6e400]:
+                                - link [ref=f6e401] [cursor=pointer]:
+                                  - /url: movies/glp85-305b61c3_p0.html
+                                  - img "final" [ref=f6e402]
+                              - cell "tokens=107455" [ref=f6e403]
+                            - row [ref=f6e404]:
+                              - cell [ref=f6e405]:
+                                - generic [ref=f6e406]:
+                                  - img "initial" [ref=f6e407]
+                                  - code [ref=f6e408]: ls20-9607627b
+                              - cell "0" [ref=f6e409]
+                              - cell "gave_up" [ref=f6e410]
+                              - cell "3.57" [ref=f6e411]
+                              - cell "1/7" [ref=f6e412]
+                              - cell "1245" [ref=f6e413]
+                              - cell "100360" [ref=f6e414]
+                              - cell [ref=f6e415]:
+                                - link [ref=f6e416] [cursor=pointer]:
+                                  - /url: movies/gls20-9607627b_p0.html
+                                  - img "final" [ref=f6e417]
+                                  - emphasis [ref=f6e418]: subsampled
+                              - cell "tokens=100360" [ref=f6e419]
+                            - row [ref=f6e420]:
+                              - cell [ref=f6e421]:
+                                - generic [ref=f6e422]:
+                                  - img "initial" [ref=f6e423]
+                                  - code [ref=f6e424]: m0r0-492f87ba
+                              - cell "0" [ref=f6e425]
+                              - cell "gave_up" [ref=f6e426]
+                              - cell "0.00" [ref=f6e427]
+                              - cell "0/6" [ref=f6e428]
+                              - cell "0" [ref=f6e429]
+                              - cell "0" [ref=f6e430]
+                              - cell "—" [ref=f6e431]
+                              - cell "tokens=119000" [ref=f6e432]
+                            - row [ref=f6e433]:
+                              - cell [ref=f6e434]:
+                                - generic [ref=f6e435]:
+                                  - img "initial" [ref=f6e436]
+                                  - code [ref=f6e437]: r11l-495a7899
+                              - cell "0" [ref=f6e438]
+                              - cell "gave_up" [ref=f6e439]
+                              - cell "4.76" [ref=f6e440]
+                              - cell "1/6" [ref=f6e441]
+                              - cell "23" [ref=f6e442]
+                              - cell "63853" [ref=f6e443]
+                              - cell [ref=f6e444]:
+                                - link [ref=f6e445] [cursor=pointer]:
+                                  - /url: movies/gr11l-495a7899_p0.html
+                                  - img "final" [ref=f6e446]
+                              - cell "tokens=117607" [ref=f6e447]
+                            - row [ref=f6e448]:
+                              - cell [ref=f6e449]:
+                                - generic [ref=f6e450]:
+                                  - img "initial" [ref=f6e451]
+                                  - code [ref=f6e452]: re86-8af5384d
+                              - cell "0" [ref=f6e453]
+                              - cell "gave_up" [ref=f6e454]
+                              - cell "0.00" [ref=f6e455]
+                              - cell "0/8" [ref=f6e456]
+                              - cell "101" [ref=f6e457]
+                              - cell "77270" [ref=f6e458]
+                              - cell [ref=f6e459]:
+                                - link [ref=f6e460] [cursor=pointer]:
+                                  - /url: movies/gre86-8af5384d_p0.html
+                                  - img "final" [ref=f6e461]
+                              - cell "tokens=94957" [ref=f6e462]
+                            - row [ref=f6e463]:
+                              - cell [ref=f6e464]:
+                                - generic [ref=f6e465]:
+                                  - img "initial" [ref=f6e466]
+                                  - code [ref=f6e467]: s5i5-18d95033
+                              - cell "0" [ref=f6e468]
+                              - cell "gave_up" [ref=f6e469]
+                              - cell "2.78" [ref=f6e470]
+                              - cell "1/8" [ref=f6e471]
+                              - cell "38" [ref=f6e472]
+                              - cell "117236" [ref=f6e473]
+                              - cell [ref=f6e474]:
+                                - link [ref=f6e475] [cursor=pointer]:
+                                  - /url: movies/gs5i5-18d95033_p0.html
+                                  - img "final" [ref=f6e476]
+                              - cell "tokens=119249" [ref=f6e477]
+                            - row [ref=f6e478]:
+                              - cell [ref=f6e479]:
+                                - generic [ref=f6e480]:
+                                  - img "initial" [ref=f6e481]
+                                  - code [ref=f6e482]: sb26-7fbdac44
+                              - cell "0" [ref=f6e483]
+                              - cell "gave_up" [ref=f6e484]
+                              - cell "2.78" [ref=f6e485]
+                              - cell "1/8" [ref=f6e486]
+                              - cell "84" [ref=f6e487]
+                              - cell "115738" [ref=f6e488]
+                              - cell [ref=f6e489]:
+                                - link [ref=f6e490] [cursor=pointer]:
+                                  - /url: movies/gsb26-7fbdac44_p0.html
+                                  - img "final" [ref=f6e491]
+                              - cell "tokens=118889" [ref=f6e492]
+                            - row [ref=f6e493]:
+                              - cell [ref=f6e494]:
+                                - generic [ref=f6e495]:
+                                  - img "initial" [ref=f6e496]
+                                  - code [ref=f6e497]: sc25-635fd71a
+                              - cell "0" [ref=f6e498]
+                              - cell "gave_up" [ref=f6e499]
+                              - cell "0.00" [ref=f6e500]
+                              - cell "0/6" [ref=f6e501]
+                              - cell "73" [ref=f6e502]
+                              - cell "118840" [ref=f6e503]
+                              - cell [ref=f6e504]:
+                                - link [ref=f6e505] [cursor=pointer]:
+                                  - /url: movies/gsc25-635fd71a_p0.html
+                                  - img "final" [ref=f6e506]
+                              - cell "tokens=118840" [ref=f6e507]
+                            - row [ref=f6e508]:
+                              - cell [ref=f6e509]:
+                                - generic [ref=f6e510]:
+                                  - img "initial" [ref=f6e511]
+                                  - code [ref=f6e512]: sk48-d8078629
+                              - cell "0" [ref=f6e513]
+                              - cell "gave_up" [ref=f6e514]
+                              - cell "0.00" [ref=f6e515]
+                              - cell "0/8" [ref=f6e516]
+                              - cell "48" [ref=f6e517]
+                              - cell "71148" [ref=f6e518]
+                              - cell [ref=f6e519]:
+                                - link [ref=f6e520] [cursor=pointer]:
+                                  - /url: movies/gsk48-d8078629_p0.html
+                                  - img "final" [ref=f6e521]
+                              - cell "tokens=99996" [ref=f6e522]
+                            - row [ref=f6e523]:
+                              - cell [ref=f6e524]:
+                                - generic [ref=f6e525]:
+                                  - img "initial" [ref=f6e526]
+                                  - code [ref=f6e527]: sp80-589a99af
+                              - cell "0" [ref=f6e528]
+                              - cell "gave_up" [ref=f6e529]
+                              - cell "4.76" [ref=f6e530]
+                              - cell "1/6" [ref=f6e531]
+                              - cell "64" [ref=f6e532]
+                              - cell "96278" [ref=f6e533]
+                              - cell [ref=f6e534]:
+                                - link [ref=f6e535] [cursor=pointer]:
+                                  - /url: movies/gsp80-589a99af_p0.html
+                                  - img "final" [ref=f6e536]
+                              - cell "tokens=104311" [ref=f6e537]
+                            - row [ref=f6e538]:
+                              - cell [ref=f6e539]:
+                                - generic [ref=f6e540]:
+                                  - img "initial" [ref=f6e541]
+                                  - code [ref=f6e542]: su15-1944f8ab
+                              - cell "0" [ref=f6e543]
+                              - cell "gave_up" [ref=f6e544]
+                              - cell "2.22" [ref=f6e545]
+                              - cell "1/9" [ref=f6e546]
+                              - cell "24" [ref=f6e547]
+                              - cell "98231" [ref=f6e548]
+                              - cell [ref=f6e549]:
+                                - link [ref=f6e550] [cursor=pointer]:
+                                  - /url: movies/gsu15-1944f8ab_p0.html
+                                  - img "final" [ref=f6e551]
+                              - cell "tokens=106340" [ref=f6e552]
+                            - row [ref=f6e553]:
+                              - cell [ref=f6e554]:
+                                - generic [ref=f6e555]:
+                                  - img "initial" [ref=f6e556]
+                                  - code [ref=f6e557]: tn36-ef4dde99
+                              - cell "0" [ref=f6e558]
+                              - cell "gave_up" [ref=f6e559]
+                              - cell "0.00" [ref=f6e560]
+                              - cell "0/7" [ref=f6e561]
+                              - cell "25" [ref=f6e562]
+                              - cell "96997" [ref=f6e563]
+                              - cell [ref=f6e564]:
+                                - link [ref=f6e565] [cursor=pointer]:
+                                  - /url: movies/gtn36-ef4dde99_p0.html
+                                  - img "final" [ref=f6e566]
+                              - cell "tokens=103169" [ref=f6e567]
+                            - row [ref=f6e568]:
+                              - cell [ref=f6e569]:
+                                - generic [ref=f6e570]:
+                                  - img "initial" [ref=f6e571]
+                                  - code [ref=f6e572]: tr87-cd924810
+                              - cell "0" [ref=f6e573]
+                              - cell "gave_up" [ref=f6e574]
+                              - cell "0.00" [ref=f6e575]
+                              - cell "0/6" [ref=f6e576]
+                              - cell "130" [ref=f6e577]
+                              - cell "108937" [ref=f6e578]
+                              - cell [ref=f6e579]:
+                                - link [ref=f6e580] [cursor=pointer]:
+                                  - /url: movies/gtr87-cd924810_p0.html
+                                  - img "final" [ref=f6e581]
+                              - cell "tokens=118988" [ref=f6e582]
+                            - row [ref=f6e583]:
+                              - cell [ref=f6e584]:
+                                - generic [ref=f6e585]:
+                                  - img "initial" [ref=f6e586]
+                                  - code [ref=f6e587]: tu93-0768757b
+                              - cell "0" [ref=f6e588]
+                              - cell "gave_up" [ref=f6e589]
+                              - cell "6.67" [ref=f6e590]
+                              - cell "2/9" [ref=f6e591]
+                              - cell "39" [ref=f6e592]
+                              - cell "57823" [ref=f6e593]
+                              - cell [ref=f6e594]:
+                                - link [ref=f6e595] [cursor=pointer]:
+                                  - /url: movies/gtu93-0768757b_p0.html
+                                  - img "final" [ref=f6e596]
+                              - cell "tokens=104057" [ref=f6e597]
+                            - row [ref=f6e598]:
+                              - cell [ref=f6e599]:
+                                - generic [ref=f6e600]:
+                                  - img "initial" [ref=f6e601]
+                                  - code [ref=f6e602]: vc33-5430563c
+                              - cell "0" [ref=f6e603]
+                              - cell "gave_up" [ref=f6e604]
+                              - cell "10.71" [ref=f6e605]
+                              - cell "2/7" [ref=f6e606]
+                              - cell "27" [ref=f6e607]
+                              - cell "86297" [ref=f6e608]
+                              - cell [ref=f6e609]:
+                                - link [ref=f6e610] [cursor=pointer]:
+                                  - /url: movies/gvc33-5430563c_p0.html
+                                  - img "final" [ref=f6e611]
+                              - cell "tokens=91773" [ref=f6e612]
+                            - row [ref=f6e613]:
+                              - cell [ref=f6e614]:
+                                - generic [ref=f6e615]:
+                                  - img "initial" [ref=f6e616]
+                                  - code [ref=f6e617]: wa30-ee6fef47
+                              - cell "0" [ref=f6e618]
+                              - cell "gave_up" [ref=f6e619]
+                              - cell "2.22" [ref=f6e620]
+                              - cell "1/9" [ref=f6e621]
+                              - cell "141" [ref=f6e622]
+                              - cell "118734" [ref=f6e623]
+                              - cell [ref=f6e624]:
+                                - link [ref=f6e625] [cursor=pointer]:
+                                  - /url: movies/gwa30-ee6fef47_p0.html
+                                  - img "final" [ref=f6e626]
+                              - cell "tokens=119754" [ref=f6e627]
+        - generic [ref=f4e271]:
+          - separator [ref=f4e272]
+          - generic [ref=f4e273]:
+            - heading "License" [level=2] [ref=f4e274]
+            - paragraph [ref=f4e275]:
+              - text: This Notebook has been released under the
+              - link "Apache 2.0" [ref=f4e276] [cursor=pointer]:
+                - /url: http://www.apache.org/licenses/LICENSE-2.0
+              - text: open source license.
+          - generic [ref=f4e277]:
+            - heading "Continue exploring" [level=2] [ref=f4e278]
+            - list [ref=f4e279]:
+              - listitem "Input List Item" [ref=f4e280]:
+                - generic [ref=f4e281]:
+                  - link "Input" [ref=f4e282] [cursor=pointer]:
+                    - generic [ref=f4e286]:
+                      - generic [ref=f4e287]: Input
+                      - generic [ref=f4e288]: 4 files
+                  - generic [aria-hidden] [ref=f4e290] [cursor=pointer]: arrow_right_alt
+              - listitem "Output List Item" [ref=f4e291]:
+                - generic [ref=f4e292]:
+                  - link "Output" [ref=f4e293] [cursor=pointer]:
+                    - generic [ref=f4e297]:
+                      - generic [ref=f4e298]: Output
+                      - generic [ref=f4e299]: 211 files
+                  - generic [aria-hidden] [ref=f4e301] [cursor=pointer]: arrow_right_alt
+              - listitem "Logs List Item" [ref=f4e302]:
+                - generic [ref=f4e303]:
+                  - link "Logs" [ref=f4e304] [cursor=pointer]:
+                    - generic [ref=f4e308]:
+                      - generic [ref=f4e309]: Logs
+                      - generic [ref=f4e310]: 8373.2 second run - successful
+                  - generic [aria-hidden] [ref=f4e312] [cursor=pointer]: arrow_right_alt
+              - listitem "Comments List Item" [ref=f4e313]:
+                - generic [ref=f4e314]:
+                  - link "Comments" [ref=f4e315] [cursor=pointer]:
+                    - generic [ref=f4e319]:
+                      - generic [ref=f4e320]: Comments
+                      - generic [ref=f4e321]: 0 comments
+                  - generic [aria-hidden] [ref=f4e323] [cursor=pointer]: arrow_right_alt
+  - alert [ref=f4e324]

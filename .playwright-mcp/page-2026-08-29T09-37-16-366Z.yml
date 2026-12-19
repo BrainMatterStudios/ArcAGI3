@@ -1,0 +1,9 @@
+- generic [ref=f42e2]:
+  - heading "ARC-AGI-3 Leaderboard History" [level=1] [ref=f42e3]
+  - generic [ref=f42e4]:
+    - link "ARC-AGI-3" [ref=f42e5] [cursor=pointer]:
+      - /url: "?comp=arc3"
+    - link "ARC-AGI-2" [ref=f42e6] [cursor=pointer]:
+      - /url: "?comp=arc2"
+  - generic [ref=f42e7]: Loading data...
+  - generic [ref=f42e8]: Loading...

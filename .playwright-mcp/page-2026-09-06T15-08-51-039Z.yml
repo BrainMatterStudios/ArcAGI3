@@ -1,0 +1,672 @@
+- generic [ref=f9e2]:
+  - navigation "Main Kaggle page navigation" [ref=f9e3]:
+    - generic [ref=f9e5]:
+      - button "Navigation menu" [ref=f9e7] [cursor=pointer]: menu
+      - link "Skip to content" [ref=f9e8] [cursor=pointer]:
+        - /url: "#site-content"
+        - text: Skip tocontent
+      - link "Return to Kaggle home page" [ref=f9e10] [cursor=pointer]:
+        - /url: /
+    - button "Create" [ref=f9e12] [cursor=pointer]
+    - generic [ref=f9e21]:
+      - list [ref=f9e22]:
+        - listitem "Home List Item" [ref=f9e23]:
+          - link "Home" [ref=f9e25] [cursor=pointer]:
+            - /url: /
+            - generic [ref=f9e26]:
+              - generic [aria-hidden] [ref=f9e29]: explore
+              - paragraph [ref=f9e31]: Home
+        - listitem "Competitions List Item" [ref=f9e32]:
+          - link "Competitions" [ref=f9e34] [cursor=pointer]:
+            - /url: /competitions
+            - generic [ref=f9e35]:
+              - generic [aria-hidden] [ref=f9e38]: emoji_events
+              - paragraph [ref=f9e40]: Competitions
+        - listitem "Benchmarks List Item" [ref=f9e42]:
+          - link "Benchmarks" [ref=f9e44] [cursor=pointer]:
+            - /url: /benchmarks
+            - generic [ref=f9e45]:
+              - generic [aria-hidden] [ref=f9e48]: leaderboard
+              - paragraph [ref=f9e50]: Benchmarks
+        - listitem "Game Arena List Item" [ref=f9e51]:
+          - link "Game Arena" [ref=f9e53] [cursor=pointer]:
+            - /url: /game-arena
+            - generic [ref=f9e54]:
+              - generic [aria-hidden] [ref=f9e57]: smart_toy
+              - paragraph [ref=f9e59]: Game Arena
+      - list [ref=f9e60]:
+        - listitem "Data Hub List Item" [ref=f9e61]:
+          - generic [ref=f9e62]:
+            - link "Data Hub" [expanded] [ref=f9e63] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=f9e64]:
+                - generic [aria-hidden] [ref=f9e67]: code
+                - paragraph [ref=f9e69]: Data Hub
+            - button "Collapse" [ref=f9e71] [cursor=pointer]: expand_less
+      - list [ref=f9e72]:
+        - listitem "More on Kaggle List Item" [ref=f9e73]:
+          - generic [ref=f9e74]:
+            - link "More on Kaggle" [expanded] [ref=f9e75] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=f9e76]:
+                - generic [aria-hidden] [ref=f9e79]: format_list_bulleted
+                - paragraph [ref=f9e81]: More
+            - button "Collapse" [ref=f9e83] [cursor=pointer]: expand_less
+  - navigation "Main menu, search and your account" [ref=f9e85]:
+    - generic [ref=f9e86]:
+      - generic [ref=f9e90]:
+        - generic [ref=f9e91]: search
+        - textbox "Search" [ref=f9e92]
+        - group [aria-hidden]
+      - generic [ref=f9e94]:
+        - link [ref=f9e95] [cursor=pointer]:
+          - /url: /account/login?phase=startSignInTab&returnUrl=%2Fcompetitions%2Farc-prize-2026-arc-agi-3%2Fdiscussion%2F739186
+          - button "Sign In" [ref=f9e96]
+        - link [ref=f9e98] [cursor=pointer]:
+          - /url: /account/login?phase=startRegisterTab&returnUrl=%2Fcompetitions%2Farc-prize-2026-arc-agi-3%2Fdiscussion%2F739186
+          - button "Register" [ref=f9e99]
+  - main [ref=f9e101]:
+    - generic [ref=f9e103]:
+      - generic [ref=f9e104]: Kaggle uses cookies from Google to deliver and enhance the quality of its services and to analyze traffic.
+      - generic [ref=f9e105]:
+        - link "Learn more" [ref=f9e106] [cursor=pointer]:
+          - /url: /cookies
+        - generic [ref=f9e108] [cursor=pointer]: OK, Got it.
+    - generic [ref=f9e111]:
+      - generic [ref=f9e113]:
+        - generic [ref=f9e114]:
+          - link "Abstraction and Reasoning Corpus's profile" [ref=f9e115] [cursor=pointer]:
+            - /url: /organizations/arc
+            - generic "Abstraction and Reasoning Corpus" [ref=f9e116]
+          - generic [ref=f9e120]:
+            - generic [ref=f9e121]: Abstraction and Reasoning Corpus
+            - generic [ref=f9e123]: · Featured Code Competition · 2 months to go
+          - generic [ref=f9e124]:
+            - button "Join Competition" [ref=f9e126] [cursor=pointer]
+            - button "Competition options menu collapsed" [ref=f9e129] [cursor=pointer]: more_horiz
+        - generic [ref=f9e131]:
+          - heading "ARC Prize 2026 - ARC-AGI-3" [level=1] [ref=f9e132]
+          - paragraph [ref=f9e134]: Create an AI capable of fluid intelligence
+      - generic [ref=f9e138]:
+        - tablist [ref=f9e145]:
+          - tab "Overview, 1 of 7" [ref=f9e146] [cursor=pointer]:
+            - generic [ref=f9e147]: Overview
+          - tab "Data, 2 of 7" [ref=f9e148] [cursor=pointer]:
+            - generic [ref=f9e149]: Data
+          - tab "Code, 3 of 7" [ref=f9e150] [cursor=pointer]:
+            - generic [ref=f9e151]: Code
+          - tab "Models, 4 of 7" [ref=f9e152] [cursor=pointer]:
+            - generic [ref=f9e153]: Models
+          - tab "Discussion, 5 of 7" [selected] [ref=f9e154] [cursor=pointer]:
+            - generic [ref=f9e155]: Discussion
+          - tab "Leaderboard, 6 of 7" [ref=f9e156] [cursor=pointer]:
+            - generic [ref=f9e157]: Leaderboard
+          - tab "Rules, 7 of 7" [ref=f9e158] [cursor=pointer]:
+            - generic [ref=f9e159]: Rules
+        - separator [ref=f9e161]
+      - generic [ref=f9e165]:
+        - generic [ref=f9e166]:
+          - generic [ref=f9e167]:
+            - generic [ref=f9e168]:
+              - link "Chan Kha Vu's profile" [ref=f9e169] [cursor=pointer]:
+                - /url: /chankhavu
+                - generic "Chan Kha Vu" [ref=f9e170]
+              - generic [ref=f9e174]:
+                - link "Chan Kha Vu" [ref=f9e175] [cursor=pointer]:
+                  - /url: /chankhavu
+                - text: ·
+                - generic [ref=f9e176]: Posted 4 days ago
+            - generic [ref=f9e177]:
+              - generic [ref=f9e178]:
+                - button "Upvote" [ref=f9e179] [cursor=pointer]:
+                  - generic [ref=f9e180]: arrow_drop_up
+                - button "8 votes" [ref=f9e181] [cursor=pointer]: "8"
+              - button "More Options for this Topic" [ref=f9e182] [cursor=pointer]: more_vert
+            - heading "Mostik.AI - amazing results, but... 12 members out of 8 allowed?" [level=3] [ref=f9e183]
+            - generic [ref=f9e186]:
+              - paragraph [ref=f9e187]:
+                - text: First, congrats to
+                - strong [ref=f9e188]: Mostik.AI
+                - text: with the soft launch and amazing results! Hope the community will be able to learn from you once the Competition ends.
+              - paragraph [ref=f9e189]:
+                - text: "However, the following tweet caught my attention:"
+                - link "https://x.com/aimalysheva/status/2095232794792255848 (opens in a new tab)" [ref=f9e190] [cursor=pointer]:
+                  - /url: https://x.com/aimalysheva/status/2095232794792255848
+                  - text: https://x.com/aimalysheva/status/2095232794792255848
+                - text: In this tweet,
+                - strong [ref=f9e191]: the team admitted they had 12 members actively working on this competition.
+              - paragraph [ref=f9e192]: "Per competition rules:"
+              - blockquote [ref=f9e193]:
+                - list [ref=f9e194]:
+                  - listitem [ref=f9e195]:
+                    - paragraph [ref=f9e196]: TEAM LIMITS a. The maximum Team size is eight (8)…
+                  - listitem [ref=f9e197]:
+                    - paragraph [ref=f9e198]: INDIVIDUALS AND TEAMS a. Individual Account. You may make Submissions only under one, unique Kaggle.com account. You will be disqualified if you make Submissions through more than one Kaggle account, or attempt to falsify an account to act as your proxy… Each Team member must be a single individual with a separate Kaggle account. You must register individually for the Competition before joining a Team. You must confirm your Team membership to make it official by responding to the Team notification message sent to your Kaggle account. Team membership may not exceed the Maximum Team Size stated on the Competition Website… d. Private Sharing. No private sharing outside of Teams. Privately sharing code or data outside of Teams is not permitted. It's okay to share code if made available to all Participants on the forums.
+              - paragraph [ref=f9e199]: I'm sure the team might not be fully aware of the strict Kaggle competition rules (no private sharing, no other contributors other than the registered team on the LB, and so on).
+              - paragraph [ref=f9e200]:
+                - link "@ryanholbrook (opens in a new tab)" [ref=f9e201] [cursor=pointer]:
+                  - /url: https://www.kaggle.com/ryanholbrook
+                  - text: "@ryanholbrook"
+                - link "@macruzbar (opens in a new tab)" [ref=f9e202] [cursor=pointer]:
+                  - /url: https://www.kaggle.com/macruzbar
+                  - text: "@macruzbar"
+            - generic [ref=f9e205]:
+              - generic [ref=f9e207]:
+                - img "thankYou" [ref=f9e209]
+                - generic [ref=f9e210]: "2"
+              - generic [ref=f9e212]:
+                - img "kaggle" [ref=f9e214]
+                - generic [ref=f9e215]: "2"
+          - separator [ref=f9e216]
+        - generic [ref=f9e217]:
+          - generic [ref=f9e218]:
+            - paragraph [ref=f9e221]:
+              - paragraph [ref=f9e222]:
+                - text: Please
+                - link "sign in opens in new window" [ref=f9e223] [cursor=pointer]:
+                  - /url: /account/login
+                  - text: sign in
+                - text: to reply to this topic.
+            - separator [ref=f9e224]
+          - generic [ref=f9e226]:
+            - generic [ref=f9e227]:
+              - generic [aria-hidden] [ref=f9e228]: comment
+              - heading "15 Comments" [level=2] [ref=f9e230]
+            - generic [ref=f9e233]:
+              - combobox "Select combobox. Hotness currently selected." [ref=f9e234] [cursor=pointer]:
+                - generic [ref=f9e235]: Hotness
+              - textbox [aria-hidden]: Hotness
+          - generic [ref=f9e237]:
+            - generic [ref=f9e238]:
+              - generic [ref=f9e242]:
+                - link "斬る's profile" [ref=f9e243] [cursor=pointer]:
+                  - /url: /handawang
+                  - generic "斬る" [ref=f9e244]
+                - generic [ref=f9e250]:
+                  - link [ref=f9e252] [cursor=pointer]:
+                    - /url: /handawang
+                    - heading "斬る" [level=3] [ref=f9e253]
+                  - generic [ref=f9e254]:
+                    - paragraph [ref=f9e255]: Posted 2 days ago
+                    - paragraph [ref=f9e257]: · 59th in this Competition
+                - generic [ref=f9e259]:
+                  - generic [ref=f9e260]:
+                    - button "Upvote" [ref=f9e261] [cursor=pointer]:
+                      - generic [ref=f9e262]: arrow_drop_up
+                    - button "2 votes" [ref=f9e263] [cursor=pointer]: "2"
+                  - button "More Options for this Comment" [ref=f9e264] [cursor=pointer]: more_vert
+                - paragraph [ref=f9e268]: I don't think this should be considered a violation. You can simply think of it as people from the same company working in the same office. Yes, they may discuss AI-related topics—not necessarily limited to this particular competition—and gain inspiration from those discussions, but that is not the same as 12 people sharing a small number of accounts.
+                - generic [ref=f9e269]:
+                  - generic [ref=f9e274]:
+                    - link "Chan Kha Vu's profile" [ref=f9e275] [cursor=pointer]:
+                      - /url: /chankhavu
+                      - generic "Chan Kha Vu" [ref=f9e276]
+                    - generic [ref=f9e282]:
+                      - generic [ref=f9e283]:
+                        - link [ref=f9e284] [cursor=pointer]:
+                          - /url: /chankhavu
+                          - heading "Chan Kha Vu" [level=3] [ref=f9e285]
+                        - generic [ref=f9e286]: Topic Author
+                      - paragraph [ref=f9e289]: Posted 2 days ago
+                    - generic [ref=f9e291]:
+                      - generic [ref=f9e292]:
+                        - button "Upvote" [ref=f9e293] [cursor=pointer]:
+                          - generic [ref=f9e294]: arrow_drop_up
+                        - button "1 votes" [ref=f9e295] [cursor=pointer]: "1"
+                      - button "More Options for this Comment" [ref=f9e296] [cursor=pointer]: more_vert
+                    - generic [ref=f9e299]:
+                      - paragraph [ref=f9e300]: It's pretty rare for a team to have more contributors (other than private sharing scenarios). Interpretation of the rule is up to Kaggle admins and organizers to decide. Mostik team's participation is a win for open-source, so my post here does not mean malice in any way, but just putting it out here to resolve any potential issues early (rather than late in the competition).
+                      - paragraph [ref=f9e301]:
+                        - text: A good framework to think about Kaggle is that, it's more like a sport than science/benchmarks. People like
+                        - link "@cpmpml (opens in a new tab)" [ref=f9e302] [cursor=pointer]:
+                          - /url: https://www.kaggle.com/cpmpml
+                          - text: "@cpmpml"
+                        - text: (and most GMs) always play by the most strict version of the rules.
+                    - generic [ref=f9e303]:
+                      - generic [ref=f9e308]:
+                        - link "Shair Khan's profile" [ref=f9e309] [cursor=pointer]:
+                          - /url: /datascikhan
+                          - generic "Shair Khan" [ref=f9e310]
+                        - generic [ref=f9e316]:
+                          - link [ref=f9e318] [cursor=pointer]:
+                            - /url: /datascikhan
+                            - heading "Shair Khan" [level=3] [ref=f9e319]
+                          - paragraph [ref=f9e321]: Posted 2 days ago
+                        - generic [ref=f9e323]:
+                          - generic [ref=f9e324]:
+                            - button "Upvote" [ref=f9e325] [cursor=pointer]:
+                              - generic [ref=f9e326]: arrow_drop_up
+                            - button "-1 votes" [ref=f9e327] [cursor=pointer]: "-1"
+                          - button "More Options for this Comment" [ref=f9e328] [cursor=pointer]: more_vert
+                        - generic [ref=f9e331]:
+                          - paragraph [ref=f9e332]:
+                            - text: Spot on,
+                            - link "@chankhavu (opens in a new tab)" [ref=f9e333] [cursor=pointer]:
+                              - /url: https://www.kaggle.com/chankhavu
+                              - text: "@chankhavu"
+                            - text: . Comparing Kaggle to a regulated sport is the exact right framing.
+                          - paragraph [ref=f9e334]: In professional sports, having a roster cap of 8 players doesn't mean you can secretly keep 4 extra players on the bench feeding tactics and training data from the sidelines just because they work in the same corporate office.
+                          - paragraph [ref=f9e335]: Bringing this up early is a massive service to the competition. It prevents the absolute heartbreak of a team dominating for months only to get disqualified or heavily scrutinized right before the medals drop. Whether it's a gray area or an outright breach, clarity from the admins now is miles better than a retroactive disaster later.
+                      - generic [ref=f9e340]:
+                        - link "Chan Kha Vu's profile" [ref=f9e341] [cursor=pointer]:
+                          - /url: /chankhavu
+                          - generic "Chan Kha Vu" [ref=f9e342]
+                        - generic [ref=f9e348]:
+                          - generic [ref=f9e349]:
+                            - link [ref=f9e350] [cursor=pointer]:
+                              - /url: /chankhavu
+                              - heading "Chan Kha Vu" [level=3] [ref=f9e351]
+                            - generic [ref=f9e352]: Topic Author
+                          - paragraph [ref=f9e355]: Posted 2 days ago
+                        - generic [ref=f9e357]:
+                          - generic [ref=f9e358]:
+                            - button "Upvote" [ref=f9e359] [cursor=pointer]:
+                              - generic [ref=f9e360]: arrow_drop_up
+                            - button "1 votes" [ref=f9e361] [cursor=pointer]: "1"
+                          - button "More Options for this Comment" [ref=f9e362] [cursor=pointer]: more_vert
+                        - paragraph [ref=f9e366]: Usually I'm against AI comments… but the generated image had me lmao
+                      - generic [ref=f9e371]:
+                        - link "Shair Khan's profile" [ref=f9e372] [cursor=pointer]:
+                          - /url: /datascikhan
+                          - generic "Shair Khan" [ref=f9e373]
+                        - generic [ref=f9e379]:
+                          - link [ref=f9e381] [cursor=pointer]:
+                            - /url: /datascikhan
+                            - heading "Shair Khan" [level=3] [ref=f9e382]
+                          - paragraph [ref=f9e384]: Posted 2 days ago
+                        - generic [ref=f9e386]:
+                          - generic [ref=f9e387]:
+                            - button "Upvote" [ref=f9e388] [cursor=pointer]:
+                              - generic [ref=f9e389]: arrow_drop_up
+                            - button "0 votes" [ref=f9e390] [cursor=pointer]: "0"
+                          - button "More Options for this Comment" [ref=f9e391] [cursor=pointer]: more_vert
+                        - paragraph [ref=f9e395]: I'm tooo against ai but i use only for Fun 😁
+                  - generic [ref=f9e400]:
+                    - link "CPMP's profile" [ref=f9e401] [cursor=pointer]:
+                      - /url: /cpmpml
+                      - generic "CPMP" [ref=f9e402]
+                    - generic [ref=f9e408]:
+                      - link [ref=f9e410] [cursor=pointer]:
+                        - /url: /cpmpml
+                        - heading "CPMP" [level=3] [ref=f9e411]
+                      - paragraph [ref=f9e413]: Posted 2 days ago
+                    - generic [ref=f9e415]:
+                      - generic [ref=f9e416]:
+                        - button "Upvote" [ref=f9e417] [cursor=pointer]:
+                          - generic [ref=f9e418]: arrow_drop_up
+                        - button "0 votes" [ref=f9e419] [cursor=pointer]: "0"
+                      - button "More Options for this Comment" [ref=f9e420] [cursor=pointer]: more_vert
+                    - paragraph [ref=f9e424]: Did you read the text in the image above? It clearly says that a team of 12 worked on arc agi3.
+                    - generic [ref=f9e425]:
+                      - generic [ref=f9e430]:
+                        - link "斬る's profile" [ref=f9e431] [cursor=pointer]:
+                          - /url: /handawang
+                          - generic "斬る" [ref=f9e432]
+                        - generic [ref=f9e438]:
+                          - link [ref=f9e440] [cursor=pointer]:
+                            - /url: /handawang
+                            - heading "斬る" [level=3] [ref=f9e441]
+                          - generic [ref=f9e442]:
+                            - paragraph [ref=f9e443]: Posted 2 days ago
+                            - paragraph [ref=f9e445]: · 59th in this Competition
+                        - generic [ref=f9e447]:
+                          - generic [ref=f9e448]:
+                            - button "Upvote" [ref=f9e449] [cursor=pointer]:
+                              - generic [ref=f9e450]: arrow_drop_up
+                            - button "2 votes" [ref=f9e451] [cursor=pointer]: "2"
+                          - button "More Options for this Comment" [ref=f9e452] [cursor=pointer]: more_vert
+                        - paragraph [ref=f9e456]: Sorry, English isn’t my first language, but my understanding of the image is simply that there are 12 PhDs in one room, and that they currently hold the top spot on the ARC-AGI-3 leaderboard. I don’t see how we can infer from this alone that all 12 of them are collaborating on the ARC-AGI-3 competition. The rules are important, and if they really did violate them, then a penalty would absolutely be justified. But at this point, I don’t think this post or image constitutes solid evidence of a rule violation. Until I see more convincing evidence, I’m more interested in seeing how far they can continue to push the leaderboard.
+                      - generic [ref=f9e461]:
+                        - link "斬る's profile" [ref=f9e462] [cursor=pointer]:
+                          - /url: /handawang
+                          - generic "斬る" [ref=f9e463]
+                        - generic [ref=f9e469]:
+                          - link [ref=f9e471] [cursor=pointer]:
+                            - /url: /handawang
+                            - heading "斬る" [level=3] [ref=f9e472]
+                          - generic [ref=f9e473]:
+                            - paragraph [ref=f9e474]: Posted 2 days ago
+                            - paragraph [ref=f9e476]: · 59th in this Competition
+                        - generic [ref=f9e478]:
+                          - generic [ref=f9e479]:
+                            - button "Upvote" [ref=f9e480] [cursor=pointer]:
+                              - generic [ref=f9e481]: arrow_drop_up
+                            - button "2 votes" [ref=f9e482] [cursor=pointer]: "2"
+                          - button "More Options for this Comment" [ref=f9e483] [cursor=pointer]: more_vert
+                        - paragraph [ref=f9e487]: Or, taking a step back, suppose a 12-person team is working on a broader research project, and six of them apply that research to this competition. In that hypothetical scenario, should everyone involved in the broader project be considered a participant in the competition? My understanding of what constitutes a rule violation may simply be somewhat narrower.
+                      - generic [ref=f9e492]:
+                        - link "CPMP's profile" [ref=f9e493] [cursor=pointer]:
+                          - /url: /cpmpml
+                          - generic "CPMP" [ref=f9e494]
+                        - generic [ref=f9e500]:
+                          - link [ref=f9e502] [cursor=pointer]:
+                            - /url: /cpmpml
+                            - heading "CPMP" [level=3] [ref=f9e503]
+                          - paragraph [ref=f9e505]: Posted 2 days ago
+                        - generic [ref=f9e507]:
+                          - generic [ref=f9e508]:
+                            - button "Upvote" [ref=f9e509] [cursor=pointer]:
+                              - generic [ref=f9e510]: arrow_drop_up
+                            - button "0 votes" [ref=f9e511] [cursor=pointer]: "0"
+                          - button "More Options for this Comment" [ref=f9e512] [cursor=pointer]: more_vert
+                        - paragraph [ref=f9e516]: That's not what the text says.
+              - separator [ref=f9e517]
+            - generic [ref=f9e518]:
+              - generic [ref=f9e522]:
+                - link "Navneet's profile" [ref=f9e523] [cursor=pointer]:
+                  - /url: /navneetbende
+                  - generic "Navneet" [ref=f9e524]
+                - generic [ref=f9e530]:
+                  - link [ref=f9e532] [cursor=pointer]:
+                    - /url: /navneetbende
+                    - heading "Navneet" [level=3] [ref=f9e533]
+                  - paragraph [ref=f9e535]: Posted 2 days ago
+                - generic [ref=f9e537]:
+                  - generic [ref=f9e538]:
+                    - button "Upvote" [ref=f9e539] [cursor=pointer]:
+                      - generic [ref=f9e540]: arrow_drop_up
+                    - button "-1 votes" [ref=f9e541] [cursor=pointer]: "-1"
+                  - button "More Options for this Comment" [ref=f9e542] [cursor=pointer]: more_vert
+                - paragraph [ref=f9e546]:
+                  - text: Thank you for the Mostik.AI info
+                  - link "@chankhavu (opens in a new tab)" [ref=f9e547] [cursor=pointer]:
+                    - /url: https://www.kaggle.com/chankhavu
+                    - text: "@chankhavu"
+              - separator [ref=f9e548]
+            - generic [ref=f9e549]:
+              - generic [ref=f9e553]:
+                - link "Shair Khan's profile" [ref=f9e554] [cursor=pointer]:
+                  - /url: /datascikhan
+                  - generic "Shair Khan" [ref=f9e555]
+                - generic [ref=f9e561]:
+                  - link [ref=f9e563] [cursor=pointer]:
+                    - /url: /datascikhan
+                    - heading "Shair Khan" [level=3] [ref=f9e564]
+                  - paragraph [ref=f9e566]: Posted 2 days ago
+                - generic [ref=f9e568]:
+                  - generic [ref=f9e569]:
+                    - button "Upvote" [ref=f9e570] [cursor=pointer]:
+                      - generic [ref=f9e571]: arrow_drop_up
+                    - button "-3 votes" [ref=f9e572] [cursor=pointer]: "-3"
+                  - button "More Options for this Comment" [ref=f9e573] [cursor=pointer]: more_vert
+                - generic [ref=f9e576]:
+                  - paragraph [ref=f9e577]: This is a classic gray-area debate that pops up whenever elite academic or industry labs enter Kaggle.
+                  - paragraph [ref=f9e578]:
+                    - text: On one hand, as
+                    - link "@cpmpml (opens in a new tab)" [ref=f9e579] [cursor=pointer]:
+                      - /url: https://www.kaggle.com/cpmpml
+                      - text: "@cpmpml"
+                    - text: points out, treating Kaggle strictly like a sport means the team size limit (8 members) is a hard boundary to prevent circumvention. If 12 people are actively building, debugging, and strategizing for a specific competition submission, having only 8 names on the Kaggle platform page while the rest contribute behind the scenes bends the spirit of the rule—much like a paper with 12 co-authors all contributing to the exact same artifact.
+                  - paragraph [ref=f9e580]:
+                    - text: On the other hand,
+                    - link "@chankhavu (opens in a new tab)" [ref=f9e581] [cursor=pointer]:
+                      - /url: https://www.kaggle.com/chankhavu
+                      - text: "@chankhavu"
+                    - text: and
+                    - link "@handawang (opens in a new tab)" [ref=f9e582] [cursor=pointer]:
+                      - /url: https://www.kaggle.com/handawang
+                      - text: "@handawang"
+                    - text: "raise a practical reality: drawing a line between 'general institutional research' and 'competition-specific collaboration' is notoriously difficult when a whole lab works under the same roof."
+                  - paragraph [ref=f9e583]: Ultimately, this highlights why Kaggle admins need to explicitly clarify how institutional R&D and team caps interact. If a lab of 12 builds a foundational model or framework, can a subset of 8 enter it? Yes. But if all 12 are actively optimizing the competition pipeline, it enters muddy waters. Great discussion bringing this up early before things get messy at the finish line!"
+              - separator [ref=f9e584]
+            - generic [ref=f9e585]:
+              - generic [ref=f9e589]:
+                - link "Reki's profile" [ref=f9e590] [cursor=pointer]:
+                  - /url: /ruichardliu
+                  - generic "Reki" [ref=f9e591]
+                - generic [ref=f9e597]:
+                  - link [ref=f9e599] [cursor=pointer]:
+                    - /url: /ruichardliu
+                    - heading "Reki" [level=3] [ref=f9e600]
+                  - generic [ref=f9e601]:
+                    - paragraph [ref=f9e602]: Posted 3 days ago
+                    - paragraph [ref=f9e604]: · 36th in this Competition
+                - generic [ref=f9e606]:
+                  - generic [ref=f9e607]:
+                    - button "Upvote" [ref=f9e608] [cursor=pointer]:
+                      - generic [ref=f9e609]: arrow_drop_up
+                    - button "3 votes" [ref=f9e610] [cursor=pointer]: "3"
+                  - button "More Options for this Comment" [ref=f9e611] [cursor=pointer]: more_vert
+                - paragraph [ref=f9e615]: I don't think this necessarily constitutes a violation. By that interpretation, a team affiliated with NVIDIA could potentially have dozens of people behind its broader research effort (not singling out NVIDIA—just using it as an example).
+                - generic [ref=f9e616]:
+                  - generic [ref=f9e621]:
+                    - link "Chan Kha Vu's profile" [ref=f9e622] [cursor=pointer]:
+                      - /url: /chankhavu
+                      - generic "Chan Kha Vu" [ref=f9e623]
+                    - generic [ref=f9e629]:
+                      - generic [ref=f9e630]:
+                        - link [ref=f9e631] [cursor=pointer]:
+                          - /url: /chankhavu
+                          - heading "Chan Kha Vu" [level=3] [ref=f9e632]
+                        - generic [ref=f9e633]: Topic Author
+                      - paragraph [ref=f9e636]: Posted 3 days ago
+                    - generic [ref=f9e638]:
+                      - generic [ref=f9e639]:
+                        - button "Upvote" [ref=f9e640] [cursor=pointer]:
+                          - generic [ref=f9e641]: arrow_drop_up
+                        - button "1 votes" [ref=f9e642] [cursor=pointer]: "1"
+                      - button "More Options for this Comment" [ref=f9e643] [cursor=pointer]: more_vert
+                    - generic [ref=f9e646]:
+                      - paragraph [ref=f9e647]: Yes, and this is not the first time something similar happened on Kaggle. I think it was Google Landmarks Challenge that some team had more authors in the paper. They got huge backlash from the community though.
+                      - paragraph [ref=f9e648]: These are the details that should be made clear while the competition is still early.
+                  - generic [ref=f9e653]:
+                    - link "CPMP's profile" [ref=f9e654] [cursor=pointer]:
+                      - /url: /cpmpml
+                      - generic "CPMP" [ref=f9e655]
+                    - generic [ref=f9e661]:
+                      - link [ref=f9e663] [cursor=pointer]:
+                        - /url: /cpmpml
+                        - heading "CPMP" [level=3] [ref=f9e664]
+                      - paragraph [ref=f9e666]: Posted 3 days ago
+                    - generic [ref=f9e668]:
+                      - generic [ref=f9e669]:
+                        - button "Upvote" [ref=f9e670] [cursor=pointer]:
+                          - generic [ref=f9e671]: arrow_drop_up
+                        - button "2 votes" [ref=f9e672] [cursor=pointer]: "2"
+                      - button "More Options for this Comment" [ref=f9e673] [cursor=pointer]: more_vert
+                    - generic [ref=f9e676]:
+                      - paragraph [ref=f9e677]: This is not how we see things at NVIDIA. For instance I did not enter AIMO2 although I was the one assembling the team for NVIDIA, because of team size limit. It is one of my big regret related to Kaggle. And not just because our team won it.
+                      - paragraph [ref=f9e678]: We often hit the team size limit yet cope with it.
+                  - generic [ref=f9e683]:
+                    - link "CPMP's profile" [ref=f9e684] [cursor=pointer]:
+                      - /url: /cpmpml
+                      - generic "CPMP" [ref=f9e685]
+                    - generic [ref=f9e691]:
+                      - link [ref=f9e693] [cursor=pointer]:
+                        - /url: /cpmpml
+                        - heading "CPMP" [level=3] [ref=f9e694]
+                      - paragraph [ref=f9e696]: Posted 3 days ago
+                    - generic [ref=f9e698]:
+                      - generic [ref=f9e699]:
+                        - button "Upvote" [ref=f9e700] [cursor=pointer]:
+                          - generic [ref=f9e701]: arrow_drop_up
+                        - button "4 votes" [ref=f9e702] [cursor=pointer]: "4"
+                      - button "More Options for this Comment" [ref=f9e703] [cursor=pointer]: more_vert
+                    - generic [ref=f9e706]:
+                      - blockquote [ref=f9e707]:
+                        - paragraph [ref=f9e708]: By that interpretation, a team affiliated with NVIDIA could potentially have dozens of people behind its broader research effort
+                      - paragraph [ref=f9e709]: We only use publicly available code/models, i.e. no private sharing within NVIDIA outside Kaggle teams.
+                      - paragraph [ref=f9e710]: It is easy to check on past competitions as we open source when we win prizes or gold medals.
+                      - paragraph [ref=f9e711]: Please don't suggest we don't comply with Kaggle rules without the slightest evidence we did.
+                      - paragraph [ref=f9e712]: What was shared by this team is quite different. They admit they worked at 12 on ARC AGI3. It is very similar to a past competition where winners published a paper with way more authors than the kaggle team limit.
+                    - generic [ref=f9e718]:
+                      - link "Reki's profile" [ref=f9e719] [cursor=pointer]:
+                        - /url: /ruichardliu
+                        - generic "Reki" [ref=f9e720]
+                      - generic [ref=f9e726]:
+                        - link [ref=f9e728] [cursor=pointer]:
+                          - /url: /ruichardliu
+                          - heading "Reki" [level=3] [ref=f9e729]
+                        - generic [ref=f9e730]:
+                          - paragraph [ref=f9e731]: Posted 2 days ago
+                          - paragraph [ref=f9e733]: · 36th in this Competition
+                      - generic [ref=f9e735]:
+                        - generic [ref=f9e736]:
+                          - button "Upvote" [ref=f9e737] [cursor=pointer]:
+                            - generic [ref=f9e738]: arrow_drop_up
+                          - button "1 votes" [ref=f9e739] [cursor=pointer]: "1"
+                        - button "More Options for this Comment" [ref=f9e740] [cursor=pointer]: more_vert
+                      - generic [ref=f9e743]:
+                        - paragraph [ref=f9e744]: I’m sorry for the misunderstanding. I didn’t mean to imply that NVIDIA violated the rules or to make any accusation against the team.
+                        - paragraph [ref=f9e745]: My intention was only to distinguish between a company having a larger research organization and people outside the registered team directly contributing to a specific Kaggle submission. I agree that the key question is whether additional people privately contributed code, experiments, or strategies directly related to this competition—not simply how many people work at the company.
+              - separator [ref=f9e746]
+            - generic [ref=f9e747]:
+              - generic [ref=f9e751]:
+                - link "Chew Kok Wah's profile" [ref=f9e752] [cursor=pointer]:
+                  - /url: /chewkokwahibrainai
+                  - generic "Chew Kok Wah" [ref=f9e753]
+                - generic [ref=f9e759]:
+                  - link [ref=f9e761] [cursor=pointer]:
+                    - /url: /chewkokwahibrainai
+                    - heading "Chew Kok Wah" [level=3] [ref=f9e762]
+                  - generic [ref=f9e763]:
+                    - paragraph [ref=f9e764]: Posted 3 days ago
+                    - paragraph [ref=f9e766]: · 51st in this Competition
+                - generic [ref=f9e768]:
+                  - generic [ref=f9e769]:
+                    - button "Upvote" [ref=f9e770] [cursor=pointer]:
+                      - generic [ref=f9e771]: arrow_drop_up
+                    - button "-1 votes" [ref=f9e772] [cursor=pointer]: "-1"
+                  - button "More Options for this Comment" [ref=f9e773] [cursor=pointer]: more_vert
+                - generic [ref=f9e776]:
+                  - paragraph [ref=f9e777]: As long as the rest of their team members (that are currently not on LB) did not register a Kaggle account and participated in this Competition as separate Team, they are not in violation of any Kaggle rules.
+                  - paragraph [ref=f9e778]: Kaggle rules only disallowed private sharing between 2 participating Teams, not referring to sharing with outside team member that did not participated officially.
+                  - paragraph [ref=f9e779]: The Team Limits rules you cited above is refer to maximum Team size allowed by Kaggle system, not referring to team size outside of Kaggle System.
+                - generic [ref=f9e785]:
+                  - link "CPMP's profile" [ref=f9e786] [cursor=pointer]:
+                    - /url: /cpmpml
+                    - generic "CPMP" [ref=f9e787]
+                  - generic [ref=f9e793]:
+                    - link [ref=f9e795] [cursor=pointer]:
+                      - /url: /cpmpml
+                      - heading "CPMP" [level=3] [ref=f9e796]
+                    - paragraph [ref=f9e798]: Posted 3 days ago
+                  - generic [ref=f9e800]:
+                    - generic [ref=f9e801]:
+                      - button "Upvote" [ref=f9e802] [cursor=pointer]:
+                        - generic [ref=f9e803]: arrow_drop_up
+                      - button "3 votes" [ref=f9e804] [cursor=pointer]: "3"
+                    - button "More Options for this Comment" [ref=f9e805] [cursor=pointer]: more_vert
+                  - generic [ref=f9e808]:
+                    - paragraph [ref=f9e809]: "Of course it is a violation. Read the rules shared by OP. Here is an extract:"
+                    - blockquote [ref=f9e810]:
+                      - paragraph [ref=f9e811]: TEAM LIMITS a. The maximum Team size is eight (8)…
+                      - paragraph [ref=f9e812]: INDIVIDUALS AND TEAMS … Team membership may not exceed the Maximum Team Size stated on the Competition Website… d. Private Sharing. No private sharing outside of Teams. Privately sharing code or data outside of Teams is not permitted.
+                  - generic [ref=f9e813]:
+                    - generic [ref=f9e818]:
+                      - link "Chew Kok Wah's profile" [ref=f9e819] [cursor=pointer]:
+                        - /url: /chewkokwahibrainai
+                        - generic "Chew Kok Wah" [ref=f9e820]
+                      - generic [ref=f9e826]:
+                        - link [ref=f9e828] [cursor=pointer]:
+                          - /url: /chewkokwahibrainai
+                          - heading "Chew Kok Wah" [level=3] [ref=f9e829]
+                        - generic [ref=f9e830]:
+                          - paragraph [ref=f9e831]: Posted 3 days ago
+                          - paragraph [ref=f9e833]: · 51st in this Competition
+                      - generic [ref=f9e835]:
+                        - generic [ref=f9e836]:
+                          - button "Upvote" [ref=f9e837] [cursor=pointer]:
+                            - generic [ref=f9e838]: arrow_drop_up
+                          - button "0 votes" [ref=f9e839] [cursor=pointer]: "0"
+                        - button "More Options for this Comment" [ref=f9e840] [cursor=pointer]: more_vert
+                      - generic [ref=f9e843]:
+                        - paragraph [ref=f9e844]: The spirit of the Team Size Limit is to prevent cheating the Kaggle Progression Systems by having too many member merging into the winning teams to get Gold medal and points.
+                        - paragraph [ref=f9e845]: AFAIK, in the past Competitions, Kaggle has never penalize any Team that was known to collaborated with or getting leadership instruction / advice / support from unofficial extended non-participating team members (outside of their official Kaggle Team). I believe Kaggle welcome any huge team effort to work on a Kaggle project, as long as the team forming is with genuine intention to improve SOTA and not mean to cheat the Kaggle System.
+                        - paragraph [ref=f9e846]: Anyway, maybe Kaggle should make the definition of "Team" and "Team Limits" clearer, or make changes to the Team system that allow more than 8 members but limit the medal to maximum 8 per Team.
+                    - generic [ref=f9e847]:
+                      - button "7 more replies" [ref=f9e848] [cursor=pointer]:
+                        - generic [aria-hidden] [ref=f9e850]: arrow_drop_down
+                      - generic [ref=f9e851]:
+                        - img "Profile picture for CPMP" [ref=f9e853]
+                        - img "Profile picture for Chan Kha Vu" [ref=f9e855]
+                        - img "Profile picture for Penguin" [ref=f9e857]
+                        - img "Profile picture for Chew Kok Wah" [ref=f9e859]
+              - separator [ref=f9e860]
+            - generic [ref=f9e861]:
+              - generic [ref=f9e865]:
+                - link "Yurnero's profile" [ref=f9e866] [cursor=pointer]:
+                  - /url: /samson8
+                  - generic "Yurnero" [ref=f9e867]
+                - generic [ref=f9e873]:
+                  - link [ref=f9e875] [cursor=pointer]:
+                    - /url: /samson8
+                    - heading "Yurnero" [level=3] [ref=f9e876]
+                  - paragraph [ref=f9e878]: Posted 2 days ago
+                - generic [ref=f9e880]:
+                  - generic [ref=f9e881]:
+                    - button "Upvote" [ref=f9e882] [cursor=pointer]:
+                      - generic [ref=f9e883]: arrow_drop_up
+                    - button "0 votes" [ref=f9e884] [cursor=pointer]: "0"
+                  - button "More Options for this Comment" [ref=f9e885] [cursor=pointer]: more_vert
+                - generic [ref=f9e888]:
+                  - paragraph [ref=f9e889]:
+                    - deletion [ref=f9e890]: Dear kagglers, its pretty clear.
+                  - paragraph [ref=f9e891]:
+                    - deletion [ref=f9e892]: "Section 2.4 b.1. \"Data Security\":"
+                  - blockquote [ref=f9e893]:
+                    - paragraph [ref=f9e894]: You agree to use reasonable and suitable measures to prevent persons who have not formally agreed to these Rules from gaining access to the Competition Data. You agree not to transmit, duplicate, publish, redistribute or otherwise provide or make available the Competition Data to any party not participating in the Competition.
+                  - paragraph [ref=f9e895]:
+                    - deletion [ref=f9e896]: 1. When a person accepts the rules, they automatically become a team of one.
+                    - deletion [ref=f9e897]: 2. Either the other 4 "real life" team members didnt accept the rules, in which case that’s a violation of the rule above, or
+                    - deletion [ref=f9e898]: 3. They did accept the rules, but then it becomes private sharing.
+                - generic [ref=f9e899]:
+                  - generic [ref=f9e904]:
+                    - link "Yurnero's profile" [ref=f9e905] [cursor=pointer]:
+                      - /url: /samson8
+                      - generic "Yurnero" [ref=f9e906]
+                    - generic [ref=f9e912]:
+                      - link [ref=f9e914] [cursor=pointer]:
+                        - /url: /samson8
+                        - heading "Yurnero" [level=3] [ref=f9e915]
+                      - paragraph [ref=f9e917]: Posted 2 days ago
+                    - generic [ref=f9e919]:
+                      - generic [ref=f9e920]:
+                        - button "Upvote" [ref=f9e921] [cursor=pointer]:
+                          - generic [ref=f9e922]: arrow_drop_up
+                        - button "0 votes" [ref=f9e923] [cursor=pointer]: "0"
+                      - button "More Options for this Comment" [ref=f9e924] [cursor=pointer]: more_vert
+                    - generic [ref=f9e927]:
+                      - paragraph [ref=f9e928]:
+                        - deletion [ref=f9e929]: I must add that I agree the rules were violated, but I hope these guys will push the solution even further.
+                      - paragraph [ref=f9e930]:
+                        - deletion [ref=f9e931]: It’s fine if they get removed from the leaderboard. For them a Kaggle gold medal or prize money may be irrelevant. The result itself is fantastic.
+                  - generic [ref=f9e936]:
+                    - link "Chew Kok Wah's profile" [ref=f9e937] [cursor=pointer]:
+                      - /url: /chewkokwahibrainai
+                      - generic "Chew Kok Wah" [ref=f9e938]
+                    - generic [ref=f9e944]:
+                      - link [ref=f9e946] [cursor=pointer]:
+                        - /url: /chewkokwahibrainai
+                        - heading "Chew Kok Wah" [level=3] [ref=f9e947]
+                      - generic [ref=f9e948]:
+                        - paragraph [ref=f9e949]: Posted 2 days ago
+                        - paragraph [ref=f9e951]: · 51st in this Competition
+                    - generic [ref=f9e953]:
+                      - generic [ref=f9e954]:
+                        - button "Upvote" [ref=f9e955] [cursor=pointer]:
+                          - generic [ref=f9e956]: arrow_drop_up
+                        - button "1 votes" [ref=f9e957] [cursor=pointer]: "1"
+                      - button "More Options for this Comment" [ref=f9e958] [cursor=pointer]: more_vert
+                    - generic [ref=f9e961]:
+                      - paragraph [ref=f9e962]: There is no proof that they had violated the rules that you mentioned, so basically there is no reason of removal.
+                      - paragraph [ref=f9e963]: Besides that, ARC AGI 3 data itself is an open data, so anybody has the right to gain access to it without restriction.
+                    - generic [ref=f9e969]:
+                      - link "Yurnero's profile" [ref=f9e970] [cursor=pointer]:
+                        - /url: /samson8
+                        - generic "Yurnero" [ref=f9e971]
+                      - generic [ref=f9e977]:
+                        - link [ref=f9e979] [cursor=pointer]:
+                          - /url: /samson8
+                          - heading "Yurnero" [level=3] [ref=f9e980]
+                        - paragraph [ref=f9e982]: Posted a day ago
+                      - generic [ref=f9e984]:
+                        - generic [ref=f9e985]:
+                          - button "Upvote" [ref=f9e986] [cursor=pointer]:
+                            - generic [ref=f9e987]: arrow_drop_up
+                          - button "1 votes" [ref=f9e988] [cursor=pointer]: "1"
+                        - button "More Options for this Comment" [ref=f9e989] [cursor=pointer]: more_vert
+                      - paragraph [ref=f9e993]: Oh, I was wrong then. I didn't know the data is open-sourced
+              - separator [ref=f9e994]
+            - paragraph [ref=f9e1001]: This comment has been deleted.
+  - alert [ref=f9e1004]

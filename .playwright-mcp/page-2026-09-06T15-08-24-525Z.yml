@@ -1,0 +1,195 @@
+- generic [ref=f8e2]:
+  - navigation "Main Kaggle page navigation" [ref=f8e3]:
+    - generic [ref=f8e5]:
+      - button "Navigation menu" [ref=f8e7] [cursor=pointer]: menu
+      - link "Skip to content" [ref=f8e8] [cursor=pointer]:
+        - /url: "#site-content"
+        - text: Skip tocontent
+      - link "Return to Kaggle home page" [ref=f8e10] [cursor=pointer]:
+        - /url: /
+    - button "Create" [ref=f8e12] [cursor=pointer]
+    - generic [ref=f8e21]:
+      - list [ref=f8e22]:
+        - listitem "Home List Item" [ref=f8e23]:
+          - link "Home" [ref=f8e25] [cursor=pointer]:
+            - /url: /
+            - generic [ref=f8e26]:
+              - generic [aria-hidden] [ref=f8e29]: explore
+              - paragraph [ref=f8e31]: Home
+        - listitem "Competitions List Item" [ref=f8e32]:
+          - link "Competitions" [ref=f8e34] [cursor=pointer]:
+            - /url: /competitions
+            - generic [ref=f8e35]:
+              - generic [aria-hidden] [ref=f8e38]: emoji_events
+              - paragraph [ref=f8e40]: Competitions
+        - listitem "Benchmarks List Item" [ref=f8e42]:
+          - link "Benchmarks" [ref=f8e44] [cursor=pointer]:
+            - /url: /benchmarks
+            - generic [ref=f8e45]:
+              - generic [aria-hidden] [ref=f8e48]: leaderboard
+              - paragraph [ref=f8e50]: Benchmarks
+        - listitem "Game Arena List Item" [ref=f8e51]:
+          - link "Game Arena" [ref=f8e53] [cursor=pointer]:
+            - /url: /game-arena
+            - generic [ref=f8e54]:
+              - generic [aria-hidden] [ref=f8e57]: smart_toy
+              - paragraph [ref=f8e59]: Game Arena
+      - list [ref=f8e60]:
+        - listitem "Data Hub List Item" [ref=f8e61]:
+          - generic [ref=f8e62]:
+            - link "Data Hub" [expanded] [ref=f8e63] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=f8e64]:
+                - generic [aria-hidden] [ref=f8e67]: code
+                - paragraph [ref=f8e69]: Data Hub
+            - button "Collapse" [ref=f8e71] [cursor=pointer]: expand_less
+      - list [ref=f8e72]:
+        - listitem "More on Kaggle List Item" [ref=f8e73]:
+          - generic [ref=f8e74]:
+            - link "More on Kaggle" [expanded] [ref=f8e75] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=f8e76]:
+                - generic [aria-hidden] [ref=f8e79]: format_list_bulleted
+                - paragraph [ref=f8e81]: More
+            - button "Collapse" [ref=f8e83] [cursor=pointer]: expand_less
+  - navigation "Main menu, search and your account" [ref=f8e85]:
+    - generic [ref=f8e86]:
+      - generic [ref=f8e90]:
+        - generic [ref=f8e91]: search
+        - textbox "Search" [ref=f8e92]
+        - group [aria-hidden]
+      - generic [ref=f8e94]:
+        - link [ref=f8e95] [cursor=pointer]:
+          - /url: /account/login?phase=startSignInTab&returnUrl=%2Fcompetitions%2Farc-prize-2026-arc-agi-3%2Fdiscussion%2F739176
+          - button "Sign In" [ref=f8e96]
+        - link [ref=f8e98] [cursor=pointer]:
+          - /url: /account/login?phase=startRegisterTab&returnUrl=%2Fcompetitions%2Farc-prize-2026-arc-agi-3%2Fdiscussion%2F739176
+          - button "Register" [ref=f8e99]
+  - main [ref=f8e101]:
+    - generic [ref=f8e103]:
+      - generic [ref=f8e104]: Kaggle uses cookies from Google to deliver and enhance the quality of its services and to analyze traffic.
+      - generic [ref=f8e105]:
+        - link "Learn more" [ref=f8e106] [cursor=pointer]:
+          - /url: /cookies
+        - generic [ref=f8e108] [cursor=pointer]: OK, Got it.
+    - generic [ref=f8e111]:
+      - generic [ref=f8e113]:
+        - generic [ref=f8e114]:
+          - link "Abstraction and Reasoning Corpus's profile" [ref=f8e115] [cursor=pointer]:
+            - /url: /organizations/arc
+            - generic "Abstraction and Reasoning Corpus" [ref=f8e116]
+          - generic [ref=f8e120]:
+            - generic [ref=f8e121]: Abstraction and Reasoning Corpus
+            - generic [ref=f8e123]: · Featured Code Competition · 2 months to go
+          - generic [ref=f8e124]:
+            - button "Join Competition" [ref=f8e126] [cursor=pointer]
+            - button "Competition options menu collapsed" [ref=f8e129] [cursor=pointer]: more_horiz
+        - generic [ref=f8e131]:
+          - heading "ARC Prize 2026 - ARC-AGI-3" [level=1] [ref=f8e132]
+          - paragraph [ref=f8e134]: Create an AI capable of fluid intelligence
+      - generic [ref=f8e138]:
+        - tablist [ref=f8e145]:
+          - tab "Overview, 1 of 7" [ref=f8e146] [cursor=pointer]:
+            - generic [ref=f8e147]: Overview
+          - tab "Data, 2 of 7" [ref=f8e148] [cursor=pointer]:
+            - generic [ref=f8e149]: Data
+          - tab "Code, 3 of 7" [ref=f8e150] [cursor=pointer]:
+            - generic [ref=f8e151]: Code
+          - tab "Models, 4 of 7" [ref=f8e152] [cursor=pointer]:
+            - generic [ref=f8e153]: Models
+          - tab "Discussion, 5 of 7" [selected] [ref=f8e154] [cursor=pointer]:
+            - generic [ref=f8e155]: Discussion
+          - tab "Leaderboard, 6 of 7" [ref=f8e156] [cursor=pointer]:
+            - generic [ref=f8e157]: Leaderboard
+          - tab "Rules, 7 of 7" [ref=f8e158] [cursor=pointer]:
+            - generic [ref=f8e159]: Rules
+        - separator [ref=f8e161]
+      - generic [ref=f8e165]:
+        - generic [ref=f8e166]:
+          - generic [ref=f8e167]:
+            - generic [ref=f8e168]:
+              - link "CreateAMind's profile" [ref=f8e169] [cursor=pointer]:
+                - /url: /aimind
+                - generic "CreateAMind" [ref=f8e170]
+              - generic [ref=f8e174]:
+                - link "CreateAMind" [ref=f8e175] [cursor=pointer]:
+                  - /url: /aimind
+                - text: ·
+                - generic [ref=f8e176]: 119th in this Competition ·
+                - generic [ref=f8e177]: Posted 4 days ago
+            - generic [ref=f8e178]:
+              - generic [ref=f8e179]:
+                - button "Upvote" [ref=f8e180] [cursor=pointer]:
+                  - generic [ref=f8e181]: arrow_drop_up
+                - button "3 votes" [ref=f8e182] [cursor=pointer]: "3"
+              - button "More Options for this Topic" [ref=f8e183] [cursor=pointer]: more_vert
+            - heading "leadboard one tech：https://mostik.ai/read-more" [level=3] [ref=f8e184]
+            - generic [ref=f8e187]:
+              - paragraph [ref=f8e188]:
+                - link "https://mostik.ai/read-more (opens in a new tab)" [ref=f8e189] [cursor=pointer]:
+                  - /url: https://mostik.ai/read-more
+                  - text: https://mostik.ai/read-more
+              - paragraph [ref=f8e190]:
+                - link "https://www.wired.com/story/russian-startup-mostik-ai-models-communication/?utm_source=chatgpt.com (opens in a new tab)" [ref=f8e191] [cursor=pointer]:
+                  - /url: https://www.wired.com/story/russian-startup-mostik-ai-models-communication/?utm_source=chatgpt.com
+                  - text: https://www.wired.com/story/russian-startup-mostik-ai-models-communication/?utm_source=chatgpt.com
+          - separator [ref=f8e192]
+        - generic [ref=f8e193]:
+          - generic [ref=f8e194]:
+            - paragraph [ref=f8e197]:
+              - paragraph [ref=f8e198]:
+                - text: Please
+                - link "sign in opens in new window" [ref=f8e199] [cursor=pointer]:
+                  - /url: /account/login
+                  - text: sign in
+                - text: to reply to this topic.
+            - separator [ref=f8e200]
+          - generic [ref=f8e202]:
+            - generic [ref=f8e203]:
+              - generic [aria-hidden] [ref=f8e204]: comment
+              - heading "3 Comments" [level=2] [ref=f8e206]
+            - generic [ref=f8e209]:
+              - combobox "Select combobox. Hotness currently selected." [ref=f8e210] [cursor=pointer]:
+                - generic [ref=f8e211]: Hotness
+              - textbox [aria-hidden]: Hotness
+          - generic [ref=f8e213]:
+            - generic [ref=f8e214]:
+              - generic [ref=f8e218]:
+                - link "xz's profile" [ref=f8e219] [cursor=pointer]:
+                  - /url: /xiaoz259
+                  - generic "xz" [ref=f8e220]
+                - generic [ref=f8e226]:
+                  - link [ref=f8e228] [cursor=pointer]:
+                    - /url: /xiaoz259
+                    - heading "xz" [level=3] [ref=f8e229]
+                  - paragraph [ref=f8e231]: Posted 3 days ago
+                - generic [ref=f8e233]:
+                  - generic [ref=f8e234]:
+                    - button "Upvote" [ref=f8e235] [cursor=pointer]:
+                      - generic [ref=f8e236]: arrow_drop_up
+                    - button "0 votes" [ref=f8e237] [cursor=pointer]: "0"
+                  - button "More Options for this Comment" [ref=f8e238] [cursor=pointer]: more_vert
+                - paragraph [ref=f8e242]: It sounds plausible that you can train a translator between the latents and then periodically steer with latents from the larger model. I’m just guessing here.
+              - separator [ref=f8e243]
+            - generic [ref=f8e248]:
+              - paragraph [ref=f8e250]: This comment has been deleted.
+              - generic [ref=f8e256]:
+                - link "Matija Ludvig's profile" [ref=f8e257] [cursor=pointer]:
+                  - /url: /matijaludvig
+                  - generic "Matija Ludvig" [ref=f8e258]
+                  - generic [aria-hidden] [ref=f8e263]: emoji_people
+                - generic [ref=f8e266]:
+                  - link [ref=f8e268] [cursor=pointer]:
+                    - /url: /matijaludvig
+                    - heading "Matija Ludvig" [level=3] [ref=f8e269]
+                  - generic [ref=f8e270]:
+                    - paragraph [ref=f8e271]: Posted 3 days ago
+                    - paragraph [ref=f8e273]: · 15th in this Competition
+                - generic [ref=f8e275]:
+                  - generic [ref=f8e276]:
+                    - button "Upvote" [ref=f8e277] [cursor=pointer]:
+                      - generic [ref=f8e278]: arrow_drop_up
+                    - button "0 votes" [ref=f8e279] [cursor=pointer]: "0"
+                  - button "More Options for this Comment" [ref=f8e280] [cursor=pointer]: more_vert
+                - paragraph [ref=f8e284]: One of the original members is still in.
+  - alert [ref=f8e287]

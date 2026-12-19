@@ -1,0 +1,234 @@
+- generic [ref=f3e2]:
+  - navigation "Main Kaggle page navigation" [ref=f3e3]:
+    - generic [ref=f3e5]:
+      - button "Navigation menu" [ref=f3e7] [cursor=pointer]: menu
+      - link "Skip to content" [ref=f3e8] [cursor=pointer]:
+        - /url: "#site-content"
+        - text: Skip tocontent
+      - link "Return to Kaggle home page" [ref=f3e10] [cursor=pointer]:
+        - /url: /
+    - button "Create" [ref=f3e12] [cursor=pointer]
+    - generic [ref=f3e21]:
+      - list [ref=f3e22]:
+        - listitem "Home List Item" [ref=f3e23]:
+          - link "Home" [ref=f3e25] [cursor=pointer]:
+            - /url: /
+            - generic [ref=f3e26]:
+              - generic [aria-hidden] [ref=f3e29]: explore
+              - paragraph [ref=f3e31]: Home
+        - listitem "Competitions List Item" [ref=f3e32]:
+          - link "Competitions" [ref=f3e34] [cursor=pointer]:
+            - /url: /competitions
+            - generic [ref=f3e35]:
+              - generic [aria-hidden] [ref=f3e38]: emoji_events
+              - paragraph [ref=f3e40]: Competitions
+        - listitem "Benchmarks List Item" [ref=f3e42]:
+          - link "Benchmarks" [ref=f3e44] [cursor=pointer]:
+            - /url: /benchmarks
+            - generic [ref=f3e45]:
+              - generic [aria-hidden] [ref=f3e48]: leaderboard
+              - paragraph [ref=f3e50]: Benchmarks
+        - listitem "Game Arena List Item" [ref=f3e51]:
+          - link "Game Arena" [ref=f3e53] [cursor=pointer]:
+            - /url: /game-arena
+            - generic [ref=f3e54]:
+              - generic [aria-hidden] [ref=f3e57]: smart_toy
+              - paragraph [ref=f3e59]: Game Arena
+      - list [ref=f3e60]:
+        - listitem "Data Hub List Item" [ref=f3e61]:
+          - generic [ref=f3e62]:
+            - link "Data Hub" [expanded] [ref=f3e63] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=f3e64]:
+                - generic [aria-hidden] [ref=f3e67]: code
+                - paragraph [ref=f3e69]: Data Hub
+            - button "Collapse" [ref=f3e71] [cursor=pointer]: expand_less
+      - list [ref=f3e72]:
+        - listitem "More on Kaggle List Item" [ref=f3e73]:
+          - generic [ref=f3e74]:
+            - link "More on Kaggle" [expanded] [ref=f3e75] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=f3e76]:
+                - generic [aria-hidden] [ref=f3e79]: format_list_bulleted
+                - paragraph [ref=f3e81]: More
+            - button "Collapse" [ref=f3e83] [cursor=pointer]: expand_less
+  - navigation "Main menu, search and your account" [ref=f3e85]:
+    - generic [ref=f3e86]:
+      - generic [ref=f3e90]:
+        - generic [ref=f3e91]: search
+        - textbox "Search" [ref=f3e92]
+        - group [aria-hidden]
+      - generic [ref=f3e94]:
+        - link [ref=f3e95] [cursor=pointer]:
+          - /url: /account/login?phase=startSignInTab&returnUrl=%2Fcompetitions%2Farc-prize-2026-arc-agi-3%2Fdiscussion%2F739707
+          - button "Sign In" [ref=f3e96]
+        - link [ref=f3e98] [cursor=pointer]:
+          - /url: /account/login?phase=startRegisterTab&returnUrl=%2Fcompetitions%2Farc-prize-2026-arc-agi-3%2Fdiscussion%2F739707
+          - button "Register" [ref=f3e99]
+  - main [ref=f3e101]:
+    - generic [ref=f3e103]:
+      - generic [ref=f3e104]: Kaggle uses cookies from Google to deliver and enhance the quality of its services and to analyze traffic.
+      - generic [ref=f3e105]:
+        - link "Learn more" [ref=f3e106] [cursor=pointer]:
+          - /url: /cookies
+        - generic [ref=f3e108] [cursor=pointer]: OK, Got it.
+    - generic [ref=f3e111]:
+      - generic [ref=f3e113]:
+        - generic [ref=f3e114]:
+          - link "Abstraction and Reasoning Corpus's profile" [ref=f3e115] [cursor=pointer]:
+            - /url: /organizations/arc
+            - generic "Abstraction and Reasoning Corpus" [ref=f3e116]
+          - generic [ref=f3e120]:
+            - generic [ref=f3e121]: Abstraction and Reasoning Corpus
+            - generic [ref=f3e123]: · Featured Code Competition · 2 months to go
+          - generic [ref=f3e124]:
+            - button "Join Competition" [ref=f3e126] [cursor=pointer]
+            - button "Competition options menu collapsed" [ref=f3e129] [cursor=pointer]: more_horiz
+        - generic [ref=f3e131]:
+          - heading "ARC Prize 2026 - ARC-AGI-3" [level=1] [ref=f3e132]
+          - paragraph [ref=f3e134]: Create an AI capable of fluid intelligence
+      - generic [ref=f3e138]:
+        - tablist [ref=f3e145]:
+          - tab "Overview, 1 of 7" [ref=f3e146] [cursor=pointer]:
+            - generic [ref=f3e147]: Overview
+          - tab "Data, 2 of 7" [ref=f3e148] [cursor=pointer]:
+            - generic [ref=f3e149]: Data
+          - tab "Code, 3 of 7" [ref=f3e150] [cursor=pointer]:
+            - generic [ref=f3e151]: Code
+          - tab "Models, 4 of 7" [ref=f3e152] [cursor=pointer]:
+            - generic [ref=f3e153]: Models
+          - tab "Discussion, 5 of 7" [selected] [ref=f3e154] [cursor=pointer]:
+            - generic [ref=f3e155]: Discussion
+          - tab "Leaderboard, 6 of 7" [ref=f3e156] [cursor=pointer]:
+            - generic [ref=f3e157]: Leaderboard
+          - tab "Rules, 7 of 7" [ref=f3e158] [cursor=pointer]:
+            - generic [ref=f3e159]: Rules
+        - separator [ref=f3e161]
+      - generic [ref=f3e165]:
+        - generic [ref=f3e166]:
+          - generic [ref=f3e167]:
+            - generic [ref=f3e168]:
+              - link "CreatZy's profile" [ref=f3e169] [cursor=pointer]:
+                - /url: /creatzy
+                - generic "CreatZy" [ref=f3e170]
+              - generic [ref=f3e174]:
+                - link "CreatZy" [ref=f3e175] [cursor=pointer]:
+                  - /url: /creatzy
+                - text: ·
+                - generic [ref=f3e176]: 199th in this Competition ·
+                - generic [ref=f3e177]: Posted 6 days ago
+            - generic [ref=f3e178]:
+              - generic [ref=f3e179]:
+                - button "Upvote" [ref=f3e180] [cursor=pointer]:
+                  - generic [ref=f3e181]: arrow_drop_up
+                - button "1 votes" [ref=f3e182] [cursor=pointer]: "1"
+              - button "More Options for this Topic" [ref=f3e183] [cursor=pointer]: more_vert
+            - heading "The latest GPT Astra has killed the game?" [level=3] [ref=f3e184]
+            - paragraph [ref=f3e188]:
+              - link "https://arcprize.org/blog/astra (opens in a new tab)" [ref=f3e189] [cursor=pointer]:
+                - /url: https://arcprize.org/blog/astra
+                - text: https://arcprize.org/blog/astra
+            - generic [ref=f3e194]:
+              - img "surprise" [ref=f3e196]
+              - generic [ref=f3e197]: "1"
+          - separator [ref=f3e198]
+        - generic [ref=f3e199]:
+          - generic [ref=f3e200]:
+            - paragraph [ref=f3e203]:
+              - paragraph [ref=f3e204]:
+                - text: Please
+                - link "sign in opens in new window" [ref=f3e205] [cursor=pointer]:
+                  - /url: /account/login
+                  - text: sign in
+                - text: to reply to this topic.
+            - separator [ref=f3e206]
+          - generic [ref=f3e208]:
+            - generic [ref=f3e209]:
+              - generic [aria-hidden] [ref=f3e210]: comment
+              - heading "4 Comments" [level=2] [ref=f3e212]
+            - generic [ref=f3e215]:
+              - combobox "Select combobox. Hotness currently selected." [ref=f3e216] [cursor=pointer]:
+                - generic [ref=f3e217]: Hotness
+              - textbox [aria-hidden]: Hotness
+          - generic [ref=f3e219]:
+            - generic [ref=f3e220]:
+              - generic [ref=f3e224]:
+                - link "ktyser's profile" [ref=f3e225] [cursor=pointer]:
+                  - /url: /keithtyser
+                  - generic "ktyser" [ref=f3e226]
+                - generic [ref=f3e232]:
+                  - link [ref=f3e234] [cursor=pointer]:
+                    - /url: /keithtyser
+                    - heading "ktyser" [level=3] [ref=f3e235]
+                  - generic [ref=f3e236]:
+                    - paragraph [ref=f3e237]: Posted 6 days ago
+                    - paragraph [ref=f3e239]: · 49th in this Competition
+                - generic [ref=f3e241]:
+                  - generic [ref=f3e242]:
+                    - button "Upvote" [ref=f3e243] [cursor=pointer]:
+                      - generic [ref=f3e244]: arrow_drop_up
+                    - button "3 votes" [ref=f3e245] [cursor=pointer]: "3"
+                  - button "More Options for this Comment" [ref=f3e246] [cursor=pointer]: more_vert
+                - generic [ref=f3e249]:
+                  - paragraph [ref=f3e250]: It was already “solved” before astra using specialized harnesses + frontier models. Astra is the first to do it without a heavy harness though and with confirmed results on the semi-private set.
+                  - paragraph [ref=f3e251]: But it still cost $17,332 in compute.
+                  - paragraph [ref=f3e252]: "This competition is a completely different game: Offline, 1x RTX Pro 6000, 9 hour runtime limit, and the top score is still only ~7.5%. Far from solved."
+              - separator [ref=f3e253]
+            - generic [ref=f3e254]:
+              - generic [ref=f3e258]:
+                - link "SudoShellz's profile" [ref=f3e259] [cursor=pointer]:
+                  - /url: /taryncampbell
+                  - generic "SudoShellz" [ref=f3e260]
+                  - generic [aria-hidden] [ref=f3e265]: emoji_people
+                - generic [ref=f3e268]:
+                  - link [ref=f3e270] [cursor=pointer]:
+                    - /url: /taryncampbell
+                    - heading "SudoShellz" [level=3] [ref=f3e271]
+                  - generic [ref=f3e272]:
+                    - paragraph [ref=f3e273]: Posted 6 days ago
+                    - paragraph [ref=f3e275]: · 2021st in this Competition
+                - generic [ref=f3e277]:
+                  - generic [ref=f3e278]:
+                    - button "Upvote" [ref=f3e279] [cursor=pointer]:
+                      - generic [ref=f3e280]: arrow_drop_up
+                    - button "-1 votes" [ref=f3e281] [cursor=pointer]: "-1"
+                  - button "More Options for this Comment" [ref=f3e282] [cursor=pointer]: more_vert
+                - paragraph [ref=f3e286]: Pshhhhhhhhhh
+              - separator [ref=f3e287]
+            - generic [ref=f3e292]:
+              - link "Fususu's profile" [ref=f3e293] [cursor=pointer]:
+                - /url: /phuongncn
+                - generic "Fususu" [ref=f3e294]
+              - generic [ref=f3e300]:
+                - link [ref=f3e302] [cursor=pointer]:
+                  - /url: /phuongncn
+                  - heading "Fususu" [level=3] [ref=f3e303]
+                - generic [ref=f3e304]:
+                  - paragraph [ref=f3e305]: Posted 3 days ago
+                  - paragraph [ref=f3e307]: · 6th in this Competition
+              - generic [ref=f3e309]:
+                - generic [ref=f3e310]:
+                  - button "Upvote" [ref=f3e311] [cursor=pointer]:
+                    - generic [ref=f3e312]: arrow_drop_up
+                  - button "0 votes" [ref=f3e313] [cursor=pointer]: "0"
+                - button "More Options for this Comment" [ref=f3e314] [cursor=pointer]: more_vert
+              - paragraph [ref=f3e318]: I one of my experiment, I used gpt5.6 sol + codex with simple prompt. It solve 98% all games… cost = codex pro ^^! I wonder why it cost them so much ^^!
+              - generic [ref=f3e324]:
+                - link "Ya Xu's profile" [ref=f3e325] [cursor=pointer]:
+                  - /url: /ataraxian
+                  - generic "Ya Xu" [ref=f3e326]
+                - generic [ref=f3e332]:
+                  - link [ref=f3e334] [cursor=pointer]:
+                    - /url: /ataraxian
+                    - heading "Ya Xu" [level=3] [ref=f3e335]
+                  - generic [ref=f3e336]:
+                    - paragraph [ref=f3e337]: Posted 3 days ago
+                    - paragraph [ref=f3e339]: · 28th in this Competition
+                - generic [ref=f3e341]:
+                  - generic [ref=f3e342]:
+                    - button "Upvote" [ref=f3e343] [cursor=pointer]:
+                      - generic [ref=f3e344]: arrow_drop_up
+                    - button "1 votes" [ref=f3e345] [cursor=pointer]: "1"
+                  - button "More Options for this Comment" [ref=f3e346] [cursor=pointer]: more_vert
+                - paragraph [ref=f3e350]: I think it says that Astra gets a score of 99% on the 110-game test set rather than the local 25-game set. The local 25-game set is much easier and can be solved using brute force.
+  - alert [ref=f3e353]

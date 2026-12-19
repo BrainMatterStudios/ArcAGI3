@@ -1,0 +1,109 @@
+- generic [ref=f5e2]:
+  - navigation "Main Kaggle page navigation" [ref=f5e3]:
+    - generic [ref=f5e5]:
+      - button "Navigation menu" [ref=f5e7] [cursor=pointer]: menu
+      - link "Skip to content" [ref=f5e8] [cursor=pointer]:
+        - /url: "#site-content"
+        - text: Skip tocontent
+      - link "Return to Kaggle home page" [ref=f5e10] [cursor=pointer]:
+        - /url: /
+    - button "Create" [ref=f5e12] [cursor=pointer]
+    - generic [ref=f5e21]:
+      - list [ref=f5e22]:
+        - listitem "Home List Item" [ref=f5e23]:
+          - link "Home" [ref=f5e25] [cursor=pointer]:
+            - /url: /
+            - generic [ref=f5e26]:
+              - generic [aria-hidden] [ref=f5e29]: explore
+              - paragraph [ref=f5e31]: Home
+        - listitem "Competitions List Item" [ref=f5e32]:
+          - link "Competitions" [ref=f5e34] [cursor=pointer]:
+            - /url: /competitions
+            - generic [ref=f5e35]:
+              - generic [aria-hidden] [ref=f5e38]: emoji_events
+              - paragraph [ref=f5e40]: Competitions
+        - listitem "Benchmarks List Item" [ref=f5e42]:
+          - link "Benchmarks" [ref=f5e44] [cursor=pointer]:
+            - /url: /benchmarks
+            - generic [ref=f5e45]:
+              - generic [aria-hidden] [ref=f5e48]: leaderboard
+              - paragraph [ref=f5e50]: Benchmarks
+        - listitem "Game Arena List Item" [ref=f5e51]:
+          - link "Game Arena" [ref=f5e53] [cursor=pointer]:
+            - /url: /game-arena
+            - generic [ref=f5e54]:
+              - generic [aria-hidden] [ref=f5e57]: smart_toy
+              - paragraph [ref=f5e59]: Game Arena
+      - list [ref=f5e60]:
+        - listitem "Data Hub List Item" [ref=f5e61]:
+          - generic [ref=f5e62]:
+            - link "Data Hub" [ref=f5e63] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=f5e64]:
+                - generic [aria-hidden] [ref=f5e67]: code
+                - paragraph [ref=f5e69]: Data Hub
+            - button "Expand" [ref=f5e71] [cursor=pointer]: expand_more
+      - list [ref=f5e72]:
+        - listitem "More on Kaggle List Item" [ref=f5e73]:
+          - generic [ref=f5e74]:
+            - link "More on Kaggle" [ref=f5e75] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=f5e76]:
+                - generic [aria-hidden] [ref=f5e79]: format_list_bulleted
+                - paragraph [ref=f5e81]: More
+            - button "Expand" [ref=f5e83] [cursor=pointer]: expand_more
+  - navigation "Main menu, search and your account" [ref=f5e85]:
+    - generic [ref=f5e86]:
+      - generic [ref=f5e90]:
+        - generic [ref=f5e91]: search
+        - textbox "Search" [ref=f5e92]
+        - group [aria-hidden]
+      - generic [ref=f5e94]:
+        - link [ref=f5e95] [cursor=pointer]:
+          - /url: /account/login?phase=startSignInTab&returnUrl=%2Fcompetitions%2Farc-prize-2026-arc-agi-3%2Fdiscussion%2F744792
+          - button "Sign In" [ref=f5e96]
+        - link [ref=f5e98] [cursor=pointer]:
+          - /url: /account/login?phase=startRegisterTab&returnUrl=%2Fcompetitions%2Farc-prize-2026-arc-agi-3%2Fdiscussion%2F744792
+          - button "Register" [ref=f5e99]
+  - main [ref=f5e101]:
+    - generic [ref=f5e103]:
+      - generic [ref=f5e104]: Kaggle uses cookies from Google to deliver and enhance the quality of its services and to analyze traffic.
+      - generic [ref=f5e105]:
+        - link "Learn more" [ref=f5e106] [cursor=pointer]:
+          - /url: /cookies
+        - generic [ref=f5e108] [cursor=pointer]: OK, Got it.
+    - generic [ref=f5e111]:
+      - generic [ref=f5e113]:
+        - generic [ref=f5e114]:
+          - link "Abstraction and Reasoning Corpus's profile" [ref=f5e115] [cursor=pointer]:
+            - /url: /organizations/arc
+            - generic "Abstraction and Reasoning Corpus" [ref=f5e116]
+          - generic [ref=f5e120]:
+            - generic [ref=f5e121]: Abstraction and Reasoning Corpus
+            - generic [ref=f5e123]: · Featured Code Competition · a month to go
+          - generic [ref=f5e124]:
+            - button "Join Competition" [ref=f5e126] [cursor=pointer]
+            - button "Competition options menu collapsed" [ref=f5e129] [cursor=pointer]: more_horiz
+        - generic [ref=f5e131]:
+          - heading "ARC Prize 2026 - ARC-AGI-3" [level=1] [ref=f5e132]
+          - paragraph [ref=f5e134]: Create an AI capable of fluid intelligence
+      - generic [ref=f5e138]:
+        - tablist [ref=f5e145]:
+          - tab "Overview, 1 of 7" [ref=f5e146] [cursor=pointer]:
+            - generic [ref=f5e147]: Overview
+          - tab "Data, 2 of 7" [ref=f5e148] [cursor=pointer]:
+            - generic [ref=f5e149]: Data
+          - tab "Code, 3 of 7" [ref=f5e150] [cursor=pointer]:
+            - generic [ref=f5e151]: Code
+          - tab "Models, 4 of 7" [ref=f5e152] [cursor=pointer]:
+            - generic [ref=f5e153]: Models
+          - tab "Discussion, 5 of 7" [selected] [ref=f5e154] [cursor=pointer]:
+            - generic [ref=f5e155]: Discussion
+          - tab "Leaderboard, 6 of 7" [ref=f5e156] [cursor=pointer]:
+            - generic [ref=f5e157]: Leaderboard
+          - tab "Rules, 7 of 7" [ref=f5e158] [cursor=pointer]:
+            - generic [ref=f5e159]: Rules
+        - separator [ref=f5e161]
+      - generic [ref=f5e164]:
+        - progressbar
+  - alert [ref=f5e166]

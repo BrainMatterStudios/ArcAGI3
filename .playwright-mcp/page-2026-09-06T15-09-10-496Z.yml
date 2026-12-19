@@ -1,0 +1,202 @@
+- generic [ref=f10e2]:
+  - navigation "Main Kaggle page navigation" [ref=f10e3]:
+    - generic [ref=f10e5]:
+      - button "Navigation menu" [ref=f10e7] [cursor=pointer]: menu
+      - link "Skip to content" [ref=f10e8] [cursor=pointer]:
+        - /url: "#site-content"
+        - text: Skip tocontent
+      - link "Return to Kaggle home page" [ref=f10e10] [cursor=pointer]:
+        - /url: /
+    - button "Create" [ref=f10e12] [cursor=pointer]
+    - generic [ref=f10e21]:
+      - list [ref=f10e22]:
+        - listitem "Home List Item" [ref=f10e23]:
+          - link "Home" [ref=f10e25] [cursor=pointer]:
+            - /url: /
+            - generic [ref=f10e26]:
+              - generic [aria-hidden] [ref=f10e29]: explore
+              - paragraph [ref=f10e31]: Home
+        - listitem "Competitions List Item" [ref=f10e32]:
+          - link "Competitions" [ref=f10e34] [cursor=pointer]:
+            - /url: /competitions
+            - generic [ref=f10e35]:
+              - generic [aria-hidden] [ref=f10e38]: emoji_events
+              - paragraph [ref=f10e40]: Competitions
+        - listitem "Benchmarks List Item" [ref=f10e42]:
+          - link "Benchmarks" [ref=f10e44] [cursor=pointer]:
+            - /url: /benchmarks
+            - generic [ref=f10e45]:
+              - generic [aria-hidden] [ref=f10e48]: leaderboard
+              - paragraph [ref=f10e50]: Benchmarks
+        - listitem "Game Arena List Item" [ref=f10e51]:
+          - link "Game Arena" [ref=f10e53] [cursor=pointer]:
+            - /url: /game-arena
+            - generic [ref=f10e54]:
+              - generic [aria-hidden] [ref=f10e57]: smart_toy
+              - paragraph [ref=f10e59]: Game Arena
+      - list [ref=f10e60]:
+        - listitem "Data Hub List Item" [ref=f10e61]:
+          - generic [ref=f10e62]:
+            - link "Data Hub" [expanded] [ref=f10e63] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=f10e64]:
+                - generic [aria-hidden] [ref=f10e67]: code
+                - paragraph [ref=f10e69]: Data Hub
+            - button "Collapse" [ref=f10e71] [cursor=pointer]: expand_less
+      - list [ref=f10e72]:
+        - listitem "More on Kaggle List Item" [ref=f10e73]:
+          - generic [ref=f10e74]:
+            - link "More on Kaggle" [expanded] [ref=f10e75] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=f10e76]:
+                - generic [aria-hidden] [ref=f10e79]: format_list_bulleted
+                - paragraph [ref=f10e81]: More
+            - button "Collapse" [ref=f10e83] [cursor=pointer]: expand_less
+  - navigation "Main menu, search and your account" [ref=f10e85]:
+    - generic [ref=f10e86]:
+      - generic [ref=f10e90]:
+        - generic [ref=f10e91]: search
+        - textbox "Search" [ref=f10e92]
+        - group [aria-hidden]
+      - generic [ref=f10e94]:
+        - link [ref=f10e95] [cursor=pointer]:
+          - /url: /account/login?phase=startSignInTab&returnUrl=%2Fcompetitions%2Farc-prize-2026-arc-agi-3%2Fdiscussion%2F738762
+          - button "Sign In" [ref=f10e96]
+        - link [ref=f10e98] [cursor=pointer]:
+          - /url: /account/login?phase=startRegisterTab&returnUrl=%2Fcompetitions%2Farc-prize-2026-arc-agi-3%2Fdiscussion%2F738762
+          - button "Register" [ref=f10e99]
+  - main [ref=f10e101]:
+    - generic [ref=f10e103]:
+      - generic [ref=f10e104]: Kaggle uses cookies from Google to deliver and enhance the quality of its services and to analyze traffic.
+      - generic [ref=f10e105]:
+        - link "Learn more" [ref=f10e106] [cursor=pointer]:
+          - /url: /cookies
+        - generic [ref=f10e108] [cursor=pointer]: OK, Got it.
+    - generic [ref=f10e111]:
+      - generic [ref=f10e113]:
+        - generic [ref=f10e114]:
+          - link "Abstraction and Reasoning Corpus's profile" [ref=f10e115] [cursor=pointer]:
+            - /url: /organizations/arc
+            - generic "Abstraction and Reasoning Corpus" [ref=f10e116]
+          - generic [ref=f10e120]:
+            - generic [ref=f10e121]: Abstraction and Reasoning Corpus
+            - generic [ref=f10e123]: · Featured Code Competition · 2 months to go
+          - generic [ref=f10e124]:
+            - button "Join Competition" [ref=f10e126] [cursor=pointer]
+            - button "Competition options menu collapsed" [ref=f10e129] [cursor=pointer]: more_horiz
+        - generic [ref=f10e131]:
+          - heading "ARC Prize 2026 - ARC-AGI-3" [level=1] [ref=f10e132]
+          - paragraph [ref=f10e134]: Create an AI capable of fluid intelligence
+      - generic [ref=f10e138]:
+        - tablist [ref=f10e145]:
+          - tab "Overview, 1 of 7" [ref=f10e146] [cursor=pointer]:
+            - generic [ref=f10e147]: Overview
+          - tab "Data, 2 of 7" [ref=f10e148] [cursor=pointer]:
+            - generic [ref=f10e149]: Data
+          - tab "Code, 3 of 7" [ref=f10e150] [cursor=pointer]:
+            - generic [ref=f10e151]: Code
+          - tab "Models, 4 of 7" [ref=f10e152] [cursor=pointer]:
+            - generic [ref=f10e153]: Models
+          - tab "Discussion, 5 of 7" [selected] [ref=f10e154] [cursor=pointer]:
+            - generic [ref=f10e155]: Discussion
+          - tab "Leaderboard, 6 of 7" [ref=f10e156] [cursor=pointer]:
+            - generic [ref=f10e157]: Leaderboard
+          - tab "Rules, 7 of 7" [ref=f10e158] [cursor=pointer]:
+            - generic [ref=f10e159]: Rules
+        - separator [ref=f10e161]
+      - generic [ref=f10e165]:
+        - generic [ref=f10e166]:
+          - generic [ref=f10e167]:
+            - generic [ref=f10e168]:
+              - link "Kolenkovskin's profile" [ref=f10e169] [cursor=pointer]:
+                - /url: /kolenkovskin
+                - generic "Kolenkovskin" [ref=f10e170]
+              - generic [ref=f10e174]:
+                - link "Kolenkovskin" [ref=f10e175] [cursor=pointer]:
+                  - /url: /kolenkovskin
+                - text: ·
+                - generic [ref=f10e176]: 258th in this Competition ·
+                - generic [ref=f10e177]: Posted 5 days ago
+            - generic [ref=f10e178]:
+              - generic [ref=f10e179]:
+                - button "Upvote" [ref=f10e180] [cursor=pointer]:
+                  - generic [ref=f10e181]: arrow_drop_up
+                - button "1 votes" [ref=f10e182] [cursor=pointer]: "1"
+              - button "More Options for this Topic" [ref=f10e183] [cursor=pointer]: more_vert
+            - heading "Are the 110 environments identically seeded across scored runs?" [level=3] [ref=f10e184]
+            - generic [ref=f10e187]:
+              - paragraph [ref=f10e188]: Two host answers already cover part of this, so I am only asking about the piece that still looks open.
+              - paragraph [ref=f10e189]: "Already answered:"
+              - list [ref=f10e190]:
+                - listitem [ref=f10e191]:
+                  - text: "\"Submissions run on all 110 tasks.\" — inversion (Kaggle staff):"
+                  - link "https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3/discussion/684852 (opens in a new tab)" [ref=f10e192] [cursor=pointer]:
+                    - /url: https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3/discussion/684852
+                    - text: https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3/discussion/684852
+                - listitem [ref=f10e193]:
+                  - text: "\"Yes, the submission plays both datasets\" — Greg Kamradt:"
+                  - link "https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3/discussion/729985 (opens in a new tab)" [ref=f10e194] [cursor=pointer]:
+                    - /url: https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3/discussion/729985
+                    - text: https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3/discussion/729985
+                - listitem [ref=f10e195]:
+                  - text: "\"No, a seed is used for each one … there are stable seeds\" — Greg Kamradt:"
+                  - link "https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3/discussion/694153 (opens in a new tab)" [ref=f10e196] [cursor=pointer]:
+                    - /url: https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3/discussion/694153
+                    - text: https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3/discussion/694153
+                  - text: (with the black-noise animation in lf52-271a04aa noted there as the exception)
+              - paragraph [ref=f10e197]:
+                - text: "Still open, asked two months ago without a host reply:"
+                - link "https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3/discussion/726552 (opens in a new tab)" [ref=f10e198] [cursor=pointer]:
+                  - /url: https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3/discussion/726552
+                  - text: https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3/discussion/726552
+              - list [ref=f10e199]:
+                - listitem [ref=f10e200]: Are those stable seeds identical across scored runs? If I fix every seed on my side and submit an identical notebook twice, do the 110 environments initialize to the same states both times?
+                - listitem [ref=f10e201]: Is the public/private split of the 110 fixed — the same 55 games behind the public leaderboard for every submission — or can it vary run to run?
+              - paragraph [ref=f10e202]:
+                - text: "Why it matters: with one submission per day, this decides whether a repeated submission is a repeated measurement of the same thing, so runs can be averaged, or a draw from a different sample. That the effect is not small is already public — yw8837 published a ledger of 11 official submissions of a single harness scoring 1.29, 1.05, 0.71, 0.73, 0.68, 0.75, 0.55, 1.11, 1.17, 0.90 and 0.94, a 2.3x gap between the lowest and the highest:"
+                - link "https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3/discussion/731522 (opens in a new tab)" [ref=f10e203] [cursor=pointer]:
+                  - /url: https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3/discussion/731522
+                  - text: https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3/discussion/731522
+              - paragraph [ref=f10e204]: We see a comparable spread between identical local runs.
+              - paragraph [ref=f10e205]: A one-line yes/no on each would be enough. Thank you.
+            - generic [ref=f10e210]:
+              - img "love" [ref=f10e212]
+              - generic [ref=f10e213]: "1"
+          - separator [ref=f10e214]
+        - generic [ref=f10e215]:
+          - generic [ref=f10e216]:
+            - paragraph [ref=f10e219]:
+              - paragraph [ref=f10e220]:
+                - text: Please
+                - link "sign in opens in new window" [ref=f10e221] [cursor=pointer]:
+                  - /url: /account/login
+                  - text: sign in
+                - text: to reply to this topic.
+            - separator [ref=f10e222]
+          - generic [ref=f10e224]:
+            - generic [ref=f10e225]:
+              - generic [aria-hidden] [ref=f10e226]: comment
+              - heading "1 Comment" [level=2] [ref=f10e228]
+            - generic [ref=f10e231]:
+              - combobox "Select combobox. Hotness currently selected." [ref=f10e232] [cursor=pointer]:
+                - generic [ref=f10e233]: Hotness
+              - textbox [aria-hidden]: Hotness
+          - generic [ref=f10e240]:
+            - link "Fususu's profile" [ref=f10e241] [cursor=pointer]:
+              - /url: /phuongncn
+              - generic "Fususu" [ref=f10e242]
+            - generic [ref=f10e248]:
+              - link [ref=f10e250] [cursor=pointer]:
+                - /url: /phuongncn
+                - heading "Fususu" [level=3] [ref=f10e251]
+              - generic [ref=f10e252]:
+                - paragraph [ref=f10e253]: Posted 5 days ago
+                - paragraph [ref=f10e255]: · 5th in this Competition
+            - generic [ref=f10e257]:
+              - generic [ref=f10e258]:
+                - button "Upvote" [ref=f10e259] [cursor=pointer]:
+                  - generic [ref=f10e260]: arrow_drop_up
+                - button "0 votes" [ref=f10e261] [cursor=pointer]: "0"
+              - button "More Options for this Comment" [ref=f10e262] [cursor=pointer]: more_vert
+            - paragraph [ref=f10e266]: Yeah. One of my notebook first time 9 hours ran and got 0.93, rerun it again, this time in 2hrs and got 0.00??? Same identical notebook. Unblievable!!!!
+  - alert [ref=f10e269]

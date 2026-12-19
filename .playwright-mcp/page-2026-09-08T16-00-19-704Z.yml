@@ -1,0 +1,130 @@
+- generic [ref=f20e2]:
+  - navigation "Main Kaggle page navigation" [ref=f20e3]:
+    - generic [ref=f20e5]:
+      - button "Navigation menu" [ref=f20e7] [cursor=pointer]: menu
+      - link "Skip to content" [ref=f20e8] [cursor=pointer]:
+        - /url: "#site-content"
+        - text: Skip tocontent
+      - link "Return to Kaggle home page" [ref=f20e10] [cursor=pointer]:
+        - /url: /
+    - button "Create" [ref=f20e12] [cursor=pointer]
+    - generic [ref=f20e21]:
+      - list [ref=f20e22]:
+        - listitem "Home List Item" [ref=f20e23]:
+          - link "Home" [ref=f20e25] [cursor=pointer]:
+            - /url: /
+            - generic [ref=f20e26]:
+              - generic [aria-hidden] [ref=f20e29]: explore
+              - paragraph [ref=f20e31]: Home
+        - listitem "Competitions List Item" [ref=f20e32]:
+          - link "Competitions" [ref=f20e34] [cursor=pointer]:
+            - /url: /competitions
+            - generic [ref=f20e35]:
+              - generic [aria-hidden] [ref=f20e38]: emoji_events
+              - paragraph [ref=f20e40]: Competitions
+        - listitem "Benchmarks List Item" [ref=f20e42]:
+          - link "Benchmarks" [ref=f20e44] [cursor=pointer]:
+            - /url: /benchmarks
+            - generic [ref=f20e45]:
+              - generic [aria-hidden] [ref=f20e48]: leaderboard
+              - paragraph [ref=f20e50]: Benchmarks
+        - listitem "Game Arena List Item" [ref=f20e51]:
+          - link "Game Arena" [ref=f20e53] [cursor=pointer]:
+            - /url: /game-arena
+            - generic [ref=f20e54]:
+              - generic [aria-hidden] [ref=f20e57]: smart_toy
+              - paragraph [ref=f20e59]: Game Arena
+      - list [ref=f20e60]:
+        - listitem "Data Hub List Item" [ref=f20e61]:
+          - generic [ref=f20e62]:
+            - link "Data Hub" [expanded] [ref=f20e63] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=f20e64]:
+                - generic [aria-hidden] [ref=f20e67]: code
+                - paragraph [ref=f20e69]: Data Hub
+            - button "Collapse" [ref=f20e71] [cursor=pointer]: expand_less
+      - list [ref=f20e72]:
+        - listitem "More on Kaggle List Item" [ref=f20e73]:
+          - generic [ref=f20e74]:
+            - link "More on Kaggle" [expanded] [ref=f20e75] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=f20e76]:
+                - generic [aria-hidden] [ref=f20e79]: format_list_bulleted
+                - paragraph [ref=f20e81]: More
+            - button "Collapse" [ref=f20e83] [cursor=pointer]: expand_less
+  - navigation "Main menu, search and your account" [ref=f20e85]:
+    - generic [ref=f20e86]:
+      - generic [ref=f20e90]:
+        - generic [ref=f20e91]: search
+        - textbox "Search" [ref=f20e92]
+        - group [aria-hidden]
+      - generic [ref=f20e94]:
+        - link [ref=f20e95] [cursor=pointer]:
+          - /url: /account/login?phase=startSignInTab&returnUrl=%2Fcompetitions%2Farc-prize-2026-arc-agi-3%2Fdiscussion%3Fsearch%3DFranzen%26sort%3Dundefined
+          - button "Sign In" [ref=f20e96]
+        - link [ref=f20e98] [cursor=pointer]:
+          - /url: /account/login?phase=startRegisterTab&returnUrl=%2Fcompetitions%2Farc-prize-2026-arc-agi-3%2Fdiscussion%3Fsearch%3DFranzen%26sort%3Dundefined
+          - button "Register" [ref=f20e99]
+  - main [ref=f20e101]:
+    - generic [ref=f20e103]:
+      - generic [ref=f20e104]: Kaggle uses cookies from Google to deliver and enhance the quality of its services and to analyze traffic.
+      - generic [ref=f20e105]:
+        - link "Learn more" [ref=f20e106] [cursor=pointer]:
+          - /url: /cookies
+        - generic [ref=f20e108] [cursor=pointer]: OK, Got it.
+    - generic [ref=f20e111]:
+      - generic [ref=f20e113]:
+        - generic [ref=f20e114]:
+          - link "Abstraction and Reasoning Corpus's profile" [ref=f20e115] [cursor=pointer]:
+            - /url: /organizations/arc
+            - generic "Abstraction and Reasoning Corpus" [ref=f20e116]
+          - generic [ref=f20e120]:
+            - generic [ref=f20e121]: Abstraction and Reasoning Corpus
+            - generic [ref=f20e123]: · Featured Code Competition · 2 months to go
+          - generic [ref=f20e124]:
+            - button "Join Competition" [ref=f20e126] [cursor=pointer]
+            - button "Competition options menu collapsed" [ref=f20e129] [cursor=pointer]: more_horiz
+        - generic [ref=f20e131]:
+          - heading "ARC Prize 2026 - ARC-AGI-3" [level=1] [ref=f20e132]
+          - paragraph [ref=f20e134]: Create an AI capable of fluid intelligence
+      - generic [ref=f20e138]:
+        - tablist [ref=f20e145]:
+          - tab "Overview, 1 of 7" [ref=f20e146] [cursor=pointer]:
+            - generic [ref=f20e147]: Overview
+          - tab "Data, 2 of 7" [ref=f20e148] [cursor=pointer]:
+            - generic [ref=f20e149]: Data
+          - tab "Code, 3 of 7" [ref=f20e150] [cursor=pointer]:
+            - generic [ref=f20e151]: Code
+          - tab "Models, 4 of 7" [ref=f20e152] [cursor=pointer]:
+            - generic [ref=f20e153]: Models
+          - tab "Discussion, 5 of 7" [selected] [ref=f20e154] [cursor=pointer]:
+            - generic [ref=f20e155]: Discussion
+          - tab "Leaderboard, 6 of 7" [ref=f20e156] [cursor=pointer]:
+            - generic [ref=f20e157]: Leaderboard
+          - tab "Rules, 7 of 7" [ref=f20e158] [cursor=pointer]:
+            - generic [ref=f20e159]: Rules
+        - separator [ref=f20e161]
+      - generic [ref=f20e165]:
+        - generic [ref=f20e166]:
+          - heading "Discussion" [level=2] [ref=f20e169]
+          - generic [ref=f20e170]:
+            - button "Follow" [disabled] [ref=f20e173]:
+              - generic [aria-hidden] [ref=f20e174]: notifications
+              - generic [aria-hidden] [ref=f20e176]: arrow_drop_down
+            - button "New Topic" [disabled] [ref=f20e178]:
+              - generic [aria-hidden] [ref=f20e179]: add
+        - generic [ref=f20e182]:
+          - generic [ref=f20e185]:
+            - generic [ref=f20e186]: search
+            - textbox "Search discussions" [ref=f20e187]: Franzen
+            - generic "Filter is added" [ref=f20e189]:
+              - button "Filters" [disabled] [ref=f20e190]:
+                - generic [aria-hidden] [ref=f20e191]: filter_list
+            - group [aria-hidden]
+          - tablist [ref=f20e197]:
+            - tab "All, 1 of 1" [selected] [ref=f20e198] [cursor=pointer]:
+              - generic [ref=f20e199]: All
+          - generic [ref=f20e201]:
+            - separator [ref=f20e202]
+            - heading "No discussions found" [level=2] [ref=f20e204]
+  - alert [ref=f20e206]

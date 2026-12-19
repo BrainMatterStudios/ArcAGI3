@@ -1,0 +1,329 @@
+- generic [ref=f45e2]:
+  - complementary [ref=f45e4]:
+    - link "X" [ref=f45e6] [cursor=pointer]:
+      - /url: /
+  - generic [ref=f45e9]:
+    - main [ref=f45e10]:
+      - generic [ref=f45e11]:
+        - button "Back" [ref=f45e12] [cursor=pointer]
+        - generic [ref=f45e15]:
+          - generic [ref=f45e17]:
+            - generic [ref=f45e18]: ARC Prize
+            - button "Verified account" [ref=f45e20] [cursor=pointer]
+          - generic [ref=f45e23]: 973 posts
+        - button "Grok" [ref=f45e24] [cursor=pointer]
+        - button "Search" [ref=f45e28] [cursor=pointer]
+      - link "Opens header photo" [ref=f45e32] [cursor=pointer]:
+        - /url: /arcprize/header_photo
+        - img "ARC Prize profile banner" [ref=f45e33]
+      - generic [ref=f45e34]:
+        - generic [ref=f45e35]:
+          - generic [ref=f45e36]:
+            - link "Opens profile photo" [ref=f45e38] [cursor=pointer]:
+              - /url: /arcprize/photo
+              - img "@arcprize" [ref=f45e40]
+            - generic [ref=f45e41]:
+              - generic [ref=f45e42]:
+                - heading "ARC Prize" [level=1] [ref=f45e43]
+                - button "Verified account" [ref=f45e45] [cursor=pointer]
+              - generic [ref=f45e48]: "@arcprize"
+          - generic [ref=f45e50]:
+            - text: "A North Star for open AGI. Co-founders:"
+            - link "@fchollet" [ref=f45e52] [cursor=pointer]:
+              - /url: /fchollet
+            - link "@mikeknoop" [ref=f45e54] [cursor=pointer]:
+              - /url: /mikeknoop
+            - text: ". President:"
+            - link "@gregkamradt" [ref=f45e56] [cursor=pointer]:
+              - /url: /gregkamradt
+            - text: ". We're hiring mission-driven builders:"
+            - link "arcprize.org/jobs" [ref=f45e58] [cursor=pointer]:
+              - /url: https://arcprize.org/jobs
+          - generic [ref=f45e59]:
+            - generic [ref=f45e60]: Earth
+            - link "arcprize.org" [ref=f45e67] [cursor=pointer]:
+              - /url: https://t.co/wQ62Wu3HKW
+            - link "Joined March 2024" [ref=f45e71] [cursor=pointer]:
+              - /url: /arcprize/about
+          - generic [ref=f45e72]:
+            - link "187 Following" [ref=f45e73] [cursor=pointer]:
+              - /url: /arcprize/following
+            - link "42.8k Followers" [ref=f45e75] [cursor=pointer]:
+              - /url: /arcprize/verified_followers
+        - generic [ref=f45e77]:
+          - generic [ref=f45e78]:
+            - button "Mention" [ref=f45e80] [cursor=pointer]
+            - link "Mention" [ref=f45e82] [cursor=pointer]:
+              - /url: /compose/post?text=%40arcprize+
+          - generic [ref=f45e84]:
+            - button "Follow" [ref=f45e86] [cursor=pointer]
+            - link "Follow" [ref=f45e88] [cursor=pointer]:
+              - /url: /arcprize
+        - tablist [ref=f45e91]:
+          - tab "Posts" [selected] [ref=f45e92] [cursor=pointer]
+          - tab "Replies" [ref=f45e102] [cursor=pointer]
+          - tab "Reposts" [ref=f45e106] [cursor=pointer]
+          - tab "Media" [ref=f45e110] [cursor=pointer]
+      - status
+      - generic [ref=f45e116]:
+        - list [ref=f45e117]:
+          - listitem [ref=f45e118]:
+            - link [ref=f45e119] [cursor=pointer]:
+              - article [ref=f45e120]:
+                - generic [ref=f45e121]: Pinned
+                - generic [ref=f45e126]:
+                  - link [ref=f45e129]:
+                    - /url: /arcprize
+                    - img "@arcprize" [ref=f45e131]
+                  - generic [ref=f45e132]:
+                    - generic [ref=f45e133]:
+                      - generic [ref=f45e134]:
+                        - generic [ref=f45e135]:
+                          - generic [ref=f45e136]:
+                            - generic [ref=f45e137]:
+                              - link "ARC Prize" [ref=f45e138]:
+                                - /url: /arcprize
+                              - button "Verified account" [ref=f45e141]
+                            - link "@arcprize" [ref=f45e145]:
+                              - /url: /arcprize
+                          - generic [ref=f45e147]:
+                            - text: ·
+                            - link "25 Mar" [ref=f45e148]:
+                              - /url: /arcprize/status/2036860080541589529
+                        - button "More" [ref=f45e150]
+                      - generic [ref=f45e154]: Announcing ARC-AGI-3 The only unsaturated agentic intelligence benchmark in the world Humans score 100%, AI <1% This human-AI gap demonstrates we do not yet have AGI Most benchmarks test what models already know, ARC-AGI-3 tests how they learn
+                    - generic [ref=f45e161]:
+                      - button "Play" [ref=f45e162]
+                      - generic:
+                        - generic:
+                          - button "Play" [ref=f45e164]
+                          - generic [ref=f45e168]: GIF
+                    - generic [ref=f45e169]:
+                      - link "Reply" [ref=f45e171]:
+                        - /url: /compose/post?in_reply_to=2036860080541589529
+                        - generic [ref=f45e172]: "261"
+                      - button "Repost" [ref=f45e179]:
+                        - generic [ref=f45e180]: "570"
+                      - button "Like" [ref=f45e187]:
+                        - generic [ref=f45e188]: 4.3k
+                      - button "View count" [ref=f45e195]:
+                        - generic [ref=f45e196]: 785k
+                      - generic [ref=f45e202]:
+                        - button "Bookmark" [ref=f45e205]
+                        - button "Share" [ref=f45e209]
+          - listitem [ref=f45e213]:
+            - link [ref=f45e214] [cursor=pointer]:
+              - article [ref=f45e215]:
+                - generic [ref=f45e216]:
+                  - link [ref=f45e219]:
+                    - /url: /arcprize
+                    - img "@arcprize" [ref=f45e221]
+                  - generic [ref=f45e222]:
+                    - generic [ref=f45e223]:
+                      - generic [ref=f45e224]:
+                        - generic [ref=f45e225]:
+                          - generic [ref=f45e226]:
+                            - generic [ref=f45e227]:
+                              - link "ARC Prize" [ref=f45e228]:
+                                - /url: /arcprize
+                              - button "Verified account" [ref=f45e231]
+                            - link "@arcprize" [ref=f45e235]:
+                              - /url: /arcprize
+                          - generic [ref=f45e237]:
+                            - text: ·
+                            - link "1 Oct" [ref=f45e238]:
+                              - /url: /arcprize/status/2105751611570069908
+                        - button "More" [ref=f45e240]
+                      - generic [ref=f45e244]:
+                        - text: Qwen3.8-27B from
+                        - link "@Alibaba_Qwen" [ref=f45e246]:
+                          - /url: /Alibaba_Qwen
+                        - text: "on ARC-AGI (Verified): - ARC-AGI v2: 42.4%, $0.45/task - ARC-AGI v1: 87.5%, $0.22/task Qwen's chat template adds guidance for low and xhigh reasoning, but not medium, which may explain why medium used more tokens yet scored below low."
+                    - generic [ref=f45e251]:
+                      - link "Image" [ref=f45e253]:
+                        - /url: /arcprize/status/2105751611570069908/photo/1
+                      - link "View media" [ref=f45e254]:
+                        - /url: /arcprize/status/2105751611570069908/photo/1
+                    - generic [ref=f45e255]:
+                      - link "Reply" [ref=f45e257]:
+                        - /url: /compose/post?in_reply_to=2105751611570069908
+                        - generic [ref=f45e258]: "11"
+                      - button "Repost" [ref=f45e265]:
+                        - generic [ref=f45e266]: "4"
+                      - button "Like" [ref=f45e273]:
+                        - generic [ref=f45e274]: "186"
+                      - button "View count" [ref=f45e281]:
+                        - generic [ref=f45e282]: 12k
+                      - generic [ref=f45e288]:
+                        - button "Bookmark" [ref=f45e291]
+                        - button "Share" [ref=f45e295]
+          - listitem [ref=f45e299]:
+            - link [ref=f45e300] [cursor=pointer]:
+              - article [ref=f45e301]:
+                - generic [ref=f45e302]:
+                  - link [ref=f45e305]:
+                    - /url: /arcprize
+                    - img "@arcprize" [ref=f45e307]
+                  - generic [ref=f45e308]:
+                    - generic [ref=f45e309]:
+                      - generic [ref=f45e310]:
+                        - generic [ref=f45e311]:
+                          - generic [ref=f45e312]:
+                            - generic [ref=f45e313]:
+                              - link "ARC Prize" [ref=f45e314]:
+                                - /url: /arcprize
+                              - button "Verified account" [ref=f45e317]
+                            - link "@arcprize" [ref=f45e321]:
+                              - /url: /arcprize
+                          - generic [ref=f45e323]:
+                            - text: ·
+                            - link "1 Oct" [ref=f45e324]:
+                              - /url: /arcprize/status/2105737436450201734
+                        - button "More" [ref=f45e326]
+                      - generic [ref=f45e330]: "ARC Prize 2026: ARC-AGI-3 Milestone #2 Winners Congratulations to the three winners who open-sourced their top-scoring ARC-AGI-3 solutions: 1. Daniel Franzen - 27.9%, $25K 2. Lord Han Solo - 23.8%, $7.5K 3. Lohit Siriki - 22.5%, $5K Learn more about each submission:"
+                    - generic [ref=f45e335]:
+                      - link "Image" [ref=f45e337]:
+                        - /url: /arcprize/status/2105737436450201734/photo/1
+                      - link "View media" [ref=f45e338]:
+                        - /url: /arcprize/status/2105737436450201734/photo/1
+                    - generic [ref=f45e339]:
+                      - link "Reply" [ref=f45e341]:
+                        - /url: /compose/post?in_reply_to=2105737436450201734
+                        - generic [ref=f45e342]: "5"
+                      - button "Repost" [ref=f45e349]:
+                        - generic [ref=f45e350]: "9"
+                      - button "Like" [ref=f45e357]:
+                        - generic [ref=f45e358]: "117"
+                      - button "View count" [ref=f45e365]:
+                        - generic [ref=f45e366]: 16k
+                      - generic [ref=f45e372]:
+                        - button "Bookmark" [ref=f45e375]
+                        - button "Share" [ref=f45e379]
+          - listitem [ref=f45e383]:
+            - link [ref=f45e384] [cursor=pointer]:
+              - article [ref=f45e385]:
+                - generic [ref=f45e386]:
+                  - link [ref=f45e389]:
+                    - /url: /arcprize
+                    - img "@arcprize" [ref=f45e391]
+                  - generic [ref=f45e392]:
+                    - generic [ref=f45e393]:
+                      - generic [ref=f45e394]:
+                        - generic [ref=f45e395]:
+                          - generic [ref=f45e396]:
+                            - generic [ref=f45e397]:
+                              - link "ARC Prize" [ref=f45e398]:
+                                - /url: /arcprize
+                              - button "Verified account" [ref=f45e401]
+                            - link "@arcprize" [ref=f45e405]:
+                              - /url: /arcprize
+                          - generic [ref=f45e407]:
+                            - text: ·
+                            - link "30 Sept" [ref=f45e408]:
+                              - /url: /arcprize/status/2105391846067249649
+                        - button "More" [ref=f45e410]
+                      - generic [ref=f45e414]:
+                        - text: GPT-6.1 Sol from
+                        - link "@OpenAI" [ref=f45e416]:
+                          - /url: /OpenAI
+                        - text: "on ARC-AGI (Verified): - ARC-AGI-3: 52.7%, $7.6K (standard harness), 96.4%, $4.4K (provider adapter harness) - ARC-AGI-2: 94.2%, $0.25/task - ARC-AGI-1: 98.5%, $0.06/task Its 96.4% on v3 was comparable to GPT-6 Astra's 99.9% but at a 77% lower cost."
+                    - generic [ref=f45e421]:
+                      - link "Image" [ref=f45e423]:
+                        - /url: /arcprize/status/2105391846067249649/photo/1
+                      - link "View media" [ref=f45e424]:
+                        - /url: /arcprize/status/2105391846067249649/photo/1
+                    - generic [ref=f45e425]:
+                      - link "Reply" [ref=f45e427]:
+                        - /url: /compose/post?in_reply_to=2105391846067249649
+                        - generic [ref=f45e428]: "37"
+                      - button "Repost" [ref=f45e435]:
+                        - generic [ref=f45e436]: "68"
+                      - button "Like" [ref=f45e443]:
+                        - generic [ref=f45e444]: 1.1k
+                      - button "View count" [ref=f45e451]:
+                        - generic [ref=f45e452]: 134k
+                      - generic [ref=f45e458]:
+                        - button "Bookmark" [ref=f45e461]
+                        - button "Share" [ref=f45e465]
+          - listitem [ref=f45e469]:
+            - link [ref=f45e470] [cursor=pointer]:
+              - article [ref=f45e471]:
+                - generic [ref=f45e472]:
+                  - link [ref=f45e475]:
+                    - /url: /arcprize
+                    - img "@arcprize" [ref=f45e477]
+                  - generic [ref=f45e478]:
+                    - generic [ref=f45e479]:
+                      - generic [ref=f45e480]:
+                        - generic [ref=f45e481]:
+                          - generic [ref=f45e482]:
+                            - generic [ref=f45e483]:
+                              - link "ARC Prize" [ref=f45e484]:
+                                - /url: /arcprize
+                              - button "Verified account" [ref=f45e487]
+                            - link "@arcprize" [ref=f45e491]:
+                              - /url: /arcprize
+                          - generic [ref=f45e493]:
+                            - text: ·
+                            - link "29 Sept" [ref=f45e494]:
+                              - /url: /arcprize/status/2105007700966871247
+                        - button "More" [ref=f45e496]
+                      - generic [ref=f45e500]: "Over the course of 19 months, the cost to reach 75% on ARC-AGI-1 fell 99.95%: from o3-preview at $26/task to DeepSeek V4 Flash at $0.01/task. On ARC-AGI-2, it fell 99.44% in just 6 months: from Gemini 3 Deep Think at $13.62/task to Dots3-Note Preview at $0.08/task."
+                    - generic [ref=f45e505]:
+                      - link "Image" [ref=f45e507]:
+                        - /url: /arcprize/status/2105007700966871247/photo/1
+                      - link "View media" [ref=f45e508]:
+                        - /url: /arcprize/status/2105007700966871247/photo/1
+                    - generic [ref=f45e509]:
+                      - link "Reply" [ref=f45e511]:
+                        - /url: /compose/post?in_reply_to=2105007700966871247
+                        - generic [ref=f45e512]: "14"
+                      - button "Repost" [ref=f45e519]:
+                        - generic [ref=f45e520]: "45"
+                      - button "Like" [ref=f45e527]:
+                        - generic [ref=f45e528]: "569"
+                      - button "View count" [ref=f45e535]:
+                        - generic [ref=f45e536]: 18k
+                      - generic [ref=f45e542]:
+                        - button "Bookmark" [ref=f45e545]
+                        - button "Share" [ref=f45e549]
+        - generic [aria-hidden] [ref=f45e553]:
+          - status [ref=f45e555]
+          - status [ref=f45e570]
+    - complementary [ref=f45e584]:
+      - generic [ref=f45e586]:
+        - generic [ref=f45e587]:
+          - heading "Log in or sign up for X" [level=2] [ref=f45e589]
+          - generic [ref=f45e590]:
+            - paragraph [ref=f45e591]: See what’s happening and join the conversation
+            - generic [ref=f45e592]:
+              - link "Continue with phone" [ref=f45e593] [cursor=pointer]:
+                - /url: /i/jf/onboarding/web?mode=signup&redirect_after_login=%2Farcprize
+              - button "Continue with Apple" [disabled] [ref=f45e598]
+              - button "Continue with Google" [disabled] [ref=f45e603]
+            - generic [ref=f45e611]: or
+            - link "Log in with username or email" [ref=f45e614] [cursor=pointer]:
+              - /url: /i/jf/onboarding/web?mode=login&redirect_after_login=%2Farcprize
+        - navigation "Footer" [ref=f45e619]:
+          - generic [ref=f45e620]:
+            - link "Terms" [ref=f45e621] [cursor=pointer]:
+              - /url: https://x.com/tos
+            - generic [aria-hidden] [ref=f45e622]: ·
+          - generic [ref=f45e623]:
+            - link "Privacy" [ref=f45e624] [cursor=pointer]:
+              - /url: https://x.com/privacy
+            - generic [aria-hidden] [ref=f45e625]: ·
+          - generic [ref=f45e626]:
+            - link "Cookies" [ref=f45e627] [cursor=pointer]:
+              - /url: https://support.x.com/articles/20170514
+            - generic [aria-hidden] [ref=f45e628]: ·
+          - generic [ref=f45e629]:
+            - link "Accessibility" [ref=f45e630] [cursor=pointer]:
+              - /url: https://help.x.com/resources/accessibility
+            - generic [aria-hidden] [ref=f45e631]: ·
+          - generic [ref=f45e632]:
+            - link "Ads Info" [ref=f45e633] [cursor=pointer]:
+              - /url: https://business.x.com/en/help/troubleshooting/how-twitter-ads-work.html?ref=web-twc-ao-gbl-adsinfo&utm_source=twc&utm_medium=web&utm_campaign=ao&utm_content=adsinfo
+            - generic [aria-hidden] [ref=f45e634]: ·
+          - button "More" [ref=f45e635] [cursor=pointer]
+          - generic [ref=f45e638]: © 2026 X Corp.

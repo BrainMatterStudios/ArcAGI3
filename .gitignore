@@ -42,3 +42,4 @@ submission/_fn_serve/bundle/*
 !submission/_fn_serve/bundle/SOURCE_IDENTITY.json
 !submission/_fn_serve/bundle/BUNDLE_ATTEST.json
 !submission/_fn_serve/bundle/dataset-metadata.json
+submission/_fr_corpus/*.jsonl

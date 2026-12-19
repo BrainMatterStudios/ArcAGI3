@@ -1,0 +1,319 @@
+- generic [ref=f1e2]:
+  - navigation "Main Kaggle page navigation" [ref=f1e3]:
+    - generic [ref=f1e5]:
+      - button "Navigation menu" [ref=f1e7] [cursor=pointer]: menu
+      - link "Skip to content" [ref=f1e8] [cursor=pointer]:
+        - /url: "#site-content"
+        - text: Skip tocontent
+      - link "Return to Kaggle home page" [ref=f1e10] [cursor=pointer]:
+        - /url: /
+    - button "Create" [ref=f1e12] [cursor=pointer]
+    - generic [ref=f1e21]:
+      - list [ref=f1e22]:
+        - listitem "Home List Item" [ref=f1e23]:
+          - link "Home" [ref=f1e25] [cursor=pointer]:
+            - /url: /
+            - generic [ref=f1e26]:
+              - generic [aria-hidden] [ref=f1e29]: explore
+              - paragraph [ref=f1e31]: Home
+        - listitem "Competitions List Item" [ref=f1e32]:
+          - link "Competitions" [ref=f1e34] [cursor=pointer]:
+            - /url: /competitions
+            - generic [ref=f1e35]:
+              - generic [aria-hidden] [ref=f1e38]: emoji_events
+              - paragraph [ref=f1e40]: Competitions
+        - listitem "Benchmarks List Item" [ref=f1e42]:
+          - link "Benchmarks" [ref=f1e44] [cursor=pointer]:
+            - /url: /benchmarks
+            - generic [ref=f1e45]:
+              - generic [aria-hidden] [ref=f1e48]: leaderboard
+              - paragraph [ref=f1e50]: Benchmarks
+        - listitem "Game Arena List Item" [ref=f1e51]:
+          - link "Game Arena" [ref=f1e53] [cursor=pointer]:
+            - /url: /game-arena
+            - generic [ref=f1e54]:
+              - generic [aria-hidden] [ref=f1e57]: smart_toy
+              - paragraph [ref=f1e59]: Game Arena
+      - list [ref=f1e60]:
+        - listitem "Data Hub List Item" [ref=f1e61]:
+          - generic [ref=f1e62]:
+            - link "Data Hub" [expanded] [ref=f1e63] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=f1e64]:
+                - generic [aria-hidden] [ref=f1e67]: code
+                - paragraph [ref=f1e69]: Data Hub
+            - button "Collapse" [ref=f1e71] [cursor=pointer]: expand_less
+      - list [ref=f1e72]:
+        - listitem "More on Kaggle List Item" [ref=f1e73]:
+          - generic [ref=f1e74]:
+            - link "More on Kaggle" [expanded] [ref=f1e75] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=f1e76]:
+                - generic [aria-hidden] [ref=f1e79]: format_list_bulleted
+                - paragraph [ref=f1e81]: More
+            - button "Collapse" [ref=f1e83] [cursor=pointer]: expand_less
+  - navigation "Main menu, search and your account" [ref=f1e85]:
+    - generic [ref=f1e86]:
+      - generic [ref=f1e90]:
+        - generic [ref=f1e91]: search
+        - textbox "Search" [ref=f1e92]
+        - group [aria-hidden]
+      - generic [ref=f1e94]:
+        - link [ref=f1e95] [cursor=pointer]:
+          - /url: /account/login?phase=startSignInTab&returnUrl=%2Fcompetitions%2Farc-prize-2026-arc-agi-3%2Fdiscussion%2F740812
+          - button "Sign In" [ref=f1e96]
+        - link [ref=f1e98] [cursor=pointer]:
+          - /url: /account/login?phase=startRegisterTab&returnUrl=%2Fcompetitions%2Farc-prize-2026-arc-agi-3%2Fdiscussion%2F740812
+          - button "Register" [ref=f1e99]
+  - main [ref=f1e101]:
+    - generic [ref=f1e103]:
+      - generic [ref=f1e104]: Kaggle uses cookies from Google to deliver and enhance the quality of its services and to analyze traffic.
+      - generic [ref=f1e105]:
+        - link "Learn more" [ref=f1e106] [cursor=pointer]:
+          - /url: /cookies
+        - generic [ref=f1e108] [cursor=pointer]: OK, Got it.
+    - generic [ref=f1e111]:
+      - generic [ref=f1e113]:
+        - generic [ref=f1e114]:
+          - link "Abstraction and Reasoning Corpus's profile" [ref=f1e115] [cursor=pointer]:
+            - /url: /organizations/arc
+            - generic "Abstraction and Reasoning Corpus" [ref=f1e116]
+          - generic [ref=f1e120]:
+            - generic [ref=f1e121]: Abstraction and Reasoning Corpus
+            - generic [ref=f1e123]: · Featured Code Competition · 2 months to go
+          - generic [ref=f1e124]:
+            - button "Join Competition" [ref=f1e126] [cursor=pointer]
+            - button "Competition options menu collapsed" [ref=f1e129] [cursor=pointer]: more_horiz
+        - generic [ref=f1e131]:
+          - heading "ARC Prize 2026 - ARC-AGI-3" [level=1] [ref=f1e132]
+          - paragraph [ref=f1e134]: Create an AI capable of fluid intelligence
+      - generic [ref=f1e138]:
+        - tablist [ref=f1e145]:
+          - tab "Overview, 1 of 7" [ref=f1e146] [cursor=pointer]:
+            - generic [ref=f1e147]: Overview
+          - tab "Data, 2 of 7" [ref=f1e148] [cursor=pointer]:
+            - generic [ref=f1e149]: Data
+          - tab "Code, 3 of 7" [ref=f1e150] [cursor=pointer]:
+            - generic [ref=f1e151]: Code
+          - tab "Models, 4 of 7" [ref=f1e152] [cursor=pointer]:
+            - generic [ref=f1e153]: Models
+          - tab "Discussion, 5 of 7" [selected] [ref=f1e154] [cursor=pointer]:
+            - generic [ref=f1e155]: Discussion
+          - tab "Leaderboard, 6 of 7" [ref=f1e156] [cursor=pointer]:
+            - generic [ref=f1e157]: Leaderboard
+          - tab "Rules, 7 of 7" [ref=f1e158] [cursor=pointer]:
+            - generic [ref=f1e159]: Rules
+        - separator [ref=f1e161]
+      - generic [ref=f1e165]:
+        - generic [ref=f1e166]:
+          - generic [ref=f1e167]:
+            - generic [ref=f1e168]:
+              - link "Fususu's profile" [ref=f1e169] [cursor=pointer]:
+                - /url: /phuongncn
+                - generic "Fususu" [ref=f1e170]
+              - generic [ref=f1e174]:
+                - link "Fususu" [ref=f1e175] [cursor=pointer]:
+                  - /url: /phuongncn
+                - text: ·
+                - generic [ref=f1e176]: 6th in this Competition ·
+                - generic [ref=f1e177]: Posted 8 hours ago
+            - generic [ref=f1e178]:
+              - generic [ref=f1e179]:
+                - button "Upvote" [ref=f1e180] [cursor=pointer]:
+                  - generic [ref=f1e181]: arrow_drop_up
+                - button "2 votes" [ref=f1e182] [cursor=pointer]: "2"
+              - button "More Options for this Topic" [ref=f1e183] [cursor=pointer]: more_vert
+            - heading "Only 6 submissions and jumped straight into the top 3????" [level=3] [ref=f1e184]
+            - generic [ref=f1e187]:
+              - paragraph [ref=f1e188]: "It took me 6 months, 77+ submissions, and at least 5 times when I wanted to give up on this competition (because the LB feels so much like a lottery 😅) just to reach #4 last week and now #6."
+              - paragraph [ref=f1e189]: So I honestly couldn’t believe it when I saw a team with only 6 submissions (or even 3, if I remember correctly) make it into the top 3.
+              - paragraph [ref=f1e190]: How do you guys think they did it? What’s their secret??? 👀
+              - paragraph [ref=f1e191]
+          - separator [ref=f1e192]
+        - generic [ref=f1e193]:
+          - generic [ref=f1e194]:
+            - paragraph [ref=f1e197]:
+              - paragraph [ref=f1e198]:
+                - text: Please
+                - link "sign in opens in new window" [ref=f1e199] [cursor=pointer]:
+                  - /url: /account/login
+                  - text: sign in
+                - text: to reply to this topic.
+            - separator [ref=f1e200]
+          - generic [ref=f1e202]:
+            - generic [ref=f1e203]:
+              - generic [aria-hidden] [ref=f1e204]: comment
+              - heading "5 Comments" [level=2] [ref=f1e206]
+            - generic [ref=f1e209]:
+              - combobox "Select combobox. Hotness currently selected." [ref=f1e210] [cursor=pointer]:
+                - generic [ref=f1e211]: Hotness
+              - textbox [aria-hidden]: Hotness
+          - generic [ref=f1e213]:
+            - generic [ref=f1e214]:
+              - generic [ref=f1e218]:
+                - link "CPMP's profile" [ref=f1e219] [cursor=pointer]:
+                  - /url: /cpmpml
+                  - generic "CPMP" [ref=f1e220]
+                - generic [ref=f1e226]:
+                  - link [ref=f1e228] [cursor=pointer]:
+                    - /url: /cpmpml
+                    - heading "CPMP" [level=3] [ref=f1e229]
+                  - generic [ref=f1e230]:
+                    - paragraph [ref=f1e231]: Posted 3 hours ago
+                    - paragraph [ref=f1e233]: · 3rd in this Competition
+                - generic [ref=f1e235]:
+                  - generic [ref=f1e236]:
+                    - button "Upvote" [ref=f1e237] [cursor=pointer]:
+                      - generic [ref=f1e238]: arrow_drop_up
+                    - button "0 votes" [ref=f1e239] [cursor=pointer]: "0"
+                  - button "More Options for this Comment" [ref=f1e240] [cursor=pointer]: more_vert
+                - paragraph [ref=f1e244]: You're solo. It is much harder to be solo than in a team.
+              - separator [ref=f1e245]
+            - generic [ref=f1e246]:
+              - generic [ref=f1e250]:
+                - link "Halla Yang's profile" [ref=f1e251] [cursor=pointer]:
+                  - /url: /hallayang
+                  - generic "Halla Yang" [ref=f1e252]
+                  - generic [aria-hidden] [ref=f1e257]: emoji_people
+                - generic [ref=f1e260]:
+                  - link [ref=f1e262] [cursor=pointer]:
+                    - /url: /hallayang
+                    - heading "Halla Yang" [level=3] [ref=f1e263]
+                  - generic [ref=f1e264]:
+                    - paragraph [ref=f1e265]: Posted 7 hours ago
+                    - paragraph [ref=f1e267]: · 258th in this Competition
+                - generic [ref=f1e269]:
+                  - generic [ref=f1e270]:
+                    - button "Upvote" [ref=f1e271] [cursor=pointer]:
+                      - generic [ref=f1e272]: arrow_drop_up
+                    - button "0 votes" [ref=f1e273] [cursor=pointer]: "0"
+                  - button "More Options for this Comment" [ref=f1e274] [cursor=pointer]: more_vert
+                - paragraph [ref=f1e278]: a team with top quality talent (kgmon) plus access to gpus at scale
+                - generic [ref=f1e279]:
+                  - generic [ref=f1e284]:
+                    - link "Fususu's profile" [ref=f1e285] [cursor=pointer]:
+                      - /url: /phuongncn
+                      - generic "Fususu" [ref=f1e286]
+                    - generic [ref=f1e292]:
+                      - generic [ref=f1e293]:
+                        - link [ref=f1e294] [cursor=pointer]:
+                          - /url: /phuongncn
+                          - heading "Fususu" [level=3] [ref=f1e295]
+                        - generic [ref=f1e296]: Topic Author
+                      - generic [ref=f1e298]:
+                        - paragraph [ref=f1e299]: Posted 7 hours ago
+                        - paragraph [ref=f1e301]: · 6th in this Competition
+                    - generic [ref=f1e303]:
+                      - generic [ref=f1e304]:
+                        - button "Upvote" [ref=f1e305] [cursor=pointer]:
+                          - generic [ref=f1e306]: arrow_drop_up
+                        - button "0 votes" [ref=f1e307] [cursor=pointer]: "0"
+                      - button "More Options for this Comment" [ref=f1e308] [cursor=pointer]: more_vert
+                    - paragraph [ref=f1e312]: NvARC3 = Nvidia Arc3. I Just noticed it :)))
+                  - generic [ref=f1e317]:
+                    - link "CPMP's profile" [ref=f1e318] [cursor=pointer]:
+                      - /url: /cpmpml
+                      - generic "CPMP" [ref=f1e319]
+                    - generic [ref=f1e325]:
+                      - link [ref=f1e327] [cursor=pointer]:
+                        - /url: /cpmpml
+                        - heading "CPMP" [level=3] [ref=f1e328]
+                      - generic [ref=f1e329]:
+                        - paragraph [ref=f1e330]: Posted 3 hours ago
+                        - paragraph [ref=f1e332]: · 3rd in this Competition
+                    - generic [ref=f1e334]:
+                      - generic [ref=f1e335]:
+                        - button "Upvote" [ref=f1e336] [cursor=pointer]:
+                          - generic [ref=f1e337]: arrow_drop_up
+                        - button "0 votes" [ref=f1e338] [cursor=pointer]: "0"
+                      - button "More Options for this Comment" [ref=f1e339] [cursor=pointer]: more_vert
+                    - generic [ref=f1e342]:
+                      - blockquote [ref=f1e343]:
+                        - paragraph [ref=f1e344]: access to gpus at scale
+                      - paragraph [ref=f1e345]: I wish this was true. Granted, we have more GPUs than many, but we are not the teams using most GPUs on Kaggle. You can check past competitions writeups to check for that if you wish.
+                    - generic [ref=f1e346]:
+                      - generic [ref=f1e351]:
+                        - link "Halla Yang's profile" [ref=f1e352] [cursor=pointer]:
+                          - /url: /hallayang
+                          - generic "Halla Yang" [ref=f1e353]
+                          - generic [aria-hidden] [ref=f1e358]: emoji_people
+                        - generic [ref=f1e361]:
+                          - link [ref=f1e363] [cursor=pointer]:
+                            - /url: /hallayang
+                            - heading "Halla Yang" [level=3] [ref=f1e364]
+                          - generic [ref=f1e365]:
+                            - paragraph [ref=f1e366]: Posted 2 hours ago
+                            - paragraph [ref=f1e368]: · 258th in this Competition
+                        - generic [ref=f1e370]:
+                          - generic [ref=f1e371]:
+                            - button "Upvote" [ref=f1e372] [cursor=pointer]:
+                              - generic [ref=f1e373]: arrow_drop_up
+                            - button "2 votes" [ref=f1e374] [cursor=pointer]: "2"
+                          - button "More Options for this Comment" [ref=f1e375] [cursor=pointer]: more_vert
+                        - paragraph [ref=f1e379]:
+                          - text: In a report from
+                          - link "Nvidia team's writeup on the AI Mathematical Olympiad (opens in a new tab)" [ref=f1e380] [cursor=pointer]:
+                            - /url: https://www.kaggle.com/competitions/ai-mathematical-olympiad-progress-prize-2/writeups/nemoskills-1st-place-solution-nemoskills
+                            - text: Nvidia team's writeup on the AI Mathematical Olympiad
+                          - text: ", Nvidia team members reported using 512 H100 GPUs in parallel for 48 hours in their final training run"
+                      - generic [ref=f1e385]:
+                        - link "Fususu's profile" [ref=f1e386] [cursor=pointer]:
+                          - /url: /phuongncn
+                          - generic "Fususu" [ref=f1e387]
+                        - generic [ref=f1e393]:
+                          - generic [ref=f1e394]:
+                            - link [ref=f1e395] [cursor=pointer]:
+                              - /url: /phuongncn
+                              - heading "Fususu" [level=3] [ref=f1e396]
+                            - generic [ref=f1e397]: Topic Author
+                          - generic [ref=f1e399]:
+                            - paragraph [ref=f1e400]: Posted an hour ago
+                            - paragraph [ref=f1e402]: · 6th in this Competition
+                        - generic [ref=f1e404]:
+                          - generic [ref=f1e405]:
+                            - button "Upvote" [ref=f1e406] [cursor=pointer]:
+                              - generic [ref=f1e407]: arrow_drop_up
+                            - button "0 votes" [ref=f1e408] [cursor=pointer]: "0"
+                          - button "More Options for this Comment" [ref=f1e409] [cursor=pointer]: more_vert
+                        - paragraph [ref=f1e413]: Wow, that's huge ^^
+                      - generic [ref=f1e418]:
+                        - link "CPMP's profile" [ref=f1e419] [cursor=pointer]:
+                          - /url: /cpmpml
+                          - generic "CPMP" [ref=f1e420]
+                        - generic [ref=f1e426]:
+                          - link [ref=f1e428] [cursor=pointer]:
+                            - /url: /cpmpml
+                            - heading "CPMP" [level=3] [ref=f1e429]
+                          - generic [ref=f1e430]:
+                            - paragraph [ref=f1e431]: Posted an hour ago
+                            - paragraph [ref=f1e433]: · 3rd in this Competition
+                        - generic [ref=f1e435]:
+                          - generic [ref=f1e436]:
+                            - button "Upvote" [ref=f1e437] [cursor=pointer]:
+                              - generic [ref=f1e438]: arrow_drop_up
+                            - button "0 votes" [ref=f1e439] [cursor=pointer]: "0"
+                          - button "More Options for this Comment" [ref=f1e440] [cursor=pointer]: more_vert
+                        - generic [ref=f1e443]:
+                          - paragraph [ref=f1e444]: It is huge indeed. That training was for a Nemotron model NVIDIA released. This is the outlier in all competitions we ever entered. I wish we had similar resources for every comp, but we don't.
+                          - paragraph [ref=f1e445]: A more realistic example is orbit wars. Winner used four 8xB200 nodes Second place rom NVIDIA used 1 8xH100 node iirc.
+              - separator [ref=f1e446]
+            - generic [ref=f1e451]:
+              - link "Van-Phuc Huynh's profile" [ref=f1e452] [cursor=pointer]:
+                - /url: /hvanphucs112
+                - generic "Van-Phuc Huynh" [ref=f1e453]
+                - generic [aria-hidden] [ref=f1e458]: emoji_people
+              - generic [ref=f1e461]:
+                - link [ref=f1e463] [cursor=pointer]:
+                  - /url: /hvanphucs112
+                  - heading "Van-Phuc Huynh" [level=3] [ref=f1e464]
+                - generic [ref=f1e465]:
+                  - paragraph [ref=f1e466]: Posted 8 hours ago
+                  - paragraph [ref=f1e468]: · 16th in this Competition
+              - generic [ref=f1e470]:
+                - generic [ref=f1e471]:
+                  - button "Upvote" [ref=f1e472] [cursor=pointer]:
+                    - generic [ref=f1e473]: arrow_drop_up
+                  - button "0 votes" [ref=f1e474] [cursor=pointer]: "0"
+                - button "More Options for this Comment" [ref=f1e475] [cursor=pointer]: more_vert
+              - paragraph [ref=f1e479]: The number of submissions doesn’t really tell us much. They could be developing and testing many versions locally, then only submitting the best-performing one. So we can’t really know how many trial-and-error iterations they go through each day.
+  - alert [ref=f1e482]

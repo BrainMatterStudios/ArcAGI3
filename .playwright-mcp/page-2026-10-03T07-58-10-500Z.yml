@@ -1,0 +1,730 @@
+- generic [ref=e2]:
+  - navigation "Main Kaggle page navigation" [ref=e3]:
+    - generic [ref=e5]:
+      - button "Navigation menu" [ref=e7] [cursor=pointer]: menu
+      - link "Skip to content" [ref=e8] [cursor=pointer]:
+        - /url: "#site-content"
+        - text: Skip tocontent
+      - link "Return to Kaggle home page" [ref=e10] [cursor=pointer]:
+        - /url: /
+    - button "Create" [ref=e12] [cursor=pointer]
+    - generic [ref=e21]:
+      - list [ref=e22]:
+        - listitem "Home List Item" [ref=e23]:
+          - link "Home" [ref=e25] [cursor=pointer]:
+            - /url: /
+            - generic [ref=e26]:
+              - generic [aria-hidden] [ref=e29]: explore
+              - paragraph [ref=e31]: Home
+        - listitem "Competitions List Item" [ref=e32]:
+          - link "Competitions" [ref=e34] [cursor=pointer]:
+            - /url: /competitions
+            - generic [ref=e35]:
+              - generic [aria-hidden] [ref=e38]: emoji_events
+              - paragraph [ref=e40]: Competitions
+        - listitem "Benchmarks List Item" [ref=e42]:
+          - link "Benchmarks" [ref=e44] [cursor=pointer]:
+            - /url: /benchmarks
+            - generic [ref=e45]:
+              - generic [aria-hidden] [ref=e48]: leaderboard
+              - paragraph [ref=e50]: Benchmarks
+        - listitem "Game Arena List Item" [ref=e51]:
+          - link "Game Arena" [ref=e53] [cursor=pointer]:
+            - /url: /game-arena
+            - generic [ref=e54]:
+              - generic [aria-hidden] [ref=e57]: smart_toy
+              - paragraph [ref=e59]: Game Arena
+      - list [ref=e60]:
+        - listitem "Data Hub List Item" [ref=e61]:
+          - generic [ref=e62]:
+            - link "Data Hub" [ref=e63] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=e64]:
+                - generic [aria-hidden] [ref=e67]: code
+                - paragraph [ref=e69]: Data Hub
+            - button "Expand" [ref=e71] [cursor=pointer]: expand_more
+      - list [ref=e72]:
+        - listitem "More on Kaggle List Item" [ref=e73]:
+          - generic [ref=e74]:
+            - link "More on Kaggle" [ref=e75] [cursor=pointer]:
+              - /url: "#"
+              - generic [ref=e76]:
+                - generic [aria-hidden] [ref=e79]: format_list_bulleted
+                - paragraph [ref=e81]: More
+            - button "Expand" [ref=e83] [cursor=pointer]: expand_more
+  - navigation "Main menu, search and your account" [ref=e85]:
+    - generic [ref=e86]:
+      - generic [ref=e90]:
+        - generic [ref=e91]: search
+        - textbox "Search" [ref=e92]
+        - group [aria-hidden]
+      - generic [ref=e94]:
+        - link [ref=e95] [cursor=pointer]:
+          - /url: /account/login?phase=startSignInTab&returnUrl=%2Fcompetitions%2Farc-prize-2026-arc-agi-3%2Fdiscussion%3Fsort%3Drecent-comments
+          - button "Sign In" [ref=e96]
+        - link [ref=e98] [cursor=pointer]:
+          - /url: /account/login?phase=startRegisterTab&returnUrl=%2Fcompetitions%2Farc-prize-2026-arc-agi-3%2Fdiscussion%3Fsort%3Drecent-comments
+          - button "Register" [ref=e99]
+  - main [ref=e101]:
+    - generic [ref=e103]:
+      - generic [ref=e104]: Kaggle uses cookies from Google to deliver and enhance the quality of its services and to analyze traffic.
+      - generic [ref=e105]:
+        - link "Learn more" [ref=e106] [cursor=pointer]:
+          - /url: /cookies
+        - generic [ref=e108] [cursor=pointer]: OK, Got it.
+    - generic [ref=e111]:
+      - generic [ref=e113]:
+        - generic [ref=e114]:
+          - link "Abstraction and Reasoning Corpus's profile" [ref=e115] [cursor=pointer]:
+            - /url: /organizations/arc
+            - generic "Abstraction and Reasoning Corpus" [ref=e116]
+          - generic [ref=e120]:
+            - generic [ref=e121]: Abstraction and Reasoning Corpus
+            - generic [ref=e123]: · Featured Code Competition · a month to go
+          - generic [ref=e124]:
+            - button "Join Competition" [ref=e126] [cursor=pointer]
+            - button "Competition options menu collapsed" [ref=e129] [cursor=pointer]: more_horiz
+        - generic [ref=e131]:
+          - heading "ARC Prize 2026 - ARC-AGI-3" [level=1] [ref=e132]
+          - paragraph [ref=e134]: Create an AI capable of fluid intelligence
+      - generic [ref=e138]:
+        - tablist [ref=e145]:
+          - tab "Overview, 1 of 7" [ref=e146] [cursor=pointer]:
+            - generic [ref=e147]: Overview
+          - tab "Data, 2 of 7" [ref=e148] [cursor=pointer]:
+            - generic [ref=e149]: Data
+          - tab "Code, 3 of 7" [ref=e150] [cursor=pointer]:
+            - generic [ref=e151]: Code
+          - tab "Models, 4 of 7" [ref=e152] [cursor=pointer]:
+            - generic [ref=e153]: Models
+          - tab "Discussion, 5 of 7" [selected] [ref=e154] [cursor=pointer]:
+            - generic [ref=e155]: Discussion
+          - tab "Leaderboard, 6 of 7" [ref=e156] [cursor=pointer]:
+            - generic [ref=e157]: Leaderboard
+          - tab "Rules, 7 of 7" [ref=e158] [cursor=pointer]:
+            - generic [ref=e159]: Rules
+        - separator [ref=e161]
+      - generic [ref=e165]:
+        - generic [ref=e166]:
+          - heading "Discussion" [level=2] [ref=e169]
+          - generic [ref=e170]:
+            - button "Follow" [disabled] [ref=e173]:
+              - generic [aria-hidden] [ref=e174]: notifications
+              - generic [aria-hidden] [ref=e176]: arrow_drop_down
+            - button "New Topic" [disabled] [ref=e178]:
+              - generic [aria-hidden] [ref=e179]: add
+        - generic [ref=e182]:
+          - generic [ref=e185]:
+            - generic [ref=e186]: search
+            - textbox "Search discussions" [ref=e187]
+            - generic "Filter is added" [ref=e189]:
+              - button "Filters" [ref=e190] [cursor=pointer]:
+                - generic [aria-hidden] [ref=e191]: filter_list
+            - group [aria-hidden]
+          - tablist [ref=e197]:
+            - tab "All, 1 of 1" [selected] [ref=e198] [cursor=pointer]:
+              - generic [ref=e199]: All
+          - generic [ref=e203]:
+            - combobox "Select Sort. Recent Comments currently selected." [ref=e204] [cursor=pointer]:
+              - generic [ref=e205]: Recent Comments
+            - textbox [aria-hidden]: Recent Comments
+          - generic [ref=e207]:
+            - separator [ref=e208]
+            - list [ref=e209]:
+              - heading "Pinned topics" [level=3] [ref=e210]
+              - listitem "undefined List Item" [ref=e211]:
+                - generic [ref=e212]:
+                  - link "María Cruz's profile (opens in a new tab) Update on Code Requirements María Cruz · Last comment 23 days ago by CPMP" [ref=e213] [cursor=pointer]:
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/697944
+                    - generic [ref=e214]:
+                      - link "María Cruz's profile (opens in a new tab)" [ref=e217]:
+                        - /url: /macruzbar
+                        - generic "María Cruz" [ref=e218]
+                        - generic [aria-hidden] [ref=e223]: push_pin
+                      - generic [ref=e224]:
+                        - generic [ref=e225]: Update on Code Requirements
+                        - generic [ref=e227]:
+                          - link "María Cruz" [ref=e229]:
+                            - /url: /macruzbar
+                          - text: ·
+                          - generic [ref=e230]:
+                            - text: Last
+                            - link "comment" [ref=e231]:
+                              - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/697944#3523011
+                            - text: 23d ago by CPMP
+                  - generic [ref=e233]:
+                    - generic [ref=e234]:
+                      - button "Upvote" [ref=e235] [cursor=pointer]:
+                        - generic [ref=e236]: arrow_drop_up
+                      - generic "11 votes" [ref=e237]: "11"
+                      - button "Downvote" [ref=e238] [cursor=pointer]:
+                        - generic [ref=e239]: arrow_drop_down
+                    - generic [ref=e240]:
+                      - generic [ref=e241]: 7 comments
+                      - button "More options for this topic" [ref=e243] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e244]:
+                - generic [ref=e245]:
+                  - link "María Cruz's profile (opens in a new tab) Clarification on deadline for milestone prizes María Cruz · Last comment 2 months ago by Ragheb haddara" [ref=e246] [cursor=pointer]:
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/713634
+                    - generic [ref=e247]:
+                      - link "María Cruz's profile (opens in a new tab)" [ref=e250]:
+                        - /url: /macruzbar
+                        - generic "María Cruz" [ref=e251]
+                        - generic [aria-hidden] [ref=e256]: push_pin
+                      - generic [ref=e257]:
+                        - generic [ref=e258]: Clarification on deadline for milestone prizes
+                        - generic [ref=e260]:
+                          - link "María Cruz" [ref=e262]:
+                            - /url: /macruzbar
+                          - text: ·
+                          - generic [ref=e263]:
+                            - text: Last
+                            - link "comment" [ref=e264]:
+                              - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/713634#3511331
+                            - text: 2mo ago by Ragheb haddara
+                  - generic [ref=e266]:
+                    - generic [ref=e267]:
+                      - button "Upvote" [ref=e268] [cursor=pointer]:
+                        - generic [ref=e269]: arrow_drop_up
+                      - generic "6 votes" [ref=e270]: "6"
+                      - button "Downvote" [ref=e271] [cursor=pointer]:
+                        - generic [ref=e272]: arrow_drop_down
+                    - generic [ref=e273]:
+                      - generic [ref=e274]: 5 comments
+                      - button "More options for this topic" [ref=e276] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e277]:
+                - generic [ref=e278]:
+                  - link "María Cruz's profile (opens in a new tab) How to get started + Competition's Official Discord María Cruz · Last comment 2 months ago by Ragheb haddara" [ref=e279] [cursor=pointer]:
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/684625
+                    - generic [ref=e280]:
+                      - link "María Cruz's profile (opens in a new tab)" [ref=e283]:
+                        - /url: /macruzbar
+                        - generic "María Cruz" [ref=e284]
+                        - generic [aria-hidden] [ref=e289]: push_pin
+                      - generic [ref=e290]:
+                        - generic [ref=e291]: How to get started + Competition's Official Discord
+                        - generic [ref=e293]:
+                          - link "María Cruz" [ref=e295]:
+                            - /url: /macruzbar
+                          - text: ·
+                          - generic [ref=e296]:
+                            - text: Last
+                            - link "comment" [ref=e297]:
+                              - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/684625#3511320
+                            - text: 2mo ago by Ragheb haddara
+                  - generic [ref=e299]:
+                    - generic [ref=e300]:
+                      - button "Upvote" [ref=e301] [cursor=pointer]:
+                        - generic [ref=e302]: arrow_drop_up
+                      - generic "8 votes" [ref=e303]: "8"
+                      - button "Downvote" [ref=e304] [cursor=pointer]:
+                        - generic [ref=e305]: arrow_drop_down
+                    - generic [ref=e306]:
+                      - generic [ref=e307]: 9 comments
+                      - button "More options for this topic" [ref=e309] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e310]:
+                - generic [ref=e311]:
+                  - link "María Cruz's profile (opens in a new tab) Update on accelerators María Cruz · Last comment 2 months ago by Scott Le Grand" [ref=e312] [cursor=pointer]:
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/697720
+                    - generic [ref=e313]:
+                      - link "María Cruz's profile (opens in a new tab)" [ref=e316]:
+                        - /url: /macruzbar
+                        - generic "María Cruz" [ref=e317]
+                        - generic [aria-hidden] [ref=e322]: push_pin
+                      - generic [ref=e323]:
+                        - generic [ref=e324]: Update on accelerators
+                        - generic [ref=e326]:
+                          - link "María Cruz" [ref=e328]:
+                            - /url: /macruzbar
+                          - text: ·
+                          - generic [ref=e329]:
+                            - text: Last
+                            - link "comment" [ref=e330]:
+                              - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/697720#3501173
+                            - text: 2mo ago by Scott Le Grand
+                  - generic [ref=e332]:
+                    - generic [ref=e333]:
+                      - button "Upvote" [ref=e334] [cursor=pointer]:
+                        - generic [ref=e335]: arrow_drop_up
+                      - generic "9 votes" [ref=e336]: "9"
+                      - button "Downvote" [ref=e337] [cursor=pointer]:
+                        - generic [ref=e338]: arrow_drop_down
+                    - generic [ref=e339]:
+                      - generic [ref=e340]: 6 comments
+                      - button "More options for this topic" [ref=e342] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e343]:
+                - generic [ref=e344]:
+                  - link "María Cruz's profile (opens in a new tab) Correcting an Error in Competition Submission Limits María Cruz · Last comment 3 months ago by María Cruz" [ref=e345] [cursor=pointer]:
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/705405
+                    - generic [ref=e346]:
+                      - link "María Cruz's profile (opens in a new tab)" [ref=e349]:
+                        - /url: /macruzbar
+                        - generic "María Cruz" [ref=e350]
+                        - generic [aria-hidden] [ref=e355]: push_pin
+                      - generic [ref=e356]:
+                        - generic [ref=e357]: Correcting an Error in Competition Submission Limits
+                        - generic [ref=e359]:
+                          - link "María Cruz" [ref=e361]:
+                            - /url: /macruzbar
+                          - text: ·
+                          - generic [ref=e362]:
+                            - text: Last
+                            - link "comment" [ref=e363]:
+                              - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/705405#3483904
+                            - text: 3mo ago by María Cruz
+                  - generic [ref=e365]:
+                    - generic [ref=e366]:
+                      - button "Upvote" [ref=e367] [cursor=pointer]:
+                        - generic [ref=e368]: arrow_drop_up
+                      - generic "3 votes" [ref=e369]: "3"
+                      - button "Downvote" [ref=e370] [cursor=pointer]:
+                        - generic [ref=e371]: arrow_drop_down
+                    - generic [ref=e372]:
+                      - generic [ref=e373]: 12 comments
+                      - button "More options for this topic" [ref=e375] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e376]:
+                - generic [ref=e377]:
+                  - link "María Cruz's profile (opens in a new tab) Upgraded accelerators María Cruz · Last comment 4 months ago by Ra'uf Fauzan Rambe" [ref=e378] [cursor=pointer]:
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/695158
+                    - generic [ref=e379]:
+                      - link "María Cruz's profile (opens in a new tab)" [ref=e382]:
+                        - /url: /macruzbar
+                        - generic "María Cruz" [ref=e383]
+                        - generic [aria-hidden] [ref=e388]: push_pin
+                      - generic [ref=e389]:
+                        - generic [ref=e390]: Upgraded accelerators
+                        - generic [ref=e392]:
+                          - link "María Cruz" [ref=e394]:
+                            - /url: /macruzbar
+                          - text: ·
+                          - generic [ref=e395]:
+                            - text: Last
+                            - link "comment" [ref=e396]:
+                              - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/695158#3463983
+                            - text: 4mo ago by Ra'uf Fauzan Rambe
+                  - generic [ref=e398]:
+                    - generic [ref=e399]:
+                      - button "Upvote" [ref=e400] [cursor=pointer]:
+                        - generic [ref=e401]: arrow_drop_up
+                      - generic "20 votes" [ref=e402]: "20"
+                      - button "Downvote" [ref=e403] [cursor=pointer]:
+                        - generic [ref=e404]: arrow_drop_down
+                    - generic [ref=e405]:
+                      - generic [ref=e406]: 2 comments
+                      - button "More options for this topic" [ref=e408] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e409]:
+                - generic [ref=e410]:
+                  - link "Greg Kamradt's profile (opens in a new tab) Welcome to ARC Prize 2026 - ARC-AGI-3 Edition Greg Kamradt · Posted 6 months ago" [ref=e411] [cursor=pointer]:
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/687384
+                    - generic [ref=e412]:
+                      - link "Greg Kamradt's profile (opens in a new tab)" [ref=e415]:
+                        - /url: /gregkamradt
+                        - generic "Greg Kamradt" [ref=e416]
+                        - generic [aria-hidden] [ref=e421]: push_pin
+                      - generic [ref=e422]:
+                        - generic [ref=e423]: Welcome to ARC Prize 2026 - ARC-AGI-3 Edition
+                        - generic [ref=e425]:
+                          - link "Greg Kamradt" [ref=e427]:
+                            - /url: /gregkamradt
+                          - text: ·
+                          - generic [ref=e428]: Posted 6mo ago
+                  - generic [ref=e430]:
+                    - generic [ref=e431]:
+                      - button "Upvote" [ref=e432] [cursor=pointer]:
+                        - generic [ref=e433]: arrow_drop_up
+                      - generic "7 votes" [ref=e434]: "7"
+                      - button "Downvote" [ref=e435] [cursor=pointer]:
+                        - generic [ref=e436]: arrow_drop_down
+                    - button "More options for this topic" [ref=e438] [cursor=pointer]: more_horiz
+              - heading "All other topics" [level=3] [ref=e439]
+              - listitem "undefined List Item" [ref=e440]:
+                - generic [ref=e441]:
+                  - link "Doruk Doğrular's profile (opens in a new tab) Vibe coding(using frontier models via api)= cheating? Doruk Doğrular · Last comment 7 hours ago by 骥 A" [ref=e442] [cursor=pointer]:
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/744843
+                    - generic [ref=e443]:
+                      - link "Doruk Doğrular's profile (opens in a new tab)" [ref=e446]:
+                        - /url: /dorukdorular
+                        - generic "Doruk Doğrular" [ref=e447]
+                      - generic [ref=e451]:
+                        - generic [ref=e452]: Vibe coding(using frontier models via api)= cheating?
+                        - generic [ref=e454]:
+                          - link "Doruk Doğrular" [ref=e456]:
+                            - /url: /dorukdorular
+                          - text: ·
+                          - generic [ref=e457]:
+                            - text: Last
+                            - link "comment" [ref=e458]:
+                              - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/744843#3531997
+                            - text: 7h ago by 骥 A
+                  - generic [ref=e460]:
+                    - generic [ref=e461]:
+                      - button "Upvote" [ref=e462] [cursor=pointer]:
+                        - generic [ref=e463]: arrow_drop_up
+                      - generic "-14 votes" [ref=e464]: "-14"
+                      - button "Downvote" [ref=e465] [cursor=pointer]:
+                        - generic [ref=e466]: arrow_drop_down
+                    - generic [ref=e467]:
+                      - generic [ref=e468]: 16 comments
+                      - button "More options for this topic" [ref=e470] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e471]:
+                - generic [ref=e472]:
+                  - link "Tong Hui Kang's profile (opens in a new tab) Comparing the Milestone 2 winning solutions Tong Hui Kang · Last comment 18 hours ago by Thomas Ferraz" [ref=e473] [cursor=pointer]:
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/744792
+                    - generic [ref=e474]:
+                      - link "Tong Hui Kang's profile (opens in a new tab)" [ref=e477]:
+                        - /url: /huikang
+                        - generic "Tong Hui Kang" [ref=e478]
+                      - generic [ref=e482]:
+                        - generic [ref=e483]: Comparing the Milestone 2 winning solutions
+                        - generic [ref=e485]:
+                          - link "Tong Hui Kang" [ref=e487]:
+                            - /url: /huikang
+                          - text: ·
+                          - generic [ref=e488]:
+                            - text: Last
+                            - link "comment" [ref=e489]:
+                              - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/744792#3531721
+                            - text: 18h ago by Thomas Ferraz
+                  - generic [ref=e491]:
+                    - generic [ref=e492]:
+                      - button "Upvote" [ref=e493] [cursor=pointer]:
+                        - generic [ref=e494]: arrow_drop_up
+                      - generic "54 votes" [ref=e495]: "54"
+                      - button "Downvote" [ref=e496] [cursor=pointer]:
+                        - generic [ref=e497]: arrow_drop_down
+                    - generic [ref=e498]:
+                      - generic [ref=e499]: 16 comments
+                      - button "More options for this topic" [ref=e501] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e502]:
+                - generic [ref=e503]:
+                  - link "Son Pham's profile (opens in a new tab) Run completed in 4 hours Son Pham · Last comment 19 hours ago by rellik13" [ref=e504] [cursor=pointer]:
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/744995
+                    - generic [ref=e505]:
+                      - link "Son Pham's profile (opens in a new tab)" [ref=e508]:
+                        - /url: /sonphamorg
+                        - generic "Son Pham" [ref=e509]
+                      - generic [ref=e513]:
+                        - generic [ref=e514]: Run completed in 4 hours
+                        - generic [ref=e516]:
+                          - link "Son Pham" [ref=e518]:
+                            - /url: /sonphamorg
+                          - text: ·
+                          - generic [ref=e519]:
+                            - text: Last
+                            - link "comment" [ref=e520]:
+                              - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/744995#3531709
+                            - text: 19h ago by rellik13
+                  - generic [ref=e522]:
+                    - generic [ref=e523]:
+                      - button "Upvote" [ref=e524] [cursor=pointer]:
+                        - generic [ref=e525]: arrow_drop_up
+                      - generic "3 votes" [ref=e526]: "3"
+                      - button "Downvote" [ref=e527] [cursor=pointer]:
+                        - generic [ref=e528]: arrow_drop_down
+                    - generic [ref=e529]:
+                      - generic [ref=e530]: 5 comments
+                      - button "More options for this topic" [ref=e532] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e533]:
+                - generic [ref=e534]:
+                  - link "Son Pham's profile (opens in a new tab) Incredible notebook performance variation (Daniel Franzen's copies data analysis) Son Pham · Last comment a day ago by Nhan Duc Nguyen" [ref=e535] [cursor=pointer]:
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/745062
+                    - generic [ref=e536]:
+                      - link "Son Pham's profile (opens in a new tab)" [ref=e539]:
+                        - /url: /sonphamorg
+                        - generic "Son Pham" [ref=e540]
+                      - generic [ref=e544]:
+                        - generic [ref=e545]: Incredible notebook performance variation (Daniel Franzen's copies data analysis)
+                        - generic [ref=e547]:
+                          - link "Son Pham" [ref=e549]:
+                            - /url: /sonphamorg
+                          - text: ·
+                          - generic [ref=e550]:
+                            - text: Last
+                            - link "comment" [ref=e551]:
+                              - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/745062#3531586
+                            - text: 1d ago by Nhan Duc Nguyen
+                  - generic [ref=e553]:
+                    - generic [ref=e554]:
+                      - button "Upvote" [ref=e555] [cursor=pointer]:
+                        - generic [ref=e556]: arrow_drop_up
+                      - generic "9 votes" [ref=e557]: "9"
+                      - button "Downvote" [ref=e558] [cursor=pointer]:
+                        - generic [ref=e559]: arrow_drop_down
+                    - generic [ref=e560]:
+                      - generic [ref=e561]: 2 comments
+                      - button "More options for this topic" [ref=e563] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e564]:
+                - generic [ref=e565]:
+                  - 'link "Vitalii Berezniak''s profile (opens in a new tab) Rules clarification: is Qwen3.8-Flash-Next (Qwen Community License 1.0) allowed in a prize-eligible solution? Vitalii Berezniak · Last comment a day ago by Vitalii Berezniak" [ref=e566] [cursor=pointer]':
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/745079
+                    - generic [ref=e567]:
+                      - link "Vitalii Berezniak's profile (opens in a new tab)" [ref=e570]:
+                        - /url: /justnoone2026
+                        - generic "Vitalii Berezniak" [ref=e571]
+                      - generic [ref=e575]:
+                        - generic [ref=e576]: "Rules clarification: is Qwen3.8-Flash-Next (Qwen Community License 1.0) allowed in a prize-eligible solution?"
+                        - generic [ref=e578]:
+                          - link "Vitalii Berezniak" [ref=e580]:
+                            - /url: /justnoone2026
+                          - text: ·
+                          - generic [ref=e581]:
+                            - text: Last
+                            - link "comment" [ref=e582]:
+                              - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/745079#3531579
+                            - text: 1d ago by Vitalii Berezniak
+                  - generic [ref=e584]:
+                    - generic [ref=e585]:
+                      - button "Upvote" [ref=e586] [cursor=pointer]:
+                        - generic [ref=e587]: arrow_drop_up
+                      - generic "1 votes" [ref=e588]: "1"
+                      - button "Downvote" [ref=e589] [cursor=pointer]:
+                        - generic [ref=e590]: arrow_drop_down
+                    - generic [ref=e591]:
+                      - generic [ref=e592]: 2 comments
+                      - button "More options for this topic" [ref=e594] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e595]:
+                - generic [ref=e596]:
+                  - link "JK-Piece's profile (opens in a new tab) Can some teams regret not sharing for 2nd milestone prize? JK-Piece · Last comment 2 days ago by Tong Hui Kang" [ref=e597] [cursor=pointer]:
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/744545
+                    - generic [ref=e598]:
+                      - link "JK-Piece's profile (opens in a new tab)" [ref=e601]:
+                        - /url: /jeannkouagou
+                        - generic "JK-Piece" [ref=e602]
+                      - generic [ref=e606]:
+                        - generic [ref=e607]: Can some teams regret not sharing for 2nd milestone prize?
+                        - generic [ref=e609]:
+                          - link "JK-Piece" [ref=e611]:
+                            - /url: /jeannkouagou
+                          - text: ·
+                          - generic [ref=e612]:
+                            - text: Last
+                            - link "comment" [ref=e613]:
+                              - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/744545#3531347
+                            - text: 2d ago by Tong Hui Kang
+                  - generic [ref=e615]:
+                    - generic [ref=e616]:
+                      - button "Upvote" [ref=e617] [cursor=pointer]:
+                        - generic [ref=e618]: arrow_drop_up
+                      - generic "0 votes" [ref=e619]: "0"
+                      - button "Downvote" [ref=e620] [cursor=pointer]:
+                        - generic [ref=e621]: arrow_drop_down
+                    - generic [ref=e622]:
+                      - generic [ref=e623]: 13 comments
+                      - button "More options for this topic" [ref=e625] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e626]:
+                - generic [ref=e627]:
+                  - link "Yurii_Muktarov's profile (opens in a new tab) Milestone 2 technical review request — pre-deadline Submit to Competition output-binding error Yurii_Muktarov · Posted 2 days ago" [ref=e628] [cursor=pointer]:
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/744933
+                    - generic [ref=e629]:
+                      - link "Yurii_Muktarov's profile (opens in a new tab)" [ref=e632]:
+                        - /url: /yuriimuktarov
+                        - generic "Yurii_Muktarov" [ref=e633]
+                      - generic [ref=e637]:
+                        - generic [ref=e638]: Milestone 2 technical review request — pre-deadline Submit to Competition output-binding error
+                        - generic [ref=e640]:
+                          - link "Yurii_Muktarov" [ref=e642]:
+                            - /url: /yuriimuktarov
+                          - text: ·
+                          - generic [ref=e643]: Posted 2d ago
+                  - generic [ref=e645]:
+                    - generic [ref=e646]:
+                      - button "Upvote" [ref=e647] [cursor=pointer]:
+                        - generic [ref=e648]: arrow_drop_up
+                      - generic "0 votes" [ref=e649]: "0"
+                      - button "Downvote" [ref=e650] [cursor=pointer]:
+                        - generic [ref=e651]: arrow_drop_down
+                    - button "More options for this topic" [ref=e653] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e654]:
+                - generic [ref=e655]:
+                  - 'link "Angel Sonawane''s profile (opens in a new tab) ARC Paper Track: Metamorphic Core Reasoning via Dynamic Graph Restructuring Agents Angel Sonawane · Posted 2 days ago" [ref=e656] [cursor=pointer]':
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/744932
+                    - generic [ref=e657]:
+                      - link "Angel Sonawane's profile (opens in a new tab)" [ref=e660]:
+                        - /url: /angelsonawane
+                        - generic "Angel Sonawane" [ref=e661]
+                      - generic [ref=e665]:
+                        - generic [ref=e666]: "ARC Paper Track: Metamorphic Core Reasoning via Dynamic Graph Restructuring Agents"
+                        - generic [ref=e668]:
+                          - link "Angel Sonawane" [ref=e670]:
+                            - /url: /angelsonawane
+                          - text: ·
+                          - generic [ref=e671]: Posted 2d ago
+                  - generic [ref=e673]:
+                    - generic [ref=e674]:
+                      - button "Upvote" [ref=e675] [cursor=pointer]:
+                        - generic [ref=e676]: arrow_drop_up
+                      - generic "0 votes" [ref=e677]: "0"
+                      - button "Downvote" [ref=e678] [cursor=pointer]:
+                        - generic [ref=e679]: arrow_drop_down
+                    - button "More options for this topic" [ref=e681] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e682]:
+                - generic [ref=e683]:
+                  - 'link "Viswesh Suri''s profile (opens in a new tab) Milestone 2: license of executable-source dataset dependencies Viswesh Suri · Last comment 2 days ago by Thomas Ferraz" [ref=e684] [cursor=pointer]':
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/743753
+                    - generic [ref=e685]:
+                      - link "Viswesh Suri's profile (opens in a new tab)" [ref=e688]:
+                        - /url: /visweshsuri
+                        - generic "Viswesh Suri" [ref=e689]
+                      - generic [ref=e693]:
+                        - generic [ref=e694]: "Milestone 2: license of executable-source dataset dependencies"
+                        - generic [ref=e696]:
+                          - link "Viswesh Suri" [ref=e698]:
+                            - /url: /visweshsuri
+                          - text: ·
+                          - generic [ref=e699]:
+                            - text: Last
+                            - link "comment" [ref=e700]:
+                              - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/743753#3531104
+                            - text: 2d ago by Thomas Ferraz
+                  - generic [ref=e702]:
+                    - generic [ref=e703]:
+                      - button "Upvote" [ref=e704] [cursor=pointer]:
+                        - generic [ref=e705]: arrow_drop_up
+                      - generic "2 votes" [ref=e706]: "2"
+                      - button "Downvote" [ref=e707] [cursor=pointer]:
+                        - generic [ref=e708]: arrow_drop_down
+                    - generic [ref=e709]:
+                      - generic [ref=e710]: 1 comment
+                      - button "More options for this topic" [ref=e712] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e713]:
+                - generic [ref=e714]:
+                  - link "xz's profile (opens in a new tab) unpopular opinion xz · Last comment 2 days ago by Tony Li" [ref=e715] [cursor=pointer]:
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/743952
+                    - generic [ref=e716]:
+                      - link "xz's profile (opens in a new tab)" [ref=e719]:
+                        - /url: /xiaoz259
+                        - generic "xz" [ref=e720]
+                      - generic [ref=e724]:
+                        - generic [ref=e725]: unpopular opinion
+                        - generic [ref=e727]:
+                          - link "xz" [ref=e729]:
+                            - /url: /xiaoz259
+                          - text: ·
+                          - generic [ref=e730]:
+                            - text: Last
+                            - link "comment" [ref=e731]:
+                              - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/743952#3530947
+                            - text: 2d ago by Tony Li
+                  - generic [ref=e733]:
+                    - generic [ref=e734]:
+                      - button "Upvote" [ref=e735] [cursor=pointer]:
+                        - generic [ref=e736]: arrow_drop_up
+                      - generic "4 votes" [ref=e737]: "4"
+                      - button "Downvote" [ref=e738] [cursor=pointer]:
+                        - generic [ref=e739]: arrow_drop_down
+                    - generic [ref=e740]:
+                      - generic [ref=e741]: 18 comments
+                      - button "More options for this topic" [ref=e743] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e744]:
+                - generic [ref=e745]:
+                  - link "Nick Pellegrin's profile (opens in a new tab) Hill-climbing on the LB happens in groups? Nick Pellegrin · Last comment 2 days ago by Mark Barney" [ref=e746] [cursor=pointer]:
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/744365
+                    - generic [ref=e747]:
+                      - link "Nick Pellegrin's profile (opens in a new tab)" [ref=e750]:
+                        - /url: /nicholaspellegrin
+                        - generic "Nick Pellegrin" [ref=e751]
+                      - generic [ref=e755]:
+                        - generic [ref=e756]: Hill-climbing on the LB happens in groups?
+                        - generic [ref=e758]:
+                          - link "Nick Pellegrin" [ref=e760]:
+                            - /url: /nicholaspellegrin
+                          - text: ·
+                          - generic [ref=e761]:
+                            - text: Last
+                            - link "comment" [ref=e762]:
+                              - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/744365#3530851
+                            - text: 2d ago by Mark Barney
+                  - generic [ref=e764]:
+                    - generic [ref=e765]:
+                      - button "Upvote" [ref=e766] [cursor=pointer]:
+                        - generic [ref=e767]: arrow_drop_up
+                      - generic "3 votes" [ref=e768]: "3"
+                      - button "Downvote" [ref=e769] [cursor=pointer]:
+                        - generic [ref=e770]: arrow_drop_down
+                    - generic [ref=e771]:
+                      - generic [ref=e772]: 26 comments
+                      - button "More options for this topic" [ref=e774] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e775]:
+                - generic [ref=e776]:
+                  - link "Tong Hui Kang's profile (opens in a new tab) Unofficial full game names Tong Hui Kang · Last comment 2 days ago by Mark Barney" [ref=e777] [cursor=pointer]:
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/738294
+                    - generic [ref=e778]:
+                      - link "Tong Hui Kang's profile (opens in a new tab)" [ref=e781]:
+                        - /url: /huikang
+                        - generic "Tong Hui Kang" [ref=e782]
+                      - generic [ref=e786]:
+                        - generic [ref=e787]: Unofficial full game names
+                        - generic [ref=e789]:
+                          - link "Tong Hui Kang" [ref=e791]:
+                            - /url: /huikang
+                          - text: ·
+                          - generic [ref=e792]:
+                            - text: Last
+                            - link "comment" [ref=e793]:
+                              - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/738294#3530848
+                            - text: 2d ago by Mark Barney
+                  - generic [ref=e795]:
+                    - generic [ref=e796]:
+                      - button "Upvote" [ref=e797] [cursor=pointer]:
+                        - generic [ref=e798]: arrow_drop_up
+                      - generic "11 votes" [ref=e799]: "11"
+                      - button "Downvote" [ref=e800] [cursor=pointer]:
+                        - generic [ref=e801]: arrow_drop_down
+                    - generic [ref=e802]:
+                      - generic [ref=e803]: 5 comments
+                      - button "More options for this topic" [ref=e805] [cursor=pointer]: more_horiz
+              - listitem "undefined List Item" [ref=e806]:
+                - generic [ref=e807]:
+                  - link "xz's profile (opens in a new tab) Anyone using Claude Code for this competition? What is your experience? xz · Last comment 2 days ago" [ref=e808] [cursor=pointer]:
+                    - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/741839
+                    - generic [ref=e809]:
+                      - link "xz's profile (opens in a new tab)" [ref=e812]:
+                        - /url: /xiaoz259
+                        - generic "xz" [ref=e813]
+                      - generic [ref=e817]:
+                        - generic [ref=e818]: Anyone using Claude Code for this competition? What is your experience?
+                        - generic [ref=e820]:
+                          - link "xz" [ref=e822]:
+                            - /url: /xiaoz259
+                          - text: ·
+                          - generic [ref=e823]:
+                            - text: Last
+                            - link "comment" [ref=e824]:
+                              - /url: /competitions/arc-prize-2026-arc-agi-3/discussion/741839#3530754
+                            - text: 2d ago
+                  - generic [ref=e826]:
+                    - generic [ref=e827]:
+                      - button "Upvote" [ref=e828] [cursor=pointer]:
+                        - generic [ref=e829]: arrow_drop_up
+                      - generic "3 votes" [ref=e830]: "3"
+                      - button "Downvote" [ref=e831] [cursor=pointer]:
+                        - generic [ref=e832]: arrow_drop_down
+                    - generic [ref=e833]:
+                      - generic [ref=e834]: 20 comments
+                      - button "More options for this topic" [ref=e836] [cursor=pointer]: more_horiz
+            - navigation "pagination navigation" [ref=e837]:
+              - list [ref=e838]:
+                - listitem [ref=e839]
+                - listitem [ref=e840]:
+                  - button "Page 1 is selected" [ref=e841] [cursor=pointer]: "1"
+                - listitem [ref=e842]:
+                  - button "Go to page 2" [ref=e843] [cursor=pointer]: "2"
+                - listitem [ref=e844]:
+                  - button "Go to page 3" [ref=e845] [cursor=pointer]: "3"
+                - listitem [ref=e846]:
+                  - button "Go to page 4" [ref=e847] [cursor=pointer]: "4"
+                - listitem [ref=e848]:
+                  - button "Go to page 5" [ref=e849] [cursor=pointer]: "5"
+                - listitem [ref=e850]:
+                  - button "Go to page 6" [ref=e851] [cursor=pointer]: "6"
+                - listitem [ref=e852]:
+                  - button "Go to page 7" [ref=e853] [cursor=pointer]: "7"
+                - listitem [ref=e854]:
+                  - button "Go to page 8" [ref=e855] [cursor=pointer]: "8"
+                - listitem [ref=e856]:
+                  - button "Go to page 9" [ref=e857] [cursor=pointer]: "9"
+                - listitem [ref=e858]:
+                  - button "Go to page 10" [ref=e859] [cursor=pointer]: "10"
+                - listitem [ref=e860]:
+                  - button "Go to next page" [ref=e861] [cursor=pointer]
+  - alert [ref=e865]
