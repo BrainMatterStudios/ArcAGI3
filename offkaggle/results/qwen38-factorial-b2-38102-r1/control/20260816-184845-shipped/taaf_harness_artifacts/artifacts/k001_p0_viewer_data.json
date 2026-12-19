@@ -1,0 +1,41 @@
+{
+  "game_id": "k001",
+  "agent_name": "duck-harness",
+  "status": "gave_up",
+  "pass_index": 0,
+  "pass_label": "0",
+  "eventCount": 122,
+  "lastEvent": {
+    "score": 2,
+    "state": "NOT_FINISHED",
+    "level": 3,
+    "run_status": "playing",
+    "type": "action",
+    "title": "Action 87",
+    "action_num": 87,
+    "analysis_step": 26,
+    "action_name": "ACTION5",
+    "action_display": "SPACE",
+    "reward": 0.0,
+    "board_changed": true,
+    "done": false,
+    "level_completed": false,
+    "game_over": false,
+    "run_complete": false,
+    "batch_index": 1,
+    "batch_size": 1
+  },
+  "viewer_steps": [],
+  "replay_url": "solver_analysis/k001_p0.html",
+  "levels_completed": 2,
+  "total_levels": 6,
+  "actions_per_level": [
+    37,
+    14,
+    36,
+    0,
+    0,
+    0
+  ],
+  "final_score": 0.0
+}

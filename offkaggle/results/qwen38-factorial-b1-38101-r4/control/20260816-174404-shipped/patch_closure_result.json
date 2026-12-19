@@ -1,0 +1,496 @@
+{
+ "schema_version": 1,
+ "hypothesis": "shipped-config-screen-2026-08-10",
+ "arm": "shipped",
+ "arm_env": {},
+ "source_base_sha256": "ae49c5db3ee60e92948734ff0f795fa8f3657e29beddf77f1146978c0e266b6a",
+ "patch_sha256": "UNPATCHED",
+ "geometry": {
+  "clones": 7,
+  "per_game_s": 3600,
+  "concurrency": 7,
+  "games": [
+   "ar25",
+   "cd82",
+   "sc25",
+   "vc33",
+   "ft09",
+   "dc22",
+   "tr87"
+  ]
+ },
+ "identity": {
+  "arm": "shipped",
+  "env_realized": {},
+  "toggles_realized": {
+   "TAAF_WATCHDOG": true,
+   "TAAF_HUD_MASK": true,
+   "TAAF_WIN_REPLAY": true,
+   "TAAF_ANTIFREEZE": true,
+   "TAAF_ANIMATION": true,
+   "TAAF_GRAPH": true,
+   "TAAF_COMPACT": true,
+   "TAAF_PLAYBOOK": true,
+   "TAAF_GRID_BURNER": false
+  },
+  "toggles_expected": {},
+  "toggles_ok": true,
+  "patch_proof": {
+   "shipped_no_patch_markers": true,
+   "execute_chain_repr": "<function install.<locals>._execute_action at 0x10c956b60>",
+   "play_chain_repr": "<function _HarnessGameSession.play at 0x10c957100>"
+  },
+  "animation_prompt_probe": {
+   "marker": "last_animation",
+   "present": false,
+   "expected": false,
+   "prompt_sha256": "c97fed837f90fed0c3d8ced1fc5942cca1479f09ec28d4958d258c0540dc285e",
+   "prompt_chars": 12681
+  },
+  "config": {
+   "temperature": 0.6,
+   "top_p": 0.95,
+   "top_k": 20,
+   "context_window": 32768,
+   "model": "Qwen/Qwen3.8-27B-FP8"
+  },
+  "serving": {
+   "base_url": "https://a-m-mobasher--arc3-vllm38-serve.modal.run/v1",
+   "served_ids": [
+    "Qwen/Qwen3.8-27B-FP8"
+   ],
+   "expected_id": "Qwen/Qwen3.8-27B-FP8",
+   "ok": true
+  },
+  "watchdog_stall_s_observed": []
+ },
+ "rows": [
+  {
+   "clone_id": "k000",
+   "source_game": "ar25",
+   "levels_completed": 2,
+   "levels_total": 8,
+   "actions_per_level": [
+    64,
+    32,
+    9,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "actions_total": 105,
+   "apl_sum_matches_history": true,
+   "state": "gave_up",
+   "wallclock_s": 3600.443350749905,
+   "gen_tokens": 59433,
+   "solver_note": "tokens=59433",
+   "score": 7.0833,
+   "analyzer_tokens": {
+    "generated": 59433,
+    "total": 692939
+   },
+   "antifreeze": {
+    "last_streak": null
+   },
+   "trace_len": 0,
+   "action_count": 105
+  },
+  {
+   "clone_id": "k001",
+   "source_game": "cd82",
+   "levels_completed": 0,
+   "levels_total": 6,
+   "actions_per_level": [
+    27,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "actions_total": 27,
+   "apl_sum_matches_history": true,
+   "state": "gave_up",
+   "wallclock_s": 3600.4206313750474,
+   "gen_tokens": 62629,
+   "solver_note": "tokens=62629",
+   "score": 0.0,
+   "analyzer_tokens": {
+    "generated": 62629,
+    "total": 603721
+   },
+   "antifreeze": {
+    "last_streak": null
+   },
+   "trace_len": 0,
+   "action_count": 27
+  },
+  {
+   "clone_id": "k002",
+   "source_game": "sc25",
+   "levels_completed": 0,
+   "levels_total": 6,
+   "actions_per_level": [
+    43,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "actions_total": 43,
+   "apl_sum_matches_history": true,
+   "state": "gave_up",
+   "wallclock_s": 3600.5112677500583,
+   "gen_tokens": 39311,
+   "solver_note": "tokens=63239",
+   "score": 0.0,
+   "analyzer_tokens": {
+    "generated": 63239,
+    "total": 546056
+   },
+   "antifreeze": {
+    "last_streak": null
+   },
+   "trace_len": 0,
+   "action_count": 43
+  },
+  {
+   "clone_id": "k003",
+   "source_game": "vc33",
+   "levels_completed": 2,
+   "levels_total": 7,
+   "actions_per_level": [
+    8,
+    9,
+    4,
+    0,
+    0,
+    0,
+    0
+   ],
+   "actions_total": 21,
+   "apl_sum_matches_history": true,
+   "state": "gave_up",
+   "wallclock_s": 3600.353801292018,
+   "gen_tokens": 54852,
+   "solver_note": "tokens=65440",
+   "score": 10.7143,
+   "analyzer_tokens": {
+    "generated": 65440,
+    "total": 489655
+   },
+   "antifreeze": {
+    "last_streak": null
+   },
+   "trace_len": 0,
+   "action_count": 21
+  },
+  {
+   "clone_id": "k004",
+   "source_game": "ft09",
+   "levels_completed": 2,
+   "levels_total": 6,
+   "actions_per_level": [
+    25,
+    7,
+    16,
+    0,
+    0,
+    0
+   ],
+   "actions_total": 48,
+   "apl_sum_matches_history": true,
+   "state": "gave_up",
+   "wallclock_s": 3778.2252507500816,
+   "gen_tokens": 51754,
+   "solver_note": "tokens=67709",
+   "score": 14.2857,
+   "analyzer_tokens": {
+    "generated": 67709,
+    "total": 757625
+   },
+   "antifreeze": {
+    "last_streak": null
+   },
+   "trace_len": 0,
+   "action_count": 48
+  },
+  {
+   "clone_id": "k005",
+   "source_game": "dc22",
+   "levels_completed": 0,
+   "levels_total": 6,
+   "actions_per_level": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "actions_total": 0,
+   "apl_sum_matches_history": true,
+   "state": "gave_up",
+   "wallclock_s": 3626.195878083934,
+   "gen_tokens": 0,
+   "solver_note": "tokens=63952",
+   "score": 0.0,
+   "analyzer_tokens": {
+    "generated": 63952,
+    "total": 549800
+   },
+   "antifreeze": {
+    "last_streak": null
+   },
+   "trace_len": 0,
+   "action_count": 0
+  },
+  {
+   "clone_id": "k006",
+   "source_game": "tr87",
+   "levels_completed": 0,
+   "levels_total": 6,
+   "actions_per_level": [
+    11,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   "actions_total": 11,
+   "apl_sum_matches_history": true,
+   "state": "gave_up",
+   "wallclock_s": 3600.3324198339833,
+   "gen_tokens": 30936,
+   "solver_note": "tokens=59857",
+   "score": 0.0,
+   "analyzer_tokens": {
+    "generated": 59857,
+    "total": 556326
+   },
+   "antifreeze": {
+    "last_streak": null
+   },
+   "trace_len": 0,
+   "action_count": 11
+  }
+ ],
+ "rows_by_source": {
+  "ar25": {
+   "levels": 2,
+   "levels_total": 8,
+   "n_clones": 1,
+   "actions_total": 105,
+   "clone_ids": [
+    "k000"
+   ]
+  },
+  "cd82": {
+   "levels": 0,
+   "levels_total": 6,
+   "n_clones": 1,
+   "actions_total": 27,
+   "clone_ids": [
+    "k001"
+   ]
+  },
+  "sc25": {
+   "levels": 0,
+   "levels_total": 6,
+   "n_clones": 1,
+   "actions_total": 43,
+   "clone_ids": [
+    "k002"
+   ]
+  },
+  "vc33": {
+   "levels": 2,
+   "levels_total": 7,
+   "n_clones": 1,
+   "actions_total": 21,
+   "clone_ids": [
+    "k003"
+   ]
+  },
+  "ft09": {
+   "levels": 2,
+   "levels_total": 6,
+   "n_clones": 1,
+   "actions_total": 48,
+   "clone_ids": [
+    "k004"
+   ]
+  },
+  "dc22": {
+   "levels": 0,
+   "levels_total": 6,
+   "n_clones": 1,
+   "actions_total": 0,
+   "clone_ids": [
+    "k005"
+   ]
+  },
+  "tr87": {
+   "levels": 0,
+   "levels_total": 6,
+   "n_clones": 1,
+   "actions_total": 11,
+   "clone_ids": [
+    "k006"
+   ]
+  }
+ },
+ "behavior": {
+  "unresolved_games": 0,
+  "n_games": 6,
+  "corpus": {
+   "actions": 255,
+   "turns": 156,
+   "actions_per_turn": 1.6346,
+   "noop_raw": 0.2549,
+   "noop_masked": 0.3255,
+   "dead_reissue_of_actions": 0.1765,
+   "dead_reissue_of_opportunities": 0.9574,
+   "immediate_repeat": 0.4196,
+   "key_repeat": 0.6531,
+   "click_repeat": 0.1019,
+   "distinct_states_per_action": 0.6667,
+   "distinct_states_per_turn": 1.0897,
+   "productive_actions_per_turn": 1.1026
+  },
+  "per_game": {
+   "sc25": {
+    "actions": 43,
+    "noop_raw": 0.1628,
+    "noop_masked": 0.1628,
+    "dead_reissue_of_actions": 0.0233,
+    "dead_reissue_of_opportunities": 1.0,
+    "immediate_repeat": 0.186,
+    "distinct_states_per_action": 0.8605
+   },
+   "cd82": {
+    "actions": 27,
+    "noop_raw": 0.1852,
+    "noop_masked": 0.5926,
+    "dead_reissue_of_actions": 0.1481,
+    "dead_reissue_of_opportunities": 1.0,
+    "immediate_repeat": 0.2222,
+    "distinct_states_per_action": 0.4074
+   },
+   "ar25": {
+    "actions": 105,
+    "noop_raw": 0.4667,
+    "noop_masked": 0.4667,
+    "dead_reissue_of_actions": 0.3714,
+    "dead_reissue_of_opportunities": 1.0,
+    "immediate_repeat": 0.7429,
+    "distinct_states_per_action": 0.5333
+   },
+   "vc33": {
+    "actions": 21,
+    "noop_raw": 0.0,
+    "noop_masked": 0.3333,
+    "dead_reissue_of_actions": 0.0476,
+    "dead_reissue_of_opportunities": 1.0,
+    "immediate_repeat": 0.381,
+    "distinct_states_per_action": 0.6667
+   },
+   "ft09": {
+    "actions": 48,
+    "noop_raw": 0.0833,
+    "noop_masked": 0.0833,
+    "dead_reissue_of_actions": 0.0,
+    "dead_reissue_of_opportunities": 0.0,
+    "immediate_repeat": 0.0,
+    "distinct_states_per_action": 0.9375
+   },
+   "tr87": {
+    "actions": 11,
+    "noop_raw": 0.0,
+    "noop_masked": 0.0,
+    "dead_reissue_of_actions": 0.0,
+    "dead_reissue_of_opportunities": 0.0,
+    "immediate_repeat": 0.6364,
+    "distinct_states_per_action": 0.6364
+   }
+  }
+ },
+ "patch_diagnostics": {
+  "animation": {
+   "payload_deliveries": 0,
+   "frames_delivered": 0
+  },
+  "graph": {
+   "vetoes_issued": 0,
+   "vetoes_capped": 0,
+   "grinder_engagements": 0,
+   "grinder_age_triggers": 0,
+   "grinder_actions": 0,
+   "levels_unlocked_by_grinder": 0,
+   "narrations_injected": 0,
+   "sessions_with_graph_state": 0
+  },
+  "watchdog": {
+   "stall_kills": 0,
+   "wall_cap_kills": 0,
+   "recovery_resets": 0,
+   "stall_s_observed": []
+  },
+  "antifreeze": null,
+  "compact": null
+ },
+ "dry_run": false,
+ "stage": "done",
+ "error": null,
+ "pre_registered_reading": {
+  "hypothesis": "The shipped unpatched config (duck-base v2, no duck_patches) differs from BASE_ENV (the settled patched rig baseline) on the true objective; live-ledger hint of the magnitude: 0.18 (patched family 0.788 n=5 heterogeneous vs shipped base 0.965 n=10).",
+  "reading_rule": "Decision statistic: true_score_all_games (per game MAX over clones, per wave MEAN over the full 25 games; rows[].score as stored by pc_driver) for the shipped arm MINUS the fresh base arm from the SAME session at the frozen geometry (28 clones, 7920s, concurrency 28, full 25 games). Directional verdict only if |delta| >= 0.2712 (the banked base pair's own repeat spread); otherwise INDISTINGUISHABLE. Secondary (report, never gate): true_score_excl_ft09, per-game deltas, levels.",
+  "banked_controls": "Two COMPLETE banked base waves at IDENTICAL geometry exist (scratchpad/banked_waves_20260809/pc_base.json, w2_base.json; true_score_all_games 1.4751 and 1.2039) and serve as additional base-side controls: report where the shipped wave falls relative to the banked band [1.2039, 1.4751] alongside the primary same-session delta.",
+  "power_honesty": "One wave per arm CANNOT resolve the 0.18 live hint: the banked base pair's same-arm spread is 0.2712 at this exact geometry. This screen can only detect a LARGE offline difference or band the effect; a null here (INDISTINGUISHABLE) does NOT refute the live-ledger hint. The live ledger comparison itself is heterogeneous (patched n=5 spans several configs) \u2014 treat 0.18 as a hint, not a measurement.",
+  "not_a_readout": "Do not read levels: the level count correlates with the objective at r = -0.009 across the eight banked waves. Do not promote either config off this screen alone; a slot decision needs the live distribution (base n=10 mean 0.965 sd 0.208, one-slot MDE 0.61).",
+  "banked_base_controls": {
+   "path": "scratchpad/banked_waves_20260809/",
+   "files": [
+    "pc_base.json",
+    "w2_base.json"
+   ],
+   "kernel": "ahmedmobasher86/arc-agi-3-patch-closure-base",
+   "geometry": {
+    "clones": 28,
+    "per_game_s": 7920,
+    "concurrency": 28
+   },
+   "geometry_verified": "2026-08-10: both waves are full-25-game, 28-clone, 7920s, concurrency-28, stage=done",
+   "true_score_all_games_by_wave": [
+    1.4751,
+    1.2039
+   ],
+   "true_score_excl_ft09_by_wave": [
+    0.9414,
+    0.6588
+   ]
+  }
+ },
+ "elapsed_s": 3780.5,
+ "env_dir": "/Users/ahmed/Documents/ArcAGI3/environment_files",
+ "clone_map": {
+  "k000": "ar25-0c556536",
+  "k001": "cd82-fb555c5d",
+  "k002": "sc25-635fd71a",
+  "k003": "vc33-5430563c",
+  "k004": "ft09-0d8bbf25",
+  "k005": "dc22-fdcac232",
+  "k006": "tr87-cd924810"
+ },
+ "adoption": {
+  "llm_turns": 170,
+  "actions_total": 255,
+  "actions_per_llm_turn": 1.5,
+  "plan_actions": 0,
+  "plan_actions_per_llm_turn": 0.0
+ }
+}

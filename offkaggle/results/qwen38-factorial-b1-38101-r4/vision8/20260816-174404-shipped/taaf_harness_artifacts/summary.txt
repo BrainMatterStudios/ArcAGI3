@@ -1,0 +1,23 @@
+benchmark: pc_shipped
+solver:    duck-harness
+games:     7
+passes:    1
+runs:      7 (won: 0)
+started:   2026-08-16 17:44:06
+ended:     2026-08-16 18:46:22
+duration:  1h 2m 15s
+mean score:    0.00
+median score:  0.00
+total actions: 316
+total tokens:  410635
+generated tokens/sec: 109.91 (job wallclock)
+total wallclock: 25447.5s
+
+per-game (mean across passes):
+  k000: score=0.00, levels=1.0/8, actions=64, tokens=55405
+  k001: score=0.00, levels=1.0/6, actions=41, tokens=49133
+  k002: score=0.00, levels=0.0/6, actions=38, tokens=62691
+  k003: score=0.00, levels=2.0/7, actions=29, tokens=55670
+  k004: score=0.00, levels=1.0/6, actions=4, tokens=66958
+  k005: score=0.00, levels=0.0/6, actions=59, tokens=61625
+  k006: score=0.00, levels=0.0/6, actions=81, tokens=59153

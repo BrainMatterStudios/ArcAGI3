@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "screen_type": "seven-game-paired-replication-not-certification",
+  "model": "Qwen/Qwen3.8-27B-FP8",
+  "seed": 38102,
+  "valid": true,
+  "invalid_reasons": [],
+  "arms": {
+    "control": {
+      "temperature": 0.6,
+      "multimodal_upscale": 4,
+      "mean_score": 7.519085714285715,
+      "completed_levels": 9,
+      "nonzero_games": 4,
+      "games_l1": 4,
+      "games_l2": 4,
+      "actions_total": 581,
+      "generated_tokens": 768426,
+      "llm_turns": 220
+    },
+    "temp1": {
+      "temperature": 1.0,
+      "multimodal_upscale": 4,
+      "mean_score": 6.179014285714286,
+      "completed_levels": 8,
+      "nonzero_games": 5,
+      "games_l1": 5,
+      "games_l2": 2,
+      "actions_total": 593,
+      "generated_tokens": 762122,
+      "llm_turns": 237
+    }
+  },
+  "temp1_minus_control": {
+    "mean_score": -1.340071428571429,
+    "completed_levels": -1,
+    "nonzero_games": 1,
+    "games_l1": 1,
+    "games_l2": -2,
+    "actions_total": 12,
+    "generated_tokens": -6304,
+    "llm_turns": 17
+  },
+  "per_game": {
+    "ar25": {
+      "control_score": 8.3333,
+      "temp1_score": 2.7778,
+      "score_delta": -5.5555,
+      "control_levels": 2,
+      "temp1_levels": 1
+    },
+    "cd82": {
+      "control_score": 8.586,
+      "temp1_score": 4.7619,
+      "score_delta": -3.8241,
+      "control_levels": 2,
+      "temp1_levels": 1
+    },
+    "sc25": {
+      "control_score": 0.0,
+      "temp1_score": 1.1905,
+      "score_delta": 1.1905,
+      "control_levels": 0,
+      "temp1_levels": 1
+    },
+    "vc33": {
+      "control_score": 21.4286,
+      "temp1_score": 10.7143,
+      "score_delta": -10.7143,
+      "control_levels": 3,
+      "temp1_levels": 2
+    },
+    "ft09": {
+      "control_score": 14.2857,
+      "temp1_score": 23.8086,
+      "score_delta": 9.5229,
+      "control_levels": 2,
+      "temp1_levels": 3
+    },
+    "dc22": {
+      "control_score": 0.0,
+      "temp1_score": 0.0,
+      "score_delta": 0.0,
+      "control_levels": 0,
+      "temp1_levels": 0
+    },
+    "tr87": {
+      "control_score": 0.0,
+      "temp1_score": 0.0,
+      "score_delta": 0.0,
+      "control_levels": 0,
+      "temp1_levels": 0
+    }
+  },
+  "integrity": {
+    "control_stage": "done",
+    "temp1_stage": "done",
+    "control_rows": 7,
+    "temp1_rows": 7,
+    "malformed_tool_or_parse_errors": 0,
+    "artifact_isolation": "verified",
+    "runner_exit_codes": {
+      "control": 0,
+      "temp1": 0
+    }
+  },
+  "advance_gate": {
+    "requires_positive_score_delta": true,
+    "requires_noninferior_completed_levels": true,
+    "requires_noninferior_games_l1": true,
+    "requires_noninferior_games_l2": true,
+    "requires_zero_malformed_tool_errors": true,
+    "passed": false,
+    "decision": "kill_temp1_no_block3_no_full25",
+    "reasons": [
+      "mean score delta is negative",
+      "completed levels regress by one",
+      "L2-or-deeper game coverage regresses by two",
+      "action use increases by twelve"
+    ]
+  }
+}

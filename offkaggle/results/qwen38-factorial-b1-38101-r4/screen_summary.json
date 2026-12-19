@@ -1,0 +1,70 @@
+{
+  "screen_type": "seven-game-subset-not-certification",
+  "valid": true,
+  "invalid_reasons": [],
+  "arms": {
+    "control": {
+      "mean_score": 4.583328571428572,
+      "completed_levels": 6,
+      "nonzero_games": 3,
+      "games_l1": 3,
+      "games_l2": 3,
+      "actions_total": 255,
+      "generated_tokens": 442259,
+      "llm_turns": 170
+    },
+    "temp1": {
+      "mean_score": 4.611371428571429,
+      "completed_levels": 6,
+      "nonzero_games": 3,
+      "games_l1": 3,
+      "games_l2": 3,
+      "actions_total": 560,
+      "generated_tokens": 426869,
+      "llm_turns": 180
+    },
+    "temp1_vision8": {
+      "mean_score": 3.8507,
+      "completed_levels": 5,
+      "nonzero_games": 3,
+      "games_l1": 3,
+      "games_l2": 1,
+      "actions_total": 287,
+      "generated_tokens": 428951,
+      "llm_turns": 177
+    },
+    "vision8": {
+      "mean_score": 3.0787714285714287,
+      "completed_levels": 5,
+      "nonzero_games": 4,
+      "games_l1": 4,
+      "games_l2": 1,
+      "actions_total": 316,
+      "generated_tokens": 448238,
+      "llm_turns": 166
+    }
+  },
+  "paired_vs_control": {
+    "temp1": {
+      "n_games": 7,
+      "mean_score_delta": 0.02804285714285713,
+      "completed_levels_delta": 0,
+      "games_better_score": 1,
+      "games_worse_score": 1
+    },
+    "temp1_vision8": {
+      "n_games": 7,
+      "mean_score_delta": -0.7326285714285715,
+      "completed_levels_delta": -1,
+      "games_better_score": 2,
+      "games_worse_score": 2
+    },
+    "vision8": {
+      "n_games": 7,
+      "mean_score_delta": -1.504557142857143,
+      "completed_levels_delta": -1,
+      "games_better_score": 1,
+      "games_worse_score": 3
+    }
+  }
+}

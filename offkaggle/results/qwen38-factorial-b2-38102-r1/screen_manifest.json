@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "screen_type": "seven-game-paired-replication-not-certification",
+  "created_utc": "2026-08-16T15:48:30Z",
+  "model": "Qwen/Qwen3.8-27B-FP8",
+  "seed": 38102,
+  "focus_games": ["ar25", "cd82", "sc25", "vc33", "ft09", "dc22", "tr87"],
+  "per_game_s": 3600,
+  "aggregate_concurrency": 14,
+  "survivors": ["control", "temp1"],
+  "advance_rule": "temperature 1.0 must again beat control while completed levels, L1 count, and L2 count are non-inferior and no malformed-tool or artifact-integrity failure occurs",
+  "arms": [
+    {
+      "name": "control",
+      "temperature": 0.6,
+      "multimodal_upscale": 4,
+      "clones": 7,
+      "concurrency": 7,
+      "output_root": "offkaggle/results/qwen38-factorial-b2-38102-r1/control"
+    },
+    {
+      "name": "temp1",
+      "temperature": 1.0,
+      "multimodal_upscale": 4,
+      "clones": 7,
+      "concurrency": 7,
+      "output_root": "offkaggle/results/qwen38-factorial-b2-38102-r1/temp1"
+    }
+  ]
+}

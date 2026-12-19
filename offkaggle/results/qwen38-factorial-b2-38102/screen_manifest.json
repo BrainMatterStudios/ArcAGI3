@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "screen_type": "seven-game-paired-replication-not-certification",
+  "created_utc": "2026-08-16T14:10:45Z",
+  "model": "Qwen/Qwen3.8-27B-FP8",
+  "seed": 38102,
+  "focus_games": ["ar25", "cd82", "sc25", "vc33", "ft09", "dc22", "tr87"],
+  "per_game_s": 3600,
+  "aggregate_concurrency": 14,
+  "survivor_rule": "temperature 1.0 advances only if score is positive versus control, completed levels/L1/L2 are non-inferior, and there are zero malformed-tool, timeout, or artifact-integrity failures",
+  "arms": [
+    {
+      "name": "control",
+      "temperature": 0.6,
+      "multimodal_upscale": 4,
+      "clones": 7,
+      "concurrency": 7,
+      "output_root": "offkaggle/results/qwen38-factorial-b2-38102/control"
+    },
+    {
+      "name": "temp1",
+      "temperature": 1.0,
+      "multimodal_upscale": 4,
+      "clones": 7,
+      "concurrency": 7,
+      "output_root": "offkaggle/results/qwen38-factorial-b2-38102/temp1"
+    }
+  ]
+}
