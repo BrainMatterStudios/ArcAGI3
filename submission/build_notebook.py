@@ -17,7 +17,7 @@ MY_AGENT = (HERE / "my_agent.py").read_text()
 
 # Core modules the agent needs at eval (skip runner/validate_online/games — unused there).
 CORE = ["__init__.py", "perception.py", "world_model.py", "movement.py", "agent.py",
-        "policy.py", "spatial.py", "salience_explorer.py"]
+        "policy.py", "spatial.py", "salience_explorer.py", "portfolio_policy.py"]
 PKG = {name: base64.b64encode((SRC / name).read_bytes()).decode() for name in CORE}
 
 INSTALL = """\
@@ -104,7 +104,8 @@ MD = """\
 
 General, training-free interactive agent (MIT-0): perception (object segmentation,
 counter/distractor masking) -> state-transition graph exploration -> motion-model avatar
-navigation -> 5-tier click salience. The arcagi3 package is embedded in this notebook
+navigation -> 5-tier click salience, with a guarded click-grid portfolio specialist.
+The arcagi3 package is embedded in this notebook
 (written to /kaggle/working) so there is no external dependency; the agent is fail-safe
 (random fallback) so it always acts.
 """

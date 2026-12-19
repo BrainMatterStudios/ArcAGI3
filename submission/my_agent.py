@@ -28,15 +28,24 @@ for _p in _CANDIDATES:
 _Policy = None
 _IMPORT_ERR = None
 try:
-    # Primary: SalienceExplorer (beats HybridPolicy on real games: 11 vs 9, no regression).
-    from arcagi3.salience_explorer import SalienceExplorer as _Policy
+    # Primary: v12 candidate PortfolioPolicy (v11 salience floor + guarded click-grid specialist).
+    from arcagi3.portfolio_policy import PortfolioPolicy as _Policy
 except Exception:
-    try:  # fallback to the hybrid if the new module is unavailable
-        from arcagi3.policy import HybridPolicy as _Policy
+    try:
+        from arcagi3.salience_explorer import SalienceExplorer as _Policy
     except Exception as _e:  # noqa: BLE001
-        _IMPORT_ERR = "".join(traceback.format_exception(type(_e), _e, _e.__traceback__))
-        print(f"[my_agent] arcagi3 import FAILED -> random fallback.\n{_IMPORT_ERR}", flush=True)
+        try:  # fallback to the hybrid if the new modules are unavailable
+            from arcagi3.policy import HybridPolicy as _Policy
+        except Exception as _e:  # noqa: BLE001
+            _IMPORT_ERR = "".join(traceback.format_exception(type(_e), _e, _e.__traceback__))
+            print(f"[my_agent] arcagi3 import FAILED -> random fallback.\n{_IMPORT_ERR}", flush=True)
 _HybridPolicy = _Policy  # back-compat name used below
+_POLICY_SEED = int(os.getenv("ARCAGI3_SEED", "0"))
+_TRUST_THRESHOLD = int(os.getenv("ARCAGI3_TRUST", "2"))
+_BORDER_MASK = int(os.getenv("ARCAGI3_BORDER", "2"))
+# v13 lean-efficiency experiment: fewer click targets per state = fewer wasted actions
+# (general, transferable). Default 96 keeps the trunk unchanged; the experiment sets the env.
+_MAX_CLICK = int(os.getenv("ARCAGI3_MAX_CLICK", "96"))
 
 try:
     from agents.agent import Agent as _BaseAgent
@@ -60,7 +69,20 @@ class MyAgent(_BaseAgent):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._pol = _HybridPolicy() if _HybridPolicy is not None else None
+        self._pol = None
+        if _HybridPolicy is not None:
+            try:
+                try:
+                    self._pol = _HybridPolicy(seed=_POLICY_SEED,
+                                              trust_threshold=_TRUST_THRESHOLD,
+                                              border_mask=_BORDER_MASK,
+                                              max_click_targets=_MAX_CLICK)
+                except TypeError:
+                    self._pol = _HybridPolicy(seed=_POLICY_SEED,
+                                              trust_threshold=_TRUST_THRESHOLD,
+                                              border_mask=_BORDER_MASK)
+            except TypeError:
+                self._pol = _HybridPolicy(seed=_POLICY_SEED)
         self._t0 = time.time()
         seed = int(time.time() * 1e6) % (2 ** 32 - 1)
         random.seed(seed)

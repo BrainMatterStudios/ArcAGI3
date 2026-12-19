@@ -21,6 +21,7 @@ Actions are salience-tiered: simple actions tier 0; clicks by object salience (0
 from __future__ import annotations
 
 from collections import deque
+import os
 
 import numpy as np
 
@@ -59,8 +60,10 @@ class _Node:
 class SalienceExplorer:
     def __init__(self, max_click_targets: int = 96, seed: int = 0,
                  max_stuck_resets: int = 200, trust_threshold: int = 3,
-                 border_mask: int = 2) -> None:
+                 border_mask: int = 2, sage_mode: str | None = None,
+                 sage_max_nodes: int = 2000, coarse_grid_step: int = 8) -> None:
         self.max_click_targets = max_click_targets
+        self.coarse_grid_step = max(0, int(coarse_grid_step))
         self.rng = np.random.default_rng(seed)
         self.max_stuck_resets = max_stuck_resets
         # border_mask > 0 enables the dynamic-border (HUD/progress-bar) mask: cells within
@@ -78,6 +81,11 @@ class SalienceExplorer:
         # first observation of any edge, and any reward-bearing transition, is trusted at once
         # (so deterministic games are not slowed). trust_threshold == 1 == original behaviour.
         self.trust_threshold = max(1, int(trust_threshold))
+        # SAGE probe: default "off" keeps v6 byte-identical. "observe" counts situations
+        # where a post-reset reward replay could navigate back to a previously rewarding edge.
+        # "active" is intentionally not implemented yet; activation should follow telemetry.
+        self.sage_mode = (sage_mode or os.getenv("ARCAGI3_SAGE", "off")).lower()
+        self.sage_max_nodes = max(1, int(sage_max_nodes))
         self.reset_all()
 
     # expose .gs.wm-like length for the runner's states_seen (duck-typing)
@@ -103,6 +111,9 @@ class SalienceExplorer:
         self.expect_reset = False
         self.stuck_resets = 0
         self.pending: dict = {}  # (key, action) -> (candidate_next_key, count) for suspicion filter
+        self.sage_opportunities = 0
+        self.sage_shortest_len_total = 0
+        self.sage_last_path_len: int | None = None
 
     def _candidates(self, grid, available):
         cands = []
@@ -111,7 +122,7 @@ class SalienceExplorer:
                 cands.append((("S", aid), 0))
         if 6 in available:
             for x, y, prio in P.salient_click_targets(grid, max_targets=self.max_click_targets,
-                                                      coarse_grid_step=8):
+                                                      coarse_grid_step=self.coarse_grid_step):
                 cands.append((("C", int(x), int(y)), int(prio)))
         return cands
 
@@ -187,6 +198,7 @@ class SalienceExplorer:
             self.root_key = cur
             self._observe(cur, self._candidates(grid, available))
 
+        just_reset = self.expect_reset
         if self.expect_reset:
             self.expect_reset = False
             self.prev_action = None
@@ -199,7 +211,7 @@ class SalienceExplorer:
                 self.active_group = 0  # re-prioritise high salience after a level-up
 
         self.prev_levels = levels
-        action = self._choose(cur)
+        action = self._choose(cur, just_reset=just_reset)
         self.prev_key = cur
         self.prev_action = None if action[0] == "reset" else action
         return action
@@ -225,7 +237,7 @@ class SalienceExplorer:
         self._observe(next_key, cands, terminal=terminal)
         self._expect = next_key if self.plan else None
 
-    def _choose(self, cur):
+    def _choose(self, cur, just_reset: bool = False):
         node = self.nodes.get(cur)
         if node is None:
             return self._random(cur)
@@ -233,6 +245,15 @@ class SalienceExplorer:
         ra = node.reward_action()
         if ra is not None:
             return ra
+        # SAGE Phase 1: observe-only reward-replay opportunity after reset. We deliberately
+        # do this after local reward exploitation and before normal exploration so the counter
+        # answers: "would a root-to-known-reward replay have been available here?"
+        if self.sage_mode == "observe" and just_reset:
+            replay = self._path_to_reward_edge(cur)
+            if replay:
+                self.sage_opportunities += 1
+                self.sage_last_path_len = len(replay)
+                self.sage_shortest_len_total += len(replay)
         # 2) active plan replay
         if self.plan:
             if self._expect is not None and cur != self._expect:
@@ -266,6 +287,33 @@ class SalienceExplorer:
         node = self.nodes.get(cur)
         cands = node.cands if node else (("S", 1),)
         return cands[int(self.rng.integers(0, len(cands)))]
+
+    def _path_to_reward_edge(self, start):
+        """Shortest observed action sequence from start to any reward-bearing edge.
+
+        Returns the replay path including the final reward action, or None. This is used only
+        for SAGE telemetry for now, so it must not mutate planner state or graph state.
+        """
+        if start not in self.nodes:
+            return None
+        seen = {start}
+        q = deque([(start, [])])
+        visited = 0
+        while q and visited < self.sage_max_nodes:
+            k, path = q.popleft()
+            visited += 1
+            node = self.nodes.get(k)
+            if not node:
+                continue
+            ra = node.reward_action()
+            if ra is not None:
+                return path + [ra]
+            for a, (nk, _r) in node.edges.items():
+                if nk in seen:
+                    continue
+                seen.add(nk)
+                q.append((nk, path + [a]))
+        return None
 
     def __len__(self):
         return len(self.nodes)

@@ -50,6 +50,60 @@ def run_game(game_id: str, games_dir: str, budget: int, seed: int = 0,
     if agent_name == "salience":
         from .salience_explorer import SalienceExplorer as _SE
         return run_reactive(env, game_id, budget, seed, policy_cls=_SE)
+    if agent_name == "portfolio":
+        from .portfolio_policy import PortfolioPolicy as _PP
+        return run_reactive(env, game_id, budget, seed, policy_cls=_PP)
+    if agent_name == "multiseed":
+        from .multiseed_salience import MultiSeedSalience as _MS
+        seeds = tuple(int(s) for s in os.getenv("ARCAGI3_MULTI_SEEDS", "6,0").split(","))
+        stall = int(os.getenv("ARCAGI3_MULTI_STALL", "5000"))
+        count_resets = os.getenv("ARCAGI3_MULTI_COUNT_RESETS") == "1"
+        return run_reactive(env, game_id, budget, seed,
+                            policy_cls=lambda seed=0: _MS(seeds=seeds,
+                                                           stall_actions=stall,
+                                                           count_resets=count_resets,
+                                                           trust_threshold=3,
+                                                           border_mask=2))
+    _ac = os.getenv("ARCAGI3_ALLOW_CPU") == "1"
+    _am = os.getenv("ARCAGI3_ALLOW_MPS") == "1"
+    if agent_name == "online":
+        from .online_explorer import OnlineLearningExplorer as _OLE
+        return run_reactive(env, game_id, budget, seed,
+                            policy_cls=lambda seed=0: _OLE(seed=seed, allow_cpu=_ac,
+                                                           allow_mps=_am))
+    if agent_name == "primary":
+        from .primary_model_explorer import PrimaryModelExplorer as _PME
+        return run_reactive(env, game_id, budget, seed,
+                            policy_cls=lambda seed=0: _PME(seed=seed, allow_cpu=_ac,
+                                                           allow_mps=_am))
+    if agent_name == "stochastic":
+        from .stochastic_model_explorer import StochasticModelExplorer as _SME
+        _ta = os.getenv("ARCAGI3_TIER_AGNOSTIC") == "1"
+        return run_reactive(env, game_id, budget, seed,
+                            policy_cls=lambda seed=0: _SME(seed=seed, allow_cpu=_ac,
+                                                           allow_mps=_am,
+                                                           tier_agnostic=_ta))
+    if agent_name == "clicksweep":
+        from .click_sweep_explorer import ClickSweepExplorer as _CSE
+        return run_reactive(env, game_id, budget, seed,
+                            policy_cls=lambda seed=0: _CSE(seed=seed))
+    if agent_name == "clickchain":
+        from .click_chain_explorer import ClickChainExplorer as _CCE
+        return run_reactive(env, game_id, budget, seed,
+                            policy_cls=lambda seed=0: _CCE(seed=seed,
+                                                           trust_threshold=3,
+                                                           border_mask=2))
+    if agent_name == "levelreset":
+        from .level_reset_salience import LevelResetSalience as _LRS
+        return run_reactive(env, game_id, budget, seed,
+                            policy_cls=lambda seed=0: _LRS(seed=seed,
+                                                           trust_threshold=3,
+                                                           border_mask=2))
+    if agent_name == "goose":
+        from .goose_explorer import GooseActionExplorer as _GAE
+        return run_reactive(env, game_id, budget, seed,
+                            policy_cls=lambda seed=0: _GAE(seed=seed, allow_cpu=_ac,
+                                                           allow_mps=_am))
     if agent_name == "wm":
         # policy_cls=None -> make_policy() -> respects ARCAGI3_WORLDMODEL env var
         return run_reactive(env, game_id, budget, seed, policy_cls=None)
@@ -113,7 +167,11 @@ def main() -> None:
     ap.add_argument("--game", default=None, help="single game id (default: all)")
     ap.add_argument("--budget", type=int, default=4000)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--agent", default="reactive", choices=list(AGENTS) + ["reactive", "wm", "salience"])
+    ap.add_argument("--agent", default="reactive",
+                    choices=list(AGENTS) + ["reactive", "wm", "salience", "online",
+                                            "primary", "stochastic", "clicksweep",
+                                            "clickchain", "levelreset", "goose",
+                                            "multiseed", "portfolio"])
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
 
