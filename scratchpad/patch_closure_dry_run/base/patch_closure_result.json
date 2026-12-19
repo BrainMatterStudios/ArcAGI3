@@ -1,0 +1,1345 @@
+{
+  "arm": "base",
+  "arm_env": {
+    "TAAF_ANIMATION": "0",
+    "TAAF_ANTIFREEZE": "1",
+    "TAAF_COMPACT": "0",
+    "TAAF_GRAPH": "0",
+    "TAAF_GRAPH_GRIND_AGE_ACTIONS": "120",
+    "TAAF_GRAPH_GRIND_AGE_TURNS": "10",
+    "TAAF_GRAPH_GRIND_MAX_PER_LEVEL": "2",
+    "TAAF_GRID_BURNER": "0",
+    "TAAF_HUD_MASK": "1",
+    "TAAF_PLAYBOOK": "0",
+    "TAAF_WATCHDOG": "1",
+    "TAAF_WATCHDOG_STALL_S": "900",
+    "TAAF_WIN_REPLAY": "1"
+  },
+  "arm_hypothesis": "byte-reconstructed-v7-control",
+  "arm_position": 2,
+  "artifact_kind": "result",
+  "behavior": {
+    "corpus": {
+      "actions": 56,
+      "actions_per_turn": 2.0,
+      "click_repeat": 0.0,
+      "dead_reissue_of_actions": 0.0,
+      "dead_reissue_of_opportunities": 0.0,
+      "distinct_states_per_action": 1.0,
+      "distinct_states_per_turn": 2.0,
+      "immediate_repeat": 0.0,
+      "key_repeat": 0.0,
+      "noop_masked": 0.0,
+      "noop_raw": 0.0,
+      "productive_actions_per_turn": 2.0,
+      "turns": 28
+    },
+    "n_games": 25,
+    "per_game": {
+      "ar25": {
+        "actions": 4,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "bp35": {
+        "actions": 4,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "cd82": {
+        "actions": 4,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "cn04": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "dc22": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "ft09": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "g50t": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "ka59": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "lf52": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "lp85": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "ls20": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "m0r0": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "r11l": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "re86": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "s5i5": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "sb26": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "sc25": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "sk48": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "sp80": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "su15": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "tn36": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "tr87": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "tu93": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "vc33": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      },
+      "wa30": {
+        "actions": 2,
+        "dead_reissue_of_actions": 0.0,
+        "dead_reissue_of_opportunities": 0.0,
+        "distinct_states_per_action": 1.0,
+        "immediate_repeat": 0.0,
+        "noop_masked": 0.0,
+        "noop_raw": 0.0
+      }
+    },
+    "unresolved_games": 0
+  },
+  "completed": true,
+  "elapsed_s": 28.0,
+  "error": null,
+  "execution_order": [
+    "candidate",
+    "base"
+  ],
+  "geometry": {
+    "clones": 28,
+    "concurrency": 28,
+    "per_game_s": 7920
+  },
+  "hypothesis": "patch-closure-2026-08-04",
+  "identity": {
+    "arm": "base",
+    "arm_hypothesis": "byte-reconstructed-v7-control",
+    "arm_position": 2,
+    "execution_order": [
+      "candidate",
+      "base"
+    ],
+    "expected_arm_env": {
+      "TAAF_ANIMATION": "0",
+      "TAAF_ANTIFREEZE": "1",
+      "TAAF_COMPACT": "0",
+      "TAAF_GRAPH": "0",
+      "TAAF_GRAPH_GRIND_AGE_ACTIONS": "120",
+      "TAAF_GRAPH_GRIND_AGE_TURNS": "10",
+      "TAAF_GRAPH_GRIND_MAX_PER_LEVEL": "2",
+      "TAAF_GRID_BURNER": "0",
+      "TAAF_HUD_MASK": "1",
+      "TAAF_PLAYBOOK": "0",
+      "TAAF_WATCHDOG": "1",
+      "TAAF_WATCHDOG_STALL_S": "900",
+      "TAAF_WIN_REPLAY": "1"
+    },
+    "hypothesis": "patch-closure-2026-08-04",
+    "pair_id": "patch-closure-008a3c1c456d770affe37cbf3e56a981",
+    "patch_sha256": "12ece97985714a3956010122f81e4faf013723d72e2eab6a5f22fc0aa5b27711",
+    "shared": {
+      "bundle": {
+        "dataset_source": "ahmedmobasher86/taaf-src-hybrid",
+        "marker": "taaf-kaggle-bundle.json"
+      },
+      "executables": {
+        "builder": {
+          "path": "submission/_ab_patch_closure/build_patch_closure.py",
+          "sha256": "331ac34edf9831749e5a5067fbeed71b64897fb8b615938bb8b61ae8928d4b03"
+        },
+        "classifier": {
+          "path": "submission/_ab_patch_closure/classify.py",
+          "sha256": "35ffc2acf2023d936177586d6cecd828918f4faf0e718e2ea105401b698ce1ad"
+        },
+        "config": {
+          "path": "submission/_ab_patch_closure/patch_closure_config.py",
+          "sha256": "8657ef9b7584427d5071341c2c950db963fbb5bbf3d233f9629b4c83817b71ac"
+        },
+        "diagnostics": {
+          "path": "submission/_ab_patch_closure/patch_closure_diagnostics.py",
+          "sha256": "8967cab2684f066ffafd88ca1f1c98ee37aae4dcbad041e14b25f204588e0192"
+        },
+        "identity": {
+          "path": "submission/_ab_patch_closure/patch_closure_identity.py",
+          "sha256": "4b06f0e099d0dccf868a5eefac68c049e36721fee970c764518456e064a39961"
+        },
+        "patch": {
+          "path": "submission/_duck_patched/duck_patches.py",
+          "sha256": "12ece97985714a3956010122f81e4faf013723d72e2eab6a5f22fc0aa5b27711"
+        },
+        "preparer": {
+          "path": "submission/_ab_patch_closure/prepare_pair.py",
+          "sha256": "815eeaf043af7ba0d15fd689ecd680506cf6f5ea0671bad0cea2b757901b2a67"
+        },
+        "probe": {
+          "path": "submission/_rig/behav_probe.py",
+          "sha256": "b3359c767403aca99f5a3a265142e77062ce6f4e8dfc57c7411a376b74016697"
+        },
+        "runtime": {
+          "path": "submission/_ab_patch_closure/patch_closure_runtime.py",
+          "sha256": "68f4888dff267f1c226bb2285ae41a10826155cf2fef42b16b06d992a65e53f0"
+        },
+        "status": {
+          "path": "submission/_ab_patch_closure/patch_closure_status.py",
+          "sha256": "be9ff89c4e558da351e7fce89d4c58a830e9bd8e96903ca79a8e5026887b2e46"
+        },
+        "verifier": {
+          "path": "submission/_ab_patch_closure/verify_pair.py",
+          "sha256": "b24d677aa4d96482b265e6a0edba036b4a0ff3a1c7d1861ef96e7d3cb1decea5"
+        }
+      },
+      "implementation_commit": "98c877f7e092959e61cc35e9805b0db06157c63c",
+      "model": {
+        "dataset_source": "driessmit1/vrfai-qwen3-6-27b-fp8-hf-snapshot",
+        "max_model_len": 65536,
+        "served_model_name": "vrfai/Qwen3.6-27B-FP8"
+      },
+      "notebook": {
+        "contract_version": 4,
+        "source": {
+          "path": "submission/_rig/base/rig-base.ipynb",
+          "sha256": "1fc7503b310eab8dcdd79c803552e6b428b7d98cacce67c098059ed59030d3c2"
+        }
+      },
+      "source_base": {
+        "path": "submission/_rig/base/rig-base.ipynb",
+        "sha256": "1fc7503b310eab8dcdd79c803552e6b428b7d98cacce67c098059ed59030d3c2"
+      }
+    },
+    "source_base_sha256": "1fc7503b310eab8dcdd79c803552e6b428b7d98cacce67c098059ed59030d3c2"
+  },
+  "pair_id": "patch-closure-008a3c1c456d770affe37cbf3e56a981",
+  "patch_diagnostics": {
+    "animation": {
+      "captured_multi_frame_runs": 0,
+      "queried_runs": 0
+    },
+    "antifreeze": {},
+    "apply_results": [
+      "dry-run deterministic fake sessions"
+    ],
+    "compact": {},
+    "graph": {
+      "grinder_actions": 0,
+      "grinder_age_triggers": 0,
+      "grinder_engagements": 0,
+      "levels_unlocked_by_grinder": 0,
+      "narrations_injected": 0,
+      "vetoes_capped": 0,
+      "vetoes_issued": 0
+    },
+    "scorecard": {
+      "benchmark_completed": true,
+      "benchmark_exception": null,
+      "close": {
+        "closed_scorecards": 1,
+        "exceptions": [],
+        "finish_run_calls": 28,
+        "observer_installed": true
+      },
+      "observation_mode": "local-competition-terminal-heartbeat-v1",
+      "safe": true,
+      "stale_close_count": null,
+      "terminal_rows": {
+        "all_terminal": true,
+        "expected": 28,
+        "observed": 28,
+        "terminal_clone_ids": [
+          "k000",
+          "k001",
+          "k002",
+          "k003",
+          "k004",
+          "k005",
+          "k006",
+          "k007",
+          "k008",
+          "k009",
+          "k010",
+          "k011",
+          "k012",
+          "k013",
+          "k014",
+          "k015",
+          "k016",
+          "k017",
+          "k018",
+          "k019",
+          "k020",
+          "k021",
+          "k022",
+          "k023",
+          "k024",
+          "k025",
+          "k026",
+          "k027"
+        ]
+      },
+      "watchdog": {
+        "configured_stall_seconds": 900,
+        "heartbeat_clone_ids": [
+          "k000",
+          "k001",
+          "k002",
+          "k003",
+          "k004",
+          "k005",
+          "k006",
+          "k007",
+          "k008",
+          "k009",
+          "k010",
+          "k011",
+          "k012",
+          "k013",
+          "k014",
+          "k015",
+          "k016",
+          "k017",
+          "k018",
+          "k019",
+          "k020",
+          "k021",
+          "k022",
+          "k023",
+          "k024",
+          "k025",
+          "k026",
+          "k027"
+        ],
+        "heartbeat_sessions": 28,
+        "killed_clone_ids": [],
+        "observed_clone_ids": [
+          "k000",
+          "k001",
+          "k002",
+          "k003",
+          "k004",
+          "k005",
+          "k006",
+          "k007",
+          "k008",
+          "k009",
+          "k010",
+          "k011",
+          "k012",
+          "k013",
+          "k014",
+          "k015",
+          "k016",
+          "k017",
+          "k018",
+          "k019",
+          "k020",
+          "k021",
+          "k022",
+          "k023",
+          "k024",
+          "k025",
+          "k026",
+          "k027"
+        ],
+        "resets_done": 0,
+        "runs": {
+          "k000": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k001": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k002": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k003": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k004": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k005": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k006": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k007": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k008": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k009": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k010": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k011": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k012": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k013": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k014": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k015": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k016": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k017": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k018": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k019": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k020": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k021": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k022": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k023": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k024": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k025": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k026": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          },
+          "k027": {
+            "killed": null,
+            "progress": [
+              2,
+              0
+            ],
+            "resets_done": 0
+          }
+        }
+      }
+    }
+  },
+  "patch_sha256": "12ece97985714a3956010122f81e4faf013723d72e2eab6a5f22fc0aa5b27711",
+  "result_path": "patch_closure_result.json",
+  "rows": [
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k000",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "ar25",
+      "source_game_versioned": "ar25-0c556536",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k001",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "bp35",
+      "source_game_versioned": "bp35-0a0ad940",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k002",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "cd82",
+      "source_game_versioned": "cd82-fb555c5d",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k003",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "cn04",
+      "source_game_versioned": "cn04-2fe56bfb",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k004",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "dc22",
+      "source_game_versioned": "dc22-fdcac232",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k005",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "ft09",
+      "source_game_versioned": "ft09-0d8bbf25",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k006",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "g50t",
+      "source_game_versioned": "g50t-5849a774",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k007",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "ka59",
+      "source_game_versioned": "ka59-38d34dbb",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k008",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "lf52",
+      "source_game_versioned": "lf52-271a04aa",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k009",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "lp85",
+      "source_game_versioned": "lp85-305b61c3",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k010",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "ls20",
+      "source_game_versioned": "ls20-9607627b",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k011",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "m0r0",
+      "source_game_versioned": "m0r0-492f87ba",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k012",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "r11l",
+      "source_game_versioned": "r11l-495a7899",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k013",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "re86",
+      "source_game_versioned": "re86-8af5384d",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k014",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "s5i5",
+      "source_game_versioned": "s5i5-18d95033",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k015",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "sb26",
+      "source_game_versioned": "sb26-7fbdac44",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k016",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "sc25",
+      "source_game_versioned": "sc25-635fd71a",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k017",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "sk48",
+      "source_game_versioned": "sk48-d8078629",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k018",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "sp80",
+      "source_game_versioned": "sp80-589a99af",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k019",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "su15",
+      "source_game_versioned": "su15-1944f8ab",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k020",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "tn36",
+      "source_game_versioned": "tn36-ef4dde99",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k021",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "tr87",
+      "source_game_versioned": "tr87-cd924810",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k022",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "tu93",
+      "source_game_versioned": "tu93-0768757b",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k023",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "vc33",
+      "source_game_versioned": "vc33-5430563c",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k024",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "wa30",
+      "source_game_versioned": "wa30-ee6fef47",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k025",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "ar25",
+      "source_game_versioned": "ar25-0c556536",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k026",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "bp35",
+      "source_game_versioned": "bp35-0a0ad940",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    },
+    {
+      "actions_per_level": [
+        2
+      ],
+      "actions_total": 2,
+      "clone_id": "k027",
+      "gen_tokens": 30,
+      "levels_completed": 1,
+      "levels_total": 1,
+      "source_game": "cd82",
+      "source_game_versioned": "cd82-fb555c5d",
+      "state": "gave_up",
+      "tool_calls": 1,
+      "wallclock_s": 1.0
+    }
+  ],
+  "runtime_snapshot": {
+    "analyzer": {
+      "context_window": 32768,
+      "declared_environment": {
+        "INFERENCE_ANALYZER_MODEL": "vrfai/Qwen3.6-27B-FP8",
+        "LOCAL_ANALYZER_BASE_URL": "http://127.0.0.1:1234/v1",
+        "LOCAL_ANALYZER_CONTEXT_WINDOW": "32768",
+        "LOCAL_ANALYZER_MODEL_ID": "vrfai/Qwen3.6-27B-FP8",
+        "LOCAL_ANALYZER_PROVIDER": "vllm",
+        "LOCAL_ANALYZER_SEED": null,
+        "LOCAL_ANALYZER_TEMPERATURE": "0.6",
+        "LOCAL_ANALYZER_TOP_K": "20",
+        "LOCAL_ANALYZER_TOP_P": "0.95",
+        "OPENAI_BASE_URL": "http://127.0.0.1:1234/v1",
+        "OPENAI_PROVIDER": "vllm"
+      },
+      "resolved": {
+        "base_url": "http://127.0.0.1:1234/v1",
+        "model_id": "vrfai/Qwen3.6-27B-FP8",
+        "provider": "vllm",
+        "selector": "local"
+      },
+      "seed": -1,
+      "temperature": 0.6,
+      "top_k": 20,
+      "top_p": 0.95
+    },
+    "benchmark": {
+      "concurrency": 28,
+      "n_games": 28,
+      "n_repeats": 1,
+      "per_game_budget_s": 7920.0,
+      "per_game_runtime_attributes": {
+        "max_runtime_s_per_game": 7920.0
+      },
+      "solver_class": "HarnessSolver"
+    },
+    "bundle": {
+      "dataset_mount_path": "/kaggle/input/base-bundle",
+      "dataset_mount_real_path": "/kaggle/input/base-bundle",
+      "dataset_source": "ahmedmobasher86/taaf-src-hybrid",
+      "loaded_modules": {
+        "inference.agent.tool_agent": {
+          "path": "/kaggle/input/base-bundle/src/ARC3-Inference/inference/agent/tool_agent.py",
+          "real_path": "/kaggle/input/base-bundle/src/ARC3-Inference/inference/agent/tool_agent.py",
+          "sha256": "535ee88b81b262fa5aedb785466ade9f3183a6417656fb6733427242baac7c9d"
+        },
+        "inference.framework.solver": {
+          "path": "/kaggle/input/base-bundle/src/ARC3-Inference/inference/framework/solver.py",
+          "real_path": "/kaggle/input/base-bundle/src/ARC3-Inference/inference/framework/solver.py",
+          "sha256": "be99d87b20c325a0cfe9045ba616ceb2f12dd30ca22da5cb78fa5ede24cece0e"
+        },
+        "taaf.benchmark": {
+          "path": "/kaggle/input/base-bundle/src/tufa-arc-agi-framework/src/taaf/benchmark.py",
+          "real_path": "/kaggle/input/base-bundle/src/tufa-arc-agi-framework/src/taaf/benchmark.py",
+          "sha256": "d273e8056f83a3d1557d31c50c9716ed205258c8b1ba31747367a743d51c9497"
+        }
+      },
+      "marker": {
+        "benchmark_label": "duck-harness-kaggle",
+        "created_at": "2026-06-12T09:57:04.082789",
+        "notebook": "taaf_kaggle_run_share.ipynb",
+        "schema_version": 1
+      },
+      "marker_path": "/kaggle/input/base-bundle/taaf-kaggle-bundle.json",
+      "marker_sha256": "52f844965b2b80de6e6ef759dfc9ffa3258f42407e0ed1788ec28ff250a7a8cb",
+      "path": "/kaggle/input/base-bundle",
+      "real_path": "/kaggle/input/base-bundle",
+      "setup_commands_path": "/kaggle/input/base-bundle/setup_commands.json",
+      "setup_commands_sha256": "650c2cfe94b972c38883861a2c648e4e32f35d7eefb6af43afaa5b844d0a6bf6"
+    },
+    "capture_phase": "benchmark_configured",
+    "model": {
+      "config_identity": {
+        "architectures": [
+          "Qwen3_5ForConditionalGeneration"
+        ],
+        "model_type": "qwen3_5",
+        "quantization": {
+          "format": "float-quantized",
+          "method": "compressed-tensors"
+        }
+      },
+      "config_path": "/kaggle/input/base-model/config.json",
+      "config_sha256": "6122cae6a3eb778c512277fed9feba16fc81f00e8d1f1c599fe973a1b07674f7",
+      "dataset_source": "driessmit1/vrfai-qwen3-6-27b-fp8-hf-snapshot",
+      "models_api": {
+        "cards": [
+          {
+            "id": "vrfai/Qwen3.6-27B-FP8",
+            "max_model_len": 65536,
+            "object": "model",
+            "owned_by": "vllm",
+            "parent": null,
+            "root": "/kaggle/input/base-model"
+          }
+        ],
+        "object": "list"
+      },
+      "mount_path": "/kaggle/input/base-model",
+      "real_path": "/kaggle/input/base-model",
+      "server_process": {
+        "alive": true,
+        "argv": [
+          "/usr/bin/python3",
+          "-m",
+          "vllm.entrypoints.openai.api_server",
+          "--model",
+          "/kaggle/input/base-model",
+          "--served-model-name",
+          "vrfai/Qwen3.6-27B-FP8",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "1234",
+          "--tensor-parallel-size",
+          "1",
+          "--enable-auto-tool-choice",
+          "--tool-call-parser",
+          "qwen3_coder",
+          "--generation-config",
+          "vllm",
+          "--enable-prefix-caching",
+          "--default-chat-template-kwargs",
+          "{\"preserve_thinking\": true}",
+          "--reasoning-parser",
+          "qwen3",
+          "--max-model-len",
+          "65536"
+        ],
+        "parsed_flags": {
+          "--default-chat-template-kwargs": "{\"preserve_thinking\": true}",
+          "--enable-auto-tool-choice": true,
+          "--enable-prefix-caching": true,
+          "--generation-config": "vllm",
+          "--host": "127.0.0.1",
+          "--max-model-len": "65536",
+          "--model": "/kaggle/input/base-model",
+          "--port": "1234",
+          "--reasoning-parser": "qwen3",
+          "--served-model-name": "vrfai/Qwen3.6-27B-FP8",
+          "--tensor-parallel-size": "1",
+          "--tool-call-parser": "qwen3_coder"
+        },
+        "pid_file": "/kaggle/working/vllm-openai-server.pid"
+      }
+    },
+    "schema_version": 1
+  },
+  "schema_version": 1,
+  "source_base_sha256": "1fc7503b310eab8dcdd79c803552e6b428b7d98cacce67c098059ed59030d3c2",
+  "source_game_versions": {
+    "k000": "ar25-0c556536",
+    "k001": "bp35-0a0ad940",
+    "k002": "cd82-fb555c5d",
+    "k003": "cn04-2fe56bfb",
+    "k004": "dc22-fdcac232",
+    "k005": "ft09-0d8bbf25",
+    "k006": "g50t-5849a774",
+    "k007": "ka59-38d34dbb",
+    "k008": "lf52-271a04aa",
+    "k009": "lp85-305b61c3",
+    "k010": "ls20-9607627b",
+    "k011": "m0r0-492f87ba",
+    "k012": "r11l-495a7899",
+    "k013": "re86-8af5384d",
+    "k014": "s5i5-18d95033",
+    "k015": "sb26-7fbdac44",
+    "k016": "sc25-635fd71a",
+    "k017": "sk48-d8078629",
+    "k018": "sp80-589a99af",
+    "k019": "su15-1944f8ab",
+    "k020": "tn36-ef4dde99",
+    "k021": "tr87-cd924810",
+    "k022": "tu93-0768757b",
+    "k023": "vc33-5430563c",
+    "k024": "wa30-ee6fef47",
+    "k025": "ar25-0c556536",
+    "k026": "bp35-0a0ad940",
+    "k027": "cd82-fb555c5d"
+  },
+  "stage": "completed",
+  "status_schema_version": 1
+}
