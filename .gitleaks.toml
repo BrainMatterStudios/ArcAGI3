@@ -1,0 +1,14 @@
+# Default gitleaks rules, minus one folder of saved harness transcripts.
+#
+# taaf_harness_artifacts/transcripts/ (in history, no longer on this branch)
+# holds 291 function-call tokens. Each one expired between 25 and 29 Aug 2026,
+# so they are not secrets any more, and they hid everything else this
+# repository's secret scan reports.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Expired function-call tokens in saved harness transcripts"
+paths = [
+  '''^taaf_harness_artifacts/transcripts/''',
+]
